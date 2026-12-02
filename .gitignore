@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Rust / Zig
+target/
+.zig-cache/
+zig-out/
+
+# Data, checkpoints, logs & experiment state
+results/
+checkpoints/
+data/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.parquet
+*.log
+*.jsonl
+results.tsv
+experiments.json
+
+# OS / Editor
+.DS_Store
+.env
+.env.*
