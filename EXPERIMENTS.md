@@ -36,3 +36,9 @@ All Tier-1 runs use a fixed **15-minute (900s)** wall-clock budget on Talos (`1x
 | # | Run Name | Paradigm & Notes | Params | Steps / Tokens | tok/s | **`composite_bpb`** | `web` | `edu` | `longdoc` | `code` | `math` | `chat` | Extra Metrics |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | 11 | `v11_bd3lm_blk16` | Block Diffusion `BD3-LM` (`L=1024`, `2L=2048` flex-attn, `B=16`, `<\|mask\|>=32755`, stratified antithetic noise, MXFP8+NorMuon) | 100.8M | 558 / 146.3M clean | 162.1k clean (324.2k `2L`) | **1.413124** *(NELBO)* | 1.3946 | 1.4440 | 1.4843 | 1.2831 | 1.5799 | 1.2355 | Parallel 8-step/block decoding (`2 tok/step`) |
+| 12 | `v12_llm_jepa` | **Hybrid AR + LLM-JEPA** (`span=32`, `w=0.2`, doc-boundary masked, 0 eval/infer cost — **New Dense Champion!**) | 103.1M (100.8M infer) | 1001 / 262.4M | 291.2k (58.8%) | **1.034790** | 1.0845 | 1.1089 | 1.1221 | 0.7925 | 1.1076 | 0.8854 | `pos_1024_2048=1.0840`, MCQ **`58.3%`** (`14/24`), Passkey `95/100/95/60%`, 8-shot ICL NLL `1.8016`, Post-SFT `0.6542` |
+
+## Phase 4 — Fine-Grained Sparse MoE & Native Rust Inference
+
+| # | Run Name | Architecture & Notes | Params (Total / Active) | Steps / Tokens | tok/s (Active MFU) | **`composite_bpb`** | `web` | `edu` | `longdoc` | `code` | `math` | `chat` | `pos_1024_2048` / Tier-2 |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
