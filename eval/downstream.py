@@ -1,0 +1,288 @@
+"""
+Tier-2 Guardrail Evaluation Suite (Fast Long-Context, ICL Induction & Zero-Shot Reasoning).
+
+Designed to catch silent regressions that aggregate pretraining BPB can hide:
+  1. Passkey Retrieval (Needle-in-a-Haystack) at 256 / 512 / 1024 / 1800 tokens:
+       - Reports both exact 5-digit greedy match accuracy AND continuous passkey-digit NLL
+         (sensitive even for 100M models because our 32K tokenizer splits digits singly).
+  2. In-Context Induction / Copy Probe (1-shot vs 8-shot key->value NLL drop):
+       - Directly tests whether attention heads form healthy induction circuits.
+  3. Curated Zero-Shot Multiple-Choice Suite (science, commonsense, code, arithmetic):
+       - Length-normalized log-likelihood accuracy (random baseline = 25%).
+
+Usage:
+    python -m eval.downstream --ckpt runs/v6_fused_relu2_gqa
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import time
+from typing import Dict, List, Tuple
+
+import torch
+import torch.nn.functional as F
+
+from data.loader import load_unpacked_longdoc_val
+from data.mix_config import TOKENIZER_DIR
+from data.tokenizer import MultiDomainTokenizer
+from model import GPT, GPTConfig
+
+
+def load_checkpoint(ckpt_dir: str, device: str | torch.device = "cuda") -> Tuple[GPT, dict]:
+    """Load GPT model + metadata from config.json + model.safetensors (or model.pt)."""
+    dev = torch.device(device)
+    with open(os.path.join(ckpt_dir, "config.json")) as f:
+        cfg_blob = json.load(f)
+
+    m_dict = dict(cfg_blob["model"])
+    # Disable training-only FP8 for clean exact-BF16 evaluation
+    m_dict["use_fp8"] = False
+    valid_fields = {f.name for f in GPTConfig.__dataclass_fields__.values()}
+    m_dict = {k: v for k, v in m_dict.items() if k in valid_fields}
+    model = GPT(GPTConfig(**m_dict)).to(dev)
+
+    st_path = os.path.join(ckpt_dir, "model.safetensors")
+    pt_path = os.path.join(ckpt_dir, "model.pt")
+    if os.path.exists(st_path):
+        from safetensors.torch import load_file
+
+        state = load_file(st_path, device=str(dev))
+    elif os.path.exists(pt_path):
+        state = torch.load(pt_path, map_location=dev, weights_only=True)
+    else:
+        raise FileNotFoundError(f"No model.safetensors or model.pt found in {ckpt_dir}")
+
+    if model.cfg.tie_weights and "lm_head.weight" not in state and "wte.weight" in state:
+        state["lm_head.weight"] = state["wte.weight"]
+    model.load_state_dict(state, strict=True)
+    if model.cfg.tie_weights:
+        model.lm_head.weight = model.wte.weight
+    model.eval()
+    return model, cfg_blob
+
+
+@torch.no_grad()
+def _score_continuation_nll(
+    model: GPT,
+    prompt_ids: List[int],
+    cont_ids: List[int],
+    device: torch.device,
+) -> Tuple[float, bool]:
+    """Return (mean NLL over cont_ids, exact greedy match on cont_ids)."""
+    full = prompt_ids + cont_ids
+    if len(full) > model.cfg.seq_len:
+        full = full[-model.cfg.seq_len :]
+    x = torch.tensor([full[:-1]], dtype=torch.long, device=device)
+    y = torch.tensor([full[1:]], dtype=torch.long, device=device)
+
+    use_amp = device.type == "cuda"
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+        logits = model(x)  # (1, T, V)
+
+    k = len(cont_ids)
+    target_logits = logits[0, -k:, :].float()
+    target_ids = y[0, -k:]
+    nll = F.cross_entropy(target_logits, target_ids, reduction="mean").item()
+    exact = bool((target_logits.argmax(dim=-1) == target_ids).all().item())
+    return nll, exact
+
+
+@torch.no_grad()
+def evaluate_passkey(
+    model: GPT,
+    tok: MultiDomainTokenizer,
+    device: torch.device,
+    lengths: Tuple[int, ...] = (256, 512, 1024, 1800),
+    trials_per_len: int = 20,
+    seed: int = 123,
+) -> Dict[str, dict]:
+    """Needle-in-a-haystack passkey retrieval across context lengths and needle depths."""
+    rng = random.Random(seed)
+    haystack_arr = load_unpacked_longdoc_val(seq_len=model.cfg.seq_len)
+    depths = [0.1, 0.3, 0.5, 0.7, 0.9]
+    results: Dict[str, dict] = {}
+
+    for ctx_len in lengths:
+        if ctx_len > model.cfg.seq_len - 32:
+            continue
+        nlls = []
+        hits = 0
+        for i in range(trials_per_len):
+            code = f"{rng.randint(10000, 99999)}"
+            needle_text = f"\nThe secret passkey is {code}. Remember this number: {code}.\n"
+            query_text = "\nWhat is the secret passkey? The secret passkey is "
+            needle_ids = tok.encode(needle_text)
+            query_ids = tok.encode(query_text)
+            ans_ids = tok.encode(code)
+
+            filler_budget = ctx_len - len(needle_ids) - len(query_ids) - len(ans_ids) - 1
+            if filler_budget < 16:
+                continue
+            row = haystack_arr[(i * 7 + ctx_len) % len(haystack_arr)].tolist()
+            # Strip leading BOS from filler so document mask treats whole prompt as 1 doc
+            filler = [tid for tid in row[1:] if tid != tok.bos_id][:filler_budget]
+
+            depth = depths[i % len(depths)]
+            split_at = int(len(filler) * depth)
+            prompt_ids = [tok.bos_id] + filler[:split_at] + needle_ids + filler[split_at:] + query_ids
+
+            nll, exact = _score_continuation_nll(model, prompt_ids, ans_ids, device)
+            nlls.append(nll)
+            hits += int(exact)
+
+        results[f"len_{ctx_len}"] = {
+            "exact_acc": round(hits / max(len(nlls), 1), 4),
+            "digit_nll": round(sum(nlls) / max(len(nlls), 1), 4),
+            "trials": len(nlls),
+        }
+    return results
+
+
+@torch.no_grad()
+def evaluate_icl_induction(
+    model: GPT,
+    tok: MultiDomainTokenizer,
+    device: torch.device,
+    trials: int = 32,
+    seed: int = 456,
+) -> dict:
+    """Measure in-context induction head strength (1-shot vs 8-shot repeated key->val copy NLL)."""
+    rng = random.Random(seed)
+    words = [
+        "apple", "river", "cloud", "stone", "flame", "metal", "spark", "frost",
+        "cedar", "orbit", "prism", "vapor", "flint", "amber", "delta", "nexus",
+        "coral", "lunar", "pulse", "grain", "ridge", "bloom", "crest", "drift",
+    ]
+    nll_1shot, nll_8shot = [], []
+    acc_1shot, acc_8shot = 0, 0
+
+    for _ in range(trials):
+        keys = rng.sample(words, 8)
+        vals = [f"{rng.randint(100, 999)}" for _ in range(8)]
+        target_k, target_v = keys[0], vals[0]
+
+        # 1-shot: pair appears once, then queried immediately
+        p1 = f"Key: {target_k} -> Value: {target_v}\nKey: {target_k} -> Value: "
+        n1, e1 = _score_continuation_nll(model, tok.encode(p1, prepend="<|bos|>"), tok.encode(target_v), device)
+        nll_1shot.append(n1)
+        acc_1shot += int(e1)
+
+        # 8-shot: 8 pairs listed, then first pair queried again (requires long-range retrieval + induction)
+        lines = [f"Key: {k} -> Value: {v}" for k, v in zip(keys, vals)]
+        p8 = "\n".join(lines) + f"\nKey: {target_k} -> Value: "
+        n8, e8 = _score_continuation_nll(model, tok.encode(p8, prepend="<|bos|>"), tok.encode(target_v), device)
+        nll_8shot.append(n8)
+        acc_8shot += int(e8)
+
+    return {
+        "icl_1shot_nll": round(sum(nll_1shot) / trials, 4),
+        "icl_1shot_acc": round(acc_1shot / trials, 4),
+        "icl_8shot_nll": round(sum(nll_8shot) / trials, 4),
+        "icl_8shot_acc": round(acc_8shot / trials, 4),
+    }
+
+
+# Clean curated zero-shot multiple-choice probe (4 options each -> 25% random baseline)
+MCQ_ITEMS: List[Tuple[str, List[str], int]] = [
+    ("Water freezes at 0 degrees Celsius and boils at", [" 100 degrees Celsius.", " 50 degrees Celsius.", " 200 degrees Celsius.", " 10 degrees Celsius."], 0),
+    ("The planet closest to the Sun in our solar system is", [" Venus.", " Mercury.", " Mars.", " Jupiter."], 1),
+    ("In Python, the keyword used to define a function is", [" func", " function", " def", " lambda_fn"], 2),
+    ("A triangle has interior angles that always sum to", [" 90 degrees.", " 180 degrees.", " 270 degrees.", " 360 degrees."], 1),
+    ("Photosynthesis is the process by which green plants convert sunlight into", [" chemical energy.", " sound waves.", " magnetic fields.", " nuclear radiation."], 0),
+    ("The chemical symbol for gold on the periodic table is", [" Gd.", " Go.", " Ag.", " Au."], 3),
+    ("In computer science, a stack data structure follows the order", [" First In First Out.", " Last In First Out.", " Random Access.", " Priority Order."], 1),
+    ("The capital city of France is", [" Berlin.", " Madrid.", " Paris.", " Rome."], 2),
+    ("If a rectangle has width 4 and height 5, its area is", [" 9.", " 18.", " 20.", " 25."], 2),
+    ("The force that keeps planets orbiting around the Sun is", [" friction.", " gravity.", " buoyancy.", " magnetism."], 1),
+    ("In binary notation, the decimal number 8 is written as", [" 1000.", " 0111.", " 1010.", " 1100."], 0),
+    ("Human DNA is structured as a", [" single straight line.", " double helix.", " flat square grid.", " hollow sphere."], 1),
+    ("In Python, len([10, 20, 30]) evaluates to", [" 2.", " 3.", " 30.", " 60."], 1),
+    ("Sound travels fastest through", [" vacuum.", " air.", " water.", " solid steel."], 3),
+    ("The largest ocean on Earth is the", [" Atlantic Ocean.", " Indian Ocean.", " Pacific Ocean.", " Arctic Ocean."], 2),
+    ("A prime number is an integer greater than 1 whose only positive divisors are", [" 1 and itself.", " 2 and 3.", " all even numbers.", " zero and one."], 0),
+    ("In HTTP, the status code 404 indicates", [" OK.", " Created.", " Not Found.", " Internal Server Error."], 2),
+    ("When you drop an ice cube into a glass of warm water, the ice", [" freezes the room.", " melts as heat transfers into it.", " turns directly into steel.", " grows heavier."], 1),
+    ("The powerhouse organelle responsible for producing ATP in eukaryotic cells is the", [" ribosome.", " mitochondrion.", " vacuole.", " cell wall."], 1),
+    ("In Git, the command to create a snapshot of staged changes is git", [" clone.", " commit.", " grep.", " blame."], 1),
+    ("Two parallel lines in Euclidean geometry", [" intersect once.", " intersect twice.", " never intersect.", " form a circle."], 2),
+    ("The speed of light in a vacuum is approximately", [" 300 kilometers per second.", " 300,000 kilometers per second.", " 30 kilometers per hour.", " 3,000 meters per second."], 1),
+    ("In Python, a dictionary maps", [" keys to values.", " files to folders.", " integers to booleans only.", " loops to classes."], 0),
+    ("The process by which liquid water turns into water vapor is called", [" condensation.", " evaporation.", " freezing.", " deposition."], 1),
+]
+
+
+@torch.no_grad()
+def evaluate_mcq(model: GPT, tok: MultiDomainTokenizer, device: torch.device) -> dict:
+    correct = 0
+    for prompt, choices, ans_idx in MCQ_ITEMS:
+        p_ids = tok.encode(prompt, prepend="<|bos|>")
+        scores = []
+        for choice in choices:
+            c_ids = tok.encode(choice)
+            nll, _ = _score_continuation_nll(model, p_ids, c_ids, device)
+            scores.append(nll)
+        pred = min(range(len(scores)), key=lambda i: scores[i])
+        correct += int(pred == ans_idx)
+    return {
+        "mcq_acc": round(correct / len(MCQ_ITEMS), 4),
+        "mcq_correct": correct,
+        "mcq_total": len(MCQ_ITEMS),
+    }
+
+
+def evaluate_tier2(ckpt_dir: str, device: str = "cuda", save_json: str | None = None) -> dict:
+    t0 = time.time()
+    dev = torch.device(device if torch.cuda.is_available() else "cpu")
+    model, _ = load_checkpoint(ckpt_dir, device=dev)
+    tok = MultiDomainTokenizer.from_directory(TOKENIZER_DIR)
+
+    passkey = evaluate_passkey(model, tok, dev)
+    icl = evaluate_icl_induction(model, tok, dev)
+    mcq = evaluate_mcq(model, tok, dev)
+    dt = time.time() - t0
+
+    report = {
+        "ckpt_dir": ckpt_dir,
+        "passkey": passkey,
+        "icl": icl,
+        "mcq": mcq,
+        "elapsed_s": round(dt, 2),
+    }
+    if save_json:
+        with open(save_json, "w") as f:
+            json.dump(report, f, indent=2)
+    return report
+
+
+def format_tier2_report(r: dict) -> str:
+    lines = [f"=== Tier-2 Guardrail Suite ({r['elapsed_s']:.1f}s) ==="]
+    lines.append("  --- Passkey Retrieval (Needle-in-a-Haystack) ---")
+    for k, v in r["passkey"].items():
+        lines.append(f"  {k:10s}: exact_acc={v['exact_acc']*100:5.1f}% | digit_nll={v['digit_nll']:.4f}")
+    icl = r["icl"]
+    lines.append(
+        f"  ICL Copy  : 1-shot acc={icl['icl_1shot_acc']*100:5.1f}% (nll={icl['icl_1shot_nll']:.4f}) | "
+        f"8-shot acc={icl['icl_8shot_acc']*100:5.1f}% (nll={icl['icl_8shot_nll']:.4f})"
+    )
+    mcq = r["mcq"]
+    lines.append(f"  Zero-Shot : {mcq['mcq_acc']*100:5.1f}% ({mcq['mcq_correct']}/{mcq['mcq_total']}, random=25.0%)")
+    return "\n".join(lines)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Tier-2 Downstream & Long-Context Guardrail Eval")
+    p.add_argument("--ckpt", type=str, required=True, help="Path to run directory containing config.json + model.safetensors")
+    p.add_argument("--device", type=str, default="cuda")
+    args = p.parse_args()
+    out_json = os.path.join(args.ckpt, "eval_tier2.json")
+    report = evaluate_tier2(args.ckpt, device=args.device, save_json=out_json)
+    print(format_tier2_report(report))
+
+
+if __name__ == "__main__":
+    main()
