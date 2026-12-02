@@ -38,6 +38,8 @@ class GPTConfig:
     dropout: float = 0.0      # 0.0 for multi-billion-token pretraining
     bias: bool = False        # Bias-free linears (cleaner & slightly faster than original GPT-2)
     tie_weights: bool = True  # Share weights between input wte and output lm_head
+    use_rope: bool = True     # Rotary positional embeddings (False = vanilla GPT-2 learned wpe)
+    rope_base: float = 100000.0  # High RoPE base (100k) for clean long-context extrapolation
     use_fp8: bool = False     # Use Blackwell 1x32 MXFP8 Linear kernels during CUDA training
     use_fused_ce: bool = True # Chunked in-place Triton CE (avoids 4.3 GB fp32 logits spike)
 
@@ -48,6 +50,30 @@ class GPTConfig:
 def _make_linear(in_features: int, out_features: int, cfg: GPTConfig) -> nn.Linear:
     cls = MXFP8Linear if cfg.use_fp8 else nn.Linear
     return cls(in_features, out_features, bias=cfg.bias)
+
+
+def precompute_rope_cache(
+    seq_len: int,
+    head_dim: int,
+    base: float = 100000.0,
+    device: torch.device | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute half-split (GPT-NeoX / Llama) RoPE cos & sin tables: (1, 1, T, head_dim // 2)."""
+    inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
+    t = torch.arange(seq_len, dtype=torch.float32, device=device)
+    freqs = torch.outer(t, inv_freq)  # (T, head_dim // 2)
+    cos = freqs.cos()[None, None, :, :]
+    sin = freqs.sin()[None, None, :, :]
+    return cos, sin
+
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply rotary positional embedding to (B, n_head, T, head_dim) tensor."""
+    half = x.shape[-1] // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    c = cos.to(dtype=x.dtype)
+    s = sin.to(dtype=x.dtype)
+    return torch.cat((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1)
 
 
 class CausalSelfAttention(nn.Module):
@@ -66,7 +92,12 @@ class CausalSelfAttention(nn.Module):
         self.c_proj = _make_linear(cfg.n_embd, cfg.n_embd, cfg)
         self.resid_drop = nn.Dropout(cfg.dropout)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor | None = None,
+        sin: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         B, T, C = x.shape
 
         # 1. Project x into Q, K, V and split into (B, n_head, T, head_dim)
@@ -75,6 +106,11 @@ class CausalSelfAttention(nn.Module):
         q = q.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
         k = k.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+
+        # 1b. Apply RoPE to Q and K if enabled
+        if cos is not None and sin is not None:
+            q = apply_rope(q, cos, sin)
+            k = apply_rope(k, cos, sin)
 
         # 2. Scaled Dot-Product Attention with causal mask:
         #    softmax((Q @ K^T) / sqrt(head_dim) + causal_mask) @ V
@@ -121,8 +157,13 @@ class Block(nn.Module):
         self.ln_2 = nn.LayerNorm(cfg.n_embd, bias=cfg.bias)
         self.mlp = MLP(cfg)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.ln_1(x))
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor | None = None,
+        sin: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x = x + self.attn(self.ln_1(x), cos=cos, sin=sin)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -135,7 +176,14 @@ class GPT(nn.Module):
         self.cfg = cfg
 
         self.wte = nn.Embedding(cfg.vocab_size, cfg.n_embd)
-        self.wpe = nn.Embedding(cfg.seq_len, cfg.n_embd)
+        self.wpe = None if cfg.use_rope else nn.Embedding(cfg.seq_len, cfg.n_embd)
+        if cfg.use_rope:
+            cos, sin = precompute_rope_cache(cfg.seq_len, cfg.n_embd // cfg.n_head, base=cfg.rope_base)
+            self.register_buffer("rope_cos", cos, persistent=False)
+            self.register_buffer("rope_sin", sin, persistent=False)
+        else:
+            self.rope_cos = None
+            self.rope_sin = None
         self.drop = nn.Dropout(cfg.dropout)
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
         self.ln_f = nn.LayerNorm(cfg.n_embd, bias=cfg.bias)
@@ -171,7 +219,8 @@ class GPT(nn.Module):
                 seen.add(p.data_ptr())
                 total += p.numel()
         if non_embedding:
-            total -= self.wpe.weight.numel()
+            if self.wpe is not None:
+                total -= self.wpe.weight.numel()
             if self.cfg.tie_weights:
                 total -= self.wte.weight.numel()
         return total
@@ -194,13 +243,19 @@ class GPT(nn.Module):
         B, T = idx.shape
         assert T <= self.cfg.seq_len, f"Sequence length {T} exceeds model seq_len {self.cfg.seq_len}"
 
-        # 1. Embed tokens + positions
-        pos = torch.arange(0, T, dtype=torch.long, device=idx.device)
-        x = self.drop(self.wte(idx) + self.wpe(pos))
+        # 1. Embed tokens (+ learned positions only when not using RoPE)
+        x = self.wte(idx)
+        if self.wpe is not None:
+            pos = torch.arange(0, T, dtype=torch.long, device=idx.device)
+            x = x + self.wpe(pos)
+        x = self.drop(x)
+
+        cos = self.rope_cos[:, :, :T, :] if self.rope_cos is not None else None
+        sin = self.rope_sin[:, :, :T, :] if self.rope_sin is not None else None
 
         # 2. Pass through all Transformer blocks
         for block in self.blocks:
-            x = block(x)
+            x = block(x, cos=cos, sin=sin)
 
         # 3. Final normalization + vocabulary head / fused cross-entropy
         x = self.ln_f(x)
