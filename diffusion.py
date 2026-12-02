@@ -189,7 +189,7 @@ class BlockDiffusionLM(nn.Module):
             total -= self.wte.weight.numel()
         return total
 
-    def forward_train_or_elbo(
+    def forward(
         self,
         x_clean: torch.Tensor,
         x_noisy: torch.Tensor,
@@ -340,7 +340,7 @@ def evaluate_bd3_bpb_suite(
                 t_tok = torch.full_like(x_clean, t_val, dtype=torch.float32)
                 mask_bool = torch.rand_like(t_tok) < t_val
                 x_noisy = torch.where(mask_bool, torch.full_like(x_clean, model.mask_token_id), x_clean)
-                nats = model.forward_train_or_elbo(
+                nats = model(
                     x_clean, x_noisy, mask_bool, t_tok, block_mask=block_mask, reduction="none"
                 )
                 nbytes = token_bytes[x_clean]
@@ -469,7 +469,7 @@ def main():
                 x_clean, _, _ = next(data_iter)
                 x_noisy, mask_bool, t_tok = sample_bd3_noise(x_clean, a.block_size, raw_model.mask_token_id)
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_cuda):
-                    loss = model.forward_train_or_elbo(x_clean, x_noisy, mask_bool, t_tok, block_mask=block_mask)
+                    loss = model(x_clean, x_noisy, mask_bool, t_tok, block_mask=block_mask)
                     (loss / grad_accum).backward()
                 loss_acc += loss.detach() / grad_accum
 
@@ -522,7 +522,7 @@ def main():
         save_file(state, os.path.join(save_dir, "model.safetensors"))
 
         if not a.skip_eval:
-            rep = evaluate_bd3_bpb_suite(raw_model, block_mask, seq_len=a.seq_len, batch_size=a.micro_batch_size, device=device)
+            rep = evaluate_bd3_bpb_suite(model, block_mask, seq_len=a.seq_len, batch_size=a.micro_batch_size, device=device)
             print(f"\n=== BD3-LM 6-Domain NELBO BPB ({rep['elapsed_s']:.1f}s) ===")
             print(f"  composite_nelbo_bpb : {rep['composite_nelbo_bpb']:.6f}")
             for dom, val in rep["domain_nelbo_bpb"].items():
