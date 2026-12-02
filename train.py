@@ -37,13 +37,17 @@ SAMPLE_PROMPTS = [
 
 @dataclass
 class TrainConfig:
-    # Model size & architecture (GPT-2 Small default: ~110.1M params with RoPE & 32K tied vocab)
+    # Model size & architecture (GPT-2 Small default: ~110.2M params with RoPE & 32K tied vocab)
     n_layer: int = 12
     n_head: int = 12
     n_embd: int = 768
     seq_len: int = DEFAULT_SEQ_LEN
     use_rope: bool = True
     rope_base: float = 100000.0
+    norm_type: str = "rmsnorm"
+    use_qk_norm: bool = True
+    mlp_act: str = "relu2"
+    use_attn_gate: bool = True
 
     # Batching
     micro_batch_size: int = 32         # Sequences per micro-step (32 * 2048 = 65,536 tok)
@@ -220,6 +224,10 @@ def train(cfg: TrainConfig) -> None:
         n_embd=cfg.n_embd,
         use_rope=cfg.use_rope,
         rope_base=cfg.rope_base,
+        norm_type=cfg.norm_type,
+        use_qk_norm=cfg.use_qk_norm,
+        mlp_act=cfg.mlp_act,
+        use_attn_gate=cfg.use_attn_gate,
         use_fp8=fp8_active,
         use_fused_ce=cfg.use_fused_ce,
     )
@@ -430,6 +438,10 @@ def parse_args() -> TrainConfig:
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--no-rope", action="store_true")
     p.add_argument("--rope-base", type=float, default=100000.0)
+    p.add_argument("--norm-type", type=str, default="rmsnorm", choices=["rmsnorm", "layernorm"])
+    p.add_argument("--no-qk-norm", action="store_true")
+    p.add_argument("--mlp-act", type=str, default="relu2", choices=["relu2", "gelu"])
+    p.add_argument("--no-attn-gate", action="store_true")
     p.add_argument("--no-fp8", action="store_true")
     p.add_argument("--no-fused-ce", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
@@ -456,6 +468,10 @@ def parse_args() -> TrainConfig:
         compile=not a.no_compile,
         use_rope=not a.no_rope,
         rope_base=a.rope_base,
+        norm_type=a.norm_type,
+        use_qk_norm=not a.no_qk_norm,
+        mlp_act=a.mlp_act,
+        use_attn_gate=not a.no_attn_gate,
         use_fp8=not a.no_fp8,
         use_fused_ce=not a.no_fused_ce,
         skip_eval=a.skip_eval,

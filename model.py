@@ -40,6 +40,10 @@ class GPTConfig:
     tie_weights: bool = True  # Share weights between input wte and output lm_head
     use_rope: bool = True     # Rotary positional embeddings (False = vanilla GPT-2 learned wpe)
     rope_base: float = 100000.0  # High RoPE base (100k) for clean long-context extrapolation
+    norm_type: str = "rmsnorm"   # "rmsnorm" (parameterless F.rms_norm) or "layernorm"
+    use_qk_norm: bool = True     # RMSNorm on Q and K after RoPE (stabilizes attention logits)
+    mlp_act: str = "relu2"       # "relu2" (ReLU^2) or "gelu"
+    use_attn_gate: bool = True   # Per-head sigmoid attention gate (2 * sigmoid(gate), zero-init)
     use_fp8: bool = False     # Use Blackwell 1x32 MXFP8 Linear kernels during CUDA training
     use_fused_ce: bool = True # Chunked in-place Triton CE (avoids 4.3 GB fp32 logits spike)
 
@@ -50,6 +54,24 @@ class GPTConfig:
 def _make_linear(in_features: int, out_features: int, cfg: GPTConfig) -> nn.Linear:
     cls = MXFP8Linear if cfg.use_fp8 else nn.Linear
     return cls(in_features, out_features, bias=cfg.bias)
+
+
+class RMSNorm(nn.Module):
+    """Parameterless RMSNorm using PyTorch's fused F.rms_norm kernel."""
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.dim = dim
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.rms_norm(x, (self.dim,), eps=self.eps)
+
+
+def _make_norm(dim: int, cfg: GPTConfig) -> nn.Module:
+    if cfg.norm_type == "rmsnorm":
+        return RMSNorm(dim)
+    return nn.LayerNorm(dim, bias=cfg.bias)
 
 
 def precompute_rope_cache(
@@ -85,9 +107,13 @@ class CausalSelfAttention(nn.Module):
         self.n_head = cfg.n_head
         self.head_dim = cfg.n_embd // cfg.n_head
         self.dropout = cfg.dropout
+        self.use_qk_norm = cfg.use_qk_norm
+        self.use_attn_gate = cfg.use_attn_gate
 
         # Single fused projection for Query, Key, Value: (n_embd -> 3 * n_embd)
         self.c_attn = _make_linear(cfg.n_embd, 3 * cfg.n_embd, cfg)
+        # Optional Qwen3-Next per-head sigmoid gate (zero-init -> 2*sigmoid(0) = 1.0 identity)
+        self.c_gate = nn.Linear(cfg.n_embd, cfg.n_head, bias=False) if cfg.use_attn_gate else None
         # Output projection back into the residual stream
         self.c_proj = _make_linear(cfg.n_embd, cfg.n_embd, cfg)
         self.resid_drop = nn.Dropout(cfg.dropout)
@@ -112,6 +138,11 @@ class CausalSelfAttention(nn.Module):
             q = apply_rope(q, cos, sin)
             k = apply_rope(k, cos, sin)
 
+        # 1c. Apply QK-Norm (RMSNorm per head) to stabilize attention logits
+        if self.use_qk_norm:
+            q = F.rms_norm(q, (self.head_dim,))
+            k = F.rms_norm(k, (self.head_dim,))
+
         # 2. Scaled Dot-Product Attention with causal mask:
         #    softmax((Q @ K^T) / sqrt(head_dim) + causal_mask) @ V
         y = F.scaled_dot_product_attention(
@@ -123,6 +154,11 @@ class CausalSelfAttention(nn.Module):
             is_causal=True,
         )
 
+        # 2b. Optional per-head sigmoid gate (eliminates attention sinks)
+        if self.c_gate is not None:
+            gate = 2.0 * torch.sigmoid(self.c_gate(x))  # (B, T, n_head)
+            y = y * gate.transpose(1, 2).unsqueeze(-1)
+
         # 3. Reassemble all heads side-by-side: (B, T, C) and project out
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         y = self.resid_drop(self.c_proj(y))
@@ -130,18 +166,22 @@ class CausalSelfAttention(nn.Module):
 
 
 class MLP(nn.Module):
-    """Position-wise 2-layer feed-forward network (expand 4x -> GELU -> project back)."""
+    """Position-wise 2-layer feed-forward network (expand 4x -> ReLU^2 or GELU -> project back)."""
 
     def __init__(self, cfg: GPTConfig):
         super().__init__()
         hidden = cfg.mlp_ratio * cfg.n_embd
+        self.act = cfg.mlp_act
         self.c_fc = _make_linear(cfg.n_embd, hidden, cfg)
         self.c_proj = _make_linear(hidden, cfg.n_embd, cfg)
         self.dropout = nn.Dropout(cfg.dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.c_fc(x)
-        x = F.gelu(x, approximate="tanh")
+        if self.act == "relu2":
+            x = F.relu(x).square()
+        else:
+            x = F.gelu(x, approximate="tanh")
         x = self.c_proj(x)
         x = self.dropout(x)
         return x
@@ -152,9 +192,9 @@ class Block(nn.Module):
 
     def __init__(self, cfg: GPTConfig):
         super().__init__()
-        self.ln_1 = nn.LayerNorm(cfg.n_embd, bias=cfg.bias)
+        self.ln_1 = _make_norm(cfg.n_embd, cfg)
         self.attn = CausalSelfAttention(cfg)
-        self.ln_2 = nn.LayerNorm(cfg.n_embd, bias=cfg.bias)
+        self.ln_2 = _make_norm(cfg.n_embd, cfg)
         self.mlp = MLP(cfg)
 
     def forward(
@@ -186,7 +226,7 @@ class GPT(nn.Module):
             self.rope_sin = None
         self.drop = nn.Dropout(cfg.dropout)
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
-        self.ln_f = nn.LayerNorm(cfg.n_embd, bias=cfg.bias)
+        self.ln_f = _make_norm(cfg.n_embd, cfg)
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
 
         # GPT-2 initialization
@@ -196,6 +236,8 @@ class GPT(nn.Module):
         for block in self.blocks:
             nn.init.normal_(block.attn.c_proj.weight, mean=0.0, std=resid_std)
             nn.init.normal_(block.mlp.c_proj.weight, mean=0.0, std=resid_std)
+            if block.attn.c_gate is not None:
+                nn.init.zeros_(block.attn.c_gate.weight)
 
         # Tie input token embeddings and output unembedding matrix
         if cfg.tie_weights:
