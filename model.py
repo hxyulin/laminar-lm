@@ -56,6 +56,10 @@ class GPTConfig:
     use_attn_gate: bool = True   # Per-head sigmoid attention gate (2 * sigmoid(gate), zero-init)
     use_doc_mask: bool = True    # Strict intra-document causal masking (FlashAttention varlen)
     bos_token_id: int = 32752    # <|bos|> token ID for document boundaries
+    resid_type: str = "standard" # "standard", "attnres" (Block AttnRes), or "mhc" (Sinkhorn 4-stream)
+    attnres_blocks: int = 4      # Number of depth blocks for Block AttnRes (12L / 4 = 3L/block)
+    mhc_streams: int = 4         # Number of parallel residual streams for DeepSeek mHC
+    mhc_sinkhorn_iters: int = 5  # Sinkhorn-Knopp iterations for doubly-stochastic H_res
     use_fp8: bool = False     # Use Blackwell 1x32 MXFP8 Linear kernels during CUDA training
     use_fused_ce: bool = True # Chunked in-place Triton CE (avoids 4.3 GB fp32 logits spike)
 
@@ -237,15 +241,85 @@ class MLP(nn.Module):
         return x
 
 
+class BlockAttnResMixer(nn.Module):
+    """Depth-wise softmax attention over previous block summaries + running partial sum (Kimi AttnRes)."""
+
+    def __init__(self, dim: int):
+        super().__init__()
+        self.dim = dim
+        self.query = nn.Parameter(torch.zeros(dim))
+
+    def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
+        if len(sources) == 1:
+            return sources[0]
+        V = torch.stack(sources, dim=0)  # (S, B, T, D)
+        K = F.rms_norm(V, (self.dim,))
+        logits = torch.einsum("d,sbtd->sbt", self.query.to(K.dtype), K)
+        weights = F.softmax(logits.float(), dim=0).to(V.dtype)
+        return (weights.unsqueeze(-1) * V).sum(dim=0)
+
+
+class MHCSublayerWrapper(nn.Module):
+    """
+    DeepSeek Manifold-Constrained Hyper-Connections (mHC) around one sub-layer.
+    Maintains n parallel residual streams (B, T, n, D) mixed via Sinkhorn-Knopp
+    doubly-stochastic H_res matrices for guaranteed bounded signal norms.
+    """
+
+    def __init__(self, dim: int, n_streams: int = 4, sinkhorn_iters: int = 5):
+        super().__init__()
+        self.dim = dim
+        self.n = n_streams
+        self.sinkhorn_iters = sinkhorn_iters
+        self.phi = nn.Linear(dim, n_streams + n_streams + n_streams * n_streams, bias=False)
+        nn.init.zeros_(self.phi.weight)
+        # Initialize near identity: uniform pre-read, unit post-write, diagonal H_res
+        self.b_pre = nn.Parameter(torch.zeros(n_streams))
+        self.b_post = nn.Parameter(torch.zeros(n_streams))
+        eye = torch.eye(n_streams)
+        self.b_res = nn.Parameter(3.0 * eye - 1.0 * (1.0 - eye))
+
+    def _sinkhorn(self, logits: torch.Tensor) -> torch.Tensor:
+        # Doubly-stochastic projection in fp32 for clean numerical stability
+        M = torch.exp(logits.float().clamp(-10.0, 10.0))
+        for _ in range(self.sinkhorn_iters):
+            M = M / M.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            M = M / M.sum(dim=-2, keepdim=True).clamp_min(1e-6)
+        return M
+
+    def pre_mix(self, x_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (sublayer_input (B, T, D), H_res (B, T, n, n), H_post (B, T, n))."""
+        u = F.rms_norm(x_streams.mean(dim=-2), (self.dim,))
+        raw = self.phi(u)
+        r_pre, r_post, r_res = raw.split([self.n, self.n, self.n * self.n], dim=-1)
+        h_pre = F.softmax((r_pre + self.b_pre).float(), dim=-1).to(x_streams.dtype)
+        h_post = (2.0 * torch.sigmoid((r_post + self.b_post).float())).to(x_streams.dtype)
+        h_res = self._sinkhorn(r_res.view(*x_streams.shape[:2], self.n, self.n) + self.b_res).to(x_streams.dtype)
+        x_in = torch.einsum("btn,btnd->btd", h_pre, x_streams)
+        return x_in, h_res, h_post
+
+    @staticmethod
+    def post_mix(x_streams: torch.Tensor, y: torch.Tensor, h_res: torch.Tensor, h_post: torch.Tensor) -> torch.Tensor:
+        mixed = torch.einsum("btnm,btmd->btnd", h_res, x_streams)
+        return mixed + h_post.unsqueeze(-1) * y.unsqueeze(-2)
+
+
 class Block(nn.Module):
     """One Pre-Norm Transformer block: Attention sub-layer + MLP sub-layer with residual skips."""
 
     def __init__(self, cfg: GPTConfig):
         super().__init__()
+        self.resid_type = cfg.resid_type
         self.ln_1 = _make_norm(cfg.n_embd, cfg)
         self.attn = CausalSelfAttention(cfg)
         self.ln_2 = _make_norm(cfg.n_embd, cfg)
         self.mlp = MLP(cfg)
+        if cfg.resid_type == "attnres":
+            self.attnres_1 = BlockAttnResMixer(cfg.n_embd)
+            self.attnres_2 = BlockAttnResMixer(cfg.n_embd)
+        elif cfg.resid_type == "mhc":
+            self.mhc_1 = MHCSublayerWrapper(cfg.n_embd, cfg.mhc_streams, cfg.mhc_sinkhorn_iters)
+            self.mhc_2 = MHCSublayerWrapper(cfg.n_embd, cfg.mhc_streams, cfg.mhc_sinkhorn_iters)
 
     def forward(
         self,
@@ -254,6 +328,16 @@ class Block(nn.Module):
         sin: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.resid_type == "mhc":
+            x_in, h_res, h_post = self.mhc_1.pre_mix(x)
+            y = self.attn(self.ln_1(x_in), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+            x = self.mhc_1.post_mix(x, y, h_res, h_post)
+
+            x_in, h_res, h_post = self.mhc_2.pre_mix(x)
+            y = self.mlp(self.ln_2(x_in))
+            x = self.mhc_2.post_mix(x, y, h_res, h_post)
+            return x
+
         x = x + self.attn(self.ln_1(x), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
         x = x + self.mlp(self.ln_2(x))
         return x
@@ -278,6 +362,7 @@ class GPT(nn.Module):
             self.rope_sin = None
         self.drop = nn.Dropout(cfg.dropout)
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
+        self.attnres_final = BlockAttnResMixer(cfg.n_embd) if cfg.resid_type == "attnres" else None
         self.ln_f = _make_norm(cfg.n_embd, cfg)
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
 
@@ -290,6 +375,9 @@ class GPT(nn.Module):
             nn.init.normal_(block.mlp.c_proj.weight, mean=0.0, std=resid_std)
             if block.attn.c_gate is not None:
                 nn.init.zeros_(block.attn.c_gate.weight)
+            if cfg.resid_type == "mhc":
+                nn.init.zeros_(block.mhc_1.phi.weight)
+                nn.init.zeros_(block.mhc_2.phi.weight)
 
         # Tie input token embeddings and output unembedding matrix
         if cfg.tie_weights:
@@ -354,8 +442,35 @@ class GPT(nn.Module):
             sin = self.rope_sin[:T].unsqueeze(0) if self.rope_sin is not None else None
 
         # 2. Pass through all Transformer blocks
-        for block in self.blocks:
-            x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+        if self.cfg.resid_type == "attnres":
+            # Block AttnRes: depth-wise attention over completed block summaries + running partial sum
+            block_size = max(1, self.cfg.n_layer // max(1, self.cfg.attnres_blocks))
+            blocks_hist: list[torch.Tensor] = [x]
+            partial: torch.Tensor | None = None
+            for i, block in enumerate(self.blocks):
+                srcs = blocks_hist if partial is None else (blocks_hist + [partial])
+                h = block.attnres_1(srcs)
+                out_attn = block.attn(block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+                partial = out_attn if partial is None else (partial + out_attn)
+
+                srcs = blocks_hist + [partial]
+                h = block.attnres_2(srcs)
+                out_mlp = block.mlp(block.ln_2(h))
+                partial = partial + out_mlp
+
+                if (i + 1) % block_size == 0 or (i + 1) == self.cfg.n_layer:
+                    blocks_hist.append(partial)
+                    partial = None
+            x = self.attnres_final(blocks_hist)
+        elif self.cfg.resid_type == "mhc":
+            # DeepSeek mHC: expand into n parallel streams, collapse by mean before ln_f
+            x_streams = x.unsqueeze(-2).expand(-1, -1, self.cfg.mhc_streams, -1).contiguous()
+            for block in self.blocks:
+                x_streams = block(x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+            x = x_streams.mean(dim=-2)
+        else:
+            for block in self.blocks:
+                x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
 
         # 3. Final normalization + vocabulary head / fused cross-entropy
         x = self.ln_f(x)
