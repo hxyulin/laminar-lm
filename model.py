@@ -24,6 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from deltanet import GatedDeltaNetLayer
 from ops import (
     MXFP8Linear,
     build_doc_mask_inputs,
@@ -41,6 +42,7 @@ class GPTConfig:
     n_head: int = 12          # Number of query attention heads (head_dim = n_embd // n_head = 64)
     n_kv_head: int = 4        # KV heads for GQA (4 = 3:1 GQA winner; ignored for MHA/MLA)
     attn_type: str = "gqa"    # "gqa" (default winner), "mha", or "mla"
+    layer_pattern: str = "A"  # Repeating mixer pattern: "A"=SoftmaxAttn, "D"=GatedDeltaNet (e.g. "DDDA")
     kv_lora_rank: int = 256   # MLA compressed KV latent dimension (multiple of 128 for MXFP8)
     mla_rope_dim: int = 32    # MLA decoupled RoPE head dimension (head_dim = nope_dim + rope_dim)
     n_embd: int = 768         # Residual stream width (d_model)
@@ -313,13 +315,17 @@ class MHCSublayerWrapper(nn.Module):
 
 
 class Block(nn.Module):
-    """One Pre-Norm Transformer block: Attention sub-layer + MLP sub-layer with residual skips."""
+    """One Pre-Norm Transformer block: Attention/DeltaNet mixer + MLP sub-layer with residual skips."""
 
-    def __init__(self, cfg: GPTConfig):
+    def __init__(self, cfg: GPTConfig, mixer_kind: str = "A"):
         super().__init__()
         self.resid_type = cfg.resid_type
+        self.mixer_kind = mixer_kind
         self.ln_1 = _make_norm(cfg.n_embd, cfg)
-        self.attn = CausalSelfAttention(cfg)
+        if mixer_kind == "D":
+            self.attn = GatedDeltaNetLayer(cfg.n_embd, cfg.n_head, use_fp8=cfg.use_fp8, bias=cfg.bias)
+        else:
+            self.attn = CausalSelfAttention(cfg)
         self.ln_2 = _make_norm(cfg.n_embd, cfg)
         self.mlp = MLP(cfg)
         if cfg.resid_type == "attnres":
@@ -369,7 +375,10 @@ class GPT(nn.Module):
             self.rope_cos = None
             self.rope_sin = None
         self.drop = nn.Dropout(cfg.dropout)
-        self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
+        pat = cfg.layer_pattern or "A"
+        self.blocks = nn.ModuleList(
+            [Block(cfg, mixer_kind=pat[i % len(pat)]) for i in range(cfg.n_layer)]
+        )
         self.attnres_final = BlockAttnResMixer(cfg.n_embd) if cfg.resid_type == "attnres" else None
         self.ln_f = _make_norm(cfg.n_embd, cfg)
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
@@ -381,8 +390,13 @@ class GPT(nn.Module):
         for block in self.blocks:
             nn.init.normal_(block.attn.c_proj.weight, mean=0.0, std=resid_std)
             nn.init.normal_(block.mlp.c_proj.weight, mean=0.0, std=resid_std)
-            if block.attn.c_gate is not None:
+            if isinstance(block.attn, CausalSelfAttention) and block.attn.c_gate is not None:
                 nn.init.zeros_(block.attn.c_gate.weight)
+            if isinstance(block.attn, GatedDeltaNetLayer):
+                nn.init.zeros_(block.attn.c_gb.weight)
+                with torch.no_grad():
+                    block.attn.c_gb.bias[: cfg.n_head].fill_(-2.0)
+                    block.attn.c_gb.bias[cfg.n_head :].fill_(0.0)
             if cfg.resid_type == "mhc":
                 nn.init.zeros_(block.mhc_1.phi.weight)
                 nn.init.zeros_(block.mhc_2.phi.weight)

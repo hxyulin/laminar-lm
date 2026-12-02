@@ -43,6 +43,7 @@ class TrainConfig:
     n_head: int = 12
     n_kv_head: int = 4
     attn_type: str = "gqa"
+    layer_pattern: str = "A"
     kv_lora_rank: int = 256
     n_embd: int = 768
     seq_len: int = DEFAULT_SEQ_LEN
@@ -247,6 +248,7 @@ def train(cfg: TrainConfig) -> None:
         n_head=cfg.n_head,
         n_kv_head=cfg.n_kv_head,
         attn_type=cfg.attn_type,
+        layer_pattern=cfg.layer_pattern,
         kv_lora_rank=cfg.kv_lora_rank,
         n_embd=cfg.n_embd,
         use_rope=cfg.use_rope,
@@ -466,6 +468,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--n-head", type=int, default=12)
     p.add_argument("--n-kv-head", type=int, default=4)
     p.add_argument("--attn-type", type=str, default="gqa", choices=["mha", "gqa", "mla"])
+    p.add_argument("--layer-pattern", type=str, default="A")
     p.add_argument("--kv-lora-rank", type=int, default=256)
     p.add_argument("--n-embd", type=int, default=768)
     p.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
@@ -508,6 +511,7 @@ def parse_args() -> TrainConfig:
         n_head=a.n_head,
         n_kv_head=a.n_kv_head,
         attn_type=a.attn_type,
+        layer_pattern=a.layer_pattern,
         kv_lora_rank=a.kv_lora_rank,
         n_embd=a.n_embd,
         seq_len=a.seq_len,
