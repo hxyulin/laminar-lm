@@ -42,3 +42,14 @@ All Tier-1 runs use a fixed **15-minute (900s)** wall-clock budget on Talos (`1x
 
 | # | Run Name | Architecture & Notes | Params (Total / Active) | Steps / Tokens | tok/s (Active MFU) | **`composite_bpb`** | `web` | `edu` | `longdoc` | `code` | `math` | `chat` | `pos_1024_2048` / Tier-2 |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 13 | `v13_sparse_moe` | DeepSeek-V3 Fine-Grained Sparse MoE (`8` routed `1024d` top-2 via `torch._grouped_mm` BF16 + `1` shared `1024d` MXFP8, aux-loss-free bias, layers `2..11`, `mb=16`) | 195.2M / 100.8M | 688 / 180.4M | 200.0k (39.7%) | **1.065781** | 1.1095 | 1.1340 | 1.1426 | 0.8387 | 1.1500 | 0.9191 | `pos_1024_2048=1.1081`, Passkey `100/95/85/60%`, **Best 1-shot/8-shot ICL NLL (`0.3165` / `1.5188`)**, MCQ `37.5%`, **Best SFT gain (`+0.1783` BPB)** |
+
+### Phase-4b Native Rust + Candle Inference (`rust-infer/`, Apple Silicon)
+
+Zero-Python mmap `.safetensors` engine with incremental KV-cache, `3:1` GQA, half-split RoPE (`base=100k`), parameterless RMSNorm, QK-Norm, per-head `AttnGate`, and `ReLU²` MLP:
+
+| Checkpoint | Device & Dtype | Load Time | Prefill Throughput | KV-Cached Decode Throughput |
+|---|---|---:|---:|---:|
+| `v6_fused_relu2_gqa` (`100.8M`) | Apple Silicon Metal (`F16`) | `75.8 ms` | `1,847.8 tok/s` | **`211.6 tok/s`** |
+| `v6_fused_relu2_gqa` (`100.8M`) | Apple Silicon CPU (`F32`) | `67.7 ms` | `368.9 tok/s` | **`96.1 tok/s`** |
+| `v12_llm_jepa` (`100.8M` infer) | Apple Silicon Metal (`F16`) | `70.2 ms` | `517.5 tok/s` *(8-tok prompt)* | **`214.8 tok/s`** *(0% JEPA infer cost)* |
