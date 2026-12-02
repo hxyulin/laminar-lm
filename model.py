@@ -242,27 +242,30 @@ class MLP(nn.Module):
 
 
 class BlockAttnResMixer(nn.Module):
-    """Depth-wise softmax attention over previous block summaries + running partial sum (Kimi AttnRes)."""
+    """Depth-wise softmax attention over cached block summaries (V_hist, K_hist) + running partial sum."""
 
     def __init__(self, dim: int):
         super().__init__()
         self.dim = dim
         self.query = nn.Parameter(torch.zeros(dim))
 
-    def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
-        if len(sources) == 1:
-            return sources[0]
-        q = self.query.to(sources[0].dtype)
-        # Compute scalar logits per source without materializing a stacked (S, B, T, D) activation tensor
-        logits = torch.stack(
-            [(F.rms_norm(s, (self.dim,)) * q).sum(dim=-1) for s in sources],
-            dim=0,
-        )  # (S, B, T)
-        weights = F.softmax(logits.float(), dim=0).to(sources[0].dtype)
-        out = weights[0].unsqueeze(-1) * sources[0]
-        for i in range(1, len(sources)):
-            out = out + weights[i].unsqueeze(-1) * sources[i]
-        return out
+    def forward(
+        self,
+        v_hist: torch.Tensor,
+        k_hist: torch.Tensor,
+        partial: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q = self.query.to(v_hist.dtype)
+        logits_h = torch.einsum("d,sbtd->sbt", q, k_hist)
+        if partial is None:
+            if v_hist.size(0) == 1:
+                return v_hist[0]
+            w = F.softmax(logits_h.float(), dim=0).to(v_hist.dtype)
+            return torch.einsum("sbt,sbtd->btd", w, v_hist)
+        logit_p = (F.rms_norm(partial, (self.dim,)) * q).sum(dim=-1).unsqueeze(0)
+        logits = torch.cat((logits_h, logit_p), dim=0)
+        w = F.softmax(logits.float(), dim=0).to(v_hist.dtype)
+        return torch.einsum("sbt,sbtd->btd", w[:-1], v_hist) + w[-1].unsqueeze(-1) * partial
 
 
 class MHCSublayerWrapper(nn.Module):
@@ -449,25 +452,25 @@ class GPT(nn.Module):
 
         # 2. Pass through all Transformer blocks
         if self.cfg.resid_type == "attnres":
-            # Block AttnRes: depth-wise attention over completed block summaries + running partial sum
+            # Block AttnRes: cache normalized keys once per completed depth block
             block_size = max(1, self.cfg.n_layer // max(1, self.cfg.attnres_blocks))
-            blocks_hist: list[torch.Tensor] = [x]
+            v_hist = x.unsqueeze(0)
+            k_hist = F.rms_norm(x, (self.cfg.n_embd,)).unsqueeze(0)
             partial: torch.Tensor | None = None
             for i, block in enumerate(self.blocks):
-                srcs = blocks_hist if partial is None else (blocks_hist + [partial])
-                h = block.attnres_1(srcs)
+                h = block.attnres_1(v_hist, k_hist, partial)
                 out_attn = block.attn(block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
                 partial = out_attn if partial is None else (partial + out_attn)
 
-                srcs = blocks_hist + [partial]
-                h = block.attnres_2(srcs)
+                h = block.attnres_2(v_hist, k_hist, partial)
                 out_mlp = block.mlp(block.ln_2(h))
                 partial = partial + out_mlp
 
                 if (i + 1) % block_size == 0 or (i + 1) == self.cfg.n_layer:
-                    blocks_hist.append(partial)
+                    v_hist = torch.cat((v_hist, partial.unsqueeze(0)), dim=0)
+                    k_hist = torch.cat((k_hist, F.rms_norm(partial, (self.cfg.n_embd,)).unsqueeze(0)), dim=0)
                     partial = None
-            x = self.attnres_final(blocks_hist)
+            x = self.attnres_final(v_hist, k_hist, None)
         elif self.cfg.resid_type == "mhc":
             # DeepSeek mHC: expand into n parallel streams, collapse by mean before ln_f
             x_streams = x.unsqueeze(-2).expand(-1, -1, self.cfg.mhc_streams, -1).contiguous()

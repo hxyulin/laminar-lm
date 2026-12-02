@@ -292,7 +292,11 @@ def train(cfg: TrainConfig) -> None:
     try:
         # 3. Optimizer & optional torch.compile
         optimizer = build_optimizer(raw_model, cfg, device)
-        model = torch.compile(raw_model) if (cfg.compile and use_cuda) else raw_model
+        if cfg.compile and use_cuda:
+            torch._dynamo.config.cache_size_limit = 64
+            model = torch.compile(raw_model)
+        else:
+            model = raw_model
 
         # 4. Zero-overhead multi-domain dataloader (starts on Stage 1 weights)
         loader = MixedTokenLoader(
