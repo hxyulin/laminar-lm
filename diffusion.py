@@ -258,7 +258,7 @@ class BlockDiffusionLM(nn.Module):
             cos = self.rope_cos[:total].unsqueeze(0)
             sin = self.rope_sin[:total].unsqueeze(0)
 
-            for step_i in range(steps_per_step):
+            for step_i in range(steps_per_block):
                 is_masked = cur_blk[0].eq(self.mask_token_id)
                 if not is_masked.any():
                     break
@@ -283,7 +283,7 @@ class BlockDiffusionLM(nn.Module):
 
                 # Only unmask currently masked tokens with highest confidence
                 conf = torch.where(is_masked, conf, torch.full_like(conf, -1.0))
-                k_unmask = int(is_masked.sum().item()) if step_i == steps_per_step - 1 else min(unmask_per_step, int(is_masked.sum().item()))
+                k_unmask = int(is_masked.sum().item()) if step_i == steps_per_block - 1 else min(unmask_per_step, int(is_masked.sum().item()))
                 top_pos = torch.topk(conf, k=k_unmask).indices
                 cur_blk[0, top_pos] = sampled[top_pos]
 
