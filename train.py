@@ -26,6 +26,7 @@ from data.mix_config import DEFAULT_SEQ_LEN, STAGE1_WEIGHTS, STAGE2_WEIGHTS, VOC
 from data.tokenizer import MultiDomainTokenizer
 from eval.bpb_suite import evaluate_bpb_suite, format_bpb_report
 from ops import has_mxfp8_support
+from optim import build_muon_adamw
 from model import GPT, GPTConfig
 
 SAMPLE_PROMPTS = [
@@ -59,9 +60,15 @@ class TrainConfig:
     max_steps: int = 0
 
     # Optimizer & WSD schedule
-    lr: float = 6e-4
-    min_lr: float = 6e-5
-    weight_decay: float = 0.1
+    optimizer: str = "muon"            # "muon" (NorMuon + AdamW) or "adamw"
+    lr: float = 6e-4                   # Peak LR for pure AdamW mode
+    min_lr_ratio: float = 0.1          # Cooldown floor as a fraction of peak LR
+    muon_lr: float = 0.02              # Peak LR for 2D Transformer weights in Muon
+    muon_wd: float = 0.2               # Cautious weight decay for Muon groups
+    muon_momentum: float = 0.95        # Target Muon momentum (warmed 0.85 -> 0.95)
+    embed_lr: float = 0.008            # AdamW LR for tied wte / lm_head embeddings
+    scalar_lr: float = 0.003           # AdamW LR for small gates (c_gate) & 1D params
+    weight_decay: float = 0.1          # AdamW weight decay (pure AdamW mode)
     beta1: float = 0.9
     beta2: float = 0.95
     grad_clip: float = 1.0
@@ -83,8 +90,20 @@ class TrainConfig:
     wandb_host: str = os.environ.get("WANDB_BASE_URL", "")
 
 
-def build_optimizer(model: GPT, cfg: TrainConfig, device: torch.device) -> torch.optim.AdamW:
-    """Apply weight decay only to 2D+ weight matrices (not LayerNorm gains, biases, or 1D params)."""
+def build_optimizer(model: GPT, cfg: TrainConfig, device: torch.device) -> torch.optim.Optimizer:
+    """Build either NorMuon+AdamW (default) or pure fused AdamW with base_lr on every group."""
+    if cfg.optimizer == "muon":
+        return build_muon_adamw(
+            model,
+            muon_lr=cfg.muon_lr,
+            muon_wd=cfg.muon_wd,
+            muon_momentum=cfg.muon_momentum,
+            embed_lr=cfg.embed_lr,
+            scalar_lr=cfg.scalar_lr,
+            betas=(0.8, cfg.beta2),
+            use_compile=(cfg.compile and device.type == "cuda"),
+        )
+
     decay_params = []
     nodecay_params = []
     seen = set()
@@ -92,35 +111,33 @@ def build_optimizer(model: GPT, cfg: TrainConfig, device: torch.device) -> torch
         if not p.requires_grad or p.data_ptr() in seen:
             continue
         seen.add(p.data_ptr())
-        # Don't decay 1D params (LayerNorm/bias) or embedding tables
         if p.ndim >= 2 and "wte" not in name and "wpe" not in name:
             decay_params.append(p)
         else:
             nodecay_params.append(p)
 
     groups = [
-        {"params": decay_params, "weight_decay": cfg.weight_decay},
-        {"params": nodecay_params, "weight_decay": 0.0},
+        {"params": decay_params, "weight_decay": cfg.weight_decay, "base_lr": cfg.lr},
+        {"params": nodecay_params, "weight_decay": 0.0, "base_lr": cfg.lr},
     ]
-    use_fused = device.type == "cuda"
     return torch.optim.AdamW(
         groups,
         lr=cfg.lr,
         betas=(cfg.beta1, cfg.beta2),
-        fused=use_fused,
+        fused=(device.type == "cuda"),
     )
 
 
-def get_wsd_lr(progress: float, cfg: TrainConfig) -> float:
-    """Warmup -> Stable -> Linear Decay (WSD) schedule over progress in [0, 1]."""
+def get_wsd_lr_mult(progress: float, cfg: TrainConfig) -> float:
+    """Warmup -> Stable -> Linear Decay (WSD) multiplier over progress in [0, 1]."""
     progress = max(0.0, min(1.0, progress))
     if cfg.warmup_frac > 0.0 and progress < cfg.warmup_frac:
-        return cfg.lr * (progress / cfg.warmup_frac)
+        return progress / cfg.warmup_frac
     cooldown_start = 1.0 - cfg.cooldown_frac
     if cfg.cooldown_frac > 0.0 and progress > cooldown_start:
         t = (progress - cooldown_start) / cfg.cooldown_frac
-        return cfg.lr + t * (cfg.min_lr - cfg.lr)
-    return cfg.lr
+        return 1.0 + t * (cfg.min_lr_ratio - 1.0)
+    return 1.0
 
 
 def save_checkpoint(model: GPT, train_cfg: TrainConfig, save_dir: str, extra_meta: dict) -> str:
@@ -303,10 +320,15 @@ def train(cfg: TrainConfig) -> None:
                 in_stage2 = True
                 print(f"[step {step:5d}] Entering Stage 2 WSD cooldown (progress={progress:.3f})")
 
-            # Update learning rate
-            lr = get_wsd_lr(progress, cfg)
+            # Update learning rate (and Muon momentum warmup + WD decay)
+            lr_mult = get_wsd_lr_mult(progress, cfg)
+            muon_mom = 0.85 + min(1.0, step / 150.0) * (cfg.muon_momentum - 0.85)
             for group in optimizer.param_groups:
-                group["lr"] = lr
+                group["lr"] = group["base_lr"] * lr_mult
+                if group.get("kind") == "muon":
+                    group["momentum"] = muon_mom
+                    group["weight_decay"] = group["base_wd"] * (1.0 - progress)
+            lr = (cfg.muon_lr if cfg.optimizer == "muon" else cfg.lr) * lr_mult
 
             if use_cuda:
                 torch.cuda.synchronize()
@@ -432,8 +454,13 @@ def parse_args() -> TrainConfig:
     p.add_argument("--total-batch-tokens", type=int, default=262_144)
     p.add_argument("--time-budget-s", type=float, default=900.0)
     p.add_argument("--max-steps", type=int, default=0)
+    p.add_argument("--optimizer", type=str, default="muon", choices=["muon", "adamw"])
     p.add_argument("--lr", type=float, default=6e-4)
-    p.add_argument("--min-lr", type=float, default=6e-5)
+    p.add_argument("--min-lr-ratio", type=float, default=0.1)
+    p.add_argument("--muon-lr", type=float, default=0.02)
+    p.add_argument("--muon-wd", type=float, default=0.2)
+    p.add_argument("--embed-lr", type=float, default=0.008)
+    p.add_argument("--scalar-lr", type=float, default=0.003)
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--seed", type=int, default=42)
@@ -463,8 +490,13 @@ def parse_args() -> TrainConfig:
         total_batch_tokens=a.total_batch_tokens,
         time_budget_s=a.time_budget_s,
         max_steps=a.max_steps,
+        optimizer=a.optimizer,
         lr=a.lr,
-        min_lr=a.min_lr,
+        min_lr_ratio=a.min_lr_ratio,
+        muon_lr=a.muon_lr,
+        muon_wd=a.muon_wd,
+        embed_lr=a.embed_lr,
+        scalar_lr=a.scalar_lr,
         weight_decay=a.weight_decay,
         log_every=a.log_every,
         seed=a.seed,
