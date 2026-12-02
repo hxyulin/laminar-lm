@@ -24,6 +24,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from kernels import MXFP8Linear, fused_linear_cross_entropy
+
 
 @dataclass
 class GPTConfig:
@@ -36,9 +38,16 @@ class GPTConfig:
     dropout: float = 0.0      # 0.0 for multi-billion-token pretraining
     bias: bool = False        # Bias-free linears (cleaner & slightly faster than original GPT-2)
     tie_weights: bool = True  # Share weights between input wte and output lm_head
+    use_fp8: bool = False     # Use Blackwell 1x32 MXFP8 Linear kernels during CUDA training
+    use_fused_ce: bool = True # Chunked in-place Triton CE (avoids 4.3 GB fp32 logits spike)
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def _make_linear(in_features: int, out_features: int, cfg: GPTConfig) -> nn.Linear:
+    cls = MXFP8Linear if cfg.use_fp8 else nn.Linear
+    return cls(in_features, out_features, bias=cfg.bias)
 
 
 class CausalSelfAttention(nn.Module):
@@ -52,9 +61,9 @@ class CausalSelfAttention(nn.Module):
         self.dropout = cfg.dropout
 
         # Single fused projection for Query, Key, Value: (n_embd -> 3 * n_embd)
-        self.c_attn = nn.Linear(cfg.n_embd, 3 * cfg.n_embd, bias=cfg.bias)
+        self.c_attn = _make_linear(cfg.n_embd, 3 * cfg.n_embd, cfg)
         # Output projection back into the residual stream
-        self.c_proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=cfg.bias)
+        self.c_proj = _make_linear(cfg.n_embd, cfg.n_embd, cfg)
         self.resid_drop = nn.Dropout(cfg.dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -90,8 +99,8 @@ class MLP(nn.Module):
     def __init__(self, cfg: GPTConfig):
         super().__init__()
         hidden = cfg.mlp_ratio * cfg.n_embd
-        self.c_fc = nn.Linear(cfg.n_embd, hidden, bias=cfg.bias)
-        self.c_proj = nn.Linear(hidden, cfg.n_embd, bias=cfg.bias)
+        self.c_fc = _make_linear(cfg.n_embd, hidden, cfg)
+        self.c_proj = _make_linear(hidden, cfg.n_embd, cfg)
         self.dropout = nn.Dropout(cfg.dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -193,20 +202,26 @@ class GPT(nn.Module):
         for block in self.blocks:
             x = block(x)
 
-        # 3. Final normalization + project to vocabulary logits
+        # 3. Final normalization + vocabulary head / fused cross-entropy
         x = self.ln_f(x)
-        logits = self.lm_head(x)
-
         if targets is None:
-            return logits
+            return self.lm_head(x)
 
-        # Compute cross-entropy in float32 for clean numerical precision
-        loss = F.cross_entropy(
+        if self.cfg.use_fused_ce:
+            return fused_linear_cross_entropy(
+                x,
+                self.lm_head.weight,
+                targets,
+                reduction=reduction,
+                use_fp8=self.cfg.use_fp8 and self.training,
+            )
+
+        logits = self.lm_head(x)
+        return F.cross_entropy(
             logits.float().view(-1, logits.size(-1)),
             targets.view(-1),
             reduction=reduction,
         )
-        return loss
 
     @torch.no_grad()
     def generate(

@@ -25,6 +25,7 @@ from data.loader import MixedTokenLoader
 from data.mix_config import DEFAULT_SEQ_LEN, STAGE1_WEIGHTS, STAGE2_WEIGHTS, VOCAB_SIZE
 from data.tokenizer import MultiDomainTokenizer
 from eval.bpb_suite import evaluate_bpb_suite, format_bpb_report
+from kernels import has_mxfp8_support
 from model import GPT, GPTConfig
 
 SAMPLE_PROMPTS = [
@@ -43,8 +44,8 @@ class TrainConfig:
     seq_len: int = DEFAULT_SEQ_LEN
 
     # Batching
-    micro_batch_size: int = 16         # Sequences per micro-step on 1 GPU (16 * 2048 = 32,768 tok)
-    total_batch_tokens: int = 524_288  # Effective batch size per optimizer step (0.5M tokens)
+    micro_batch_size: int = 32         # Sequences per micro-step (32 * 2048 = 65,536 tok)
+    total_batch_tokens: int = 262_144  # Effective batch size per optimizer step (0.25M tokens)
 
     # Budget (stop on whichever limit is reached first; max_steps=0 means time-budget only)
     time_budget_s: float = 900.0       # 15-minute Tier-1 baseline by default
@@ -60,9 +61,11 @@ class TrainConfig:
     warmup_frac: float = 0.05          # 0% -> 5%: linear warmup
     cooldown_frac: float = 0.20        # 80% -> 100%: linear LR decay + Stage 2 data mix
 
-    # Runtime, tracking & output
+    # Precision, kernels & runtime
     seed: int = 42
     compile: bool = True
+    use_fp8: bool = True               # Blackwell 1x32 MXFP8 (auto-disabled if unsupported)
+    use_fused_ce: bool = True          # Chunked in-place Triton CE (avoids 4.3 GB logits spike)
     log_every: int = 10
     run_name: str = "gpt2_v0_baseline"
     out_dir: str = "runs"
@@ -70,7 +73,7 @@ class TrainConfig:
     gpu_peak_tflops: float = 419.0     # RTX 5090 BF16 Tensor Core peak (419 TFLOP/s)
     wandb: bool = True
     wandb_project: str = "autoresearch-v2"
-    wandb_host: str = os.environ.get("WANDB_BASE_URL", "http://127.0.0.1:8080")
+    wandb_host: str = os.environ.get("WANDB_BASE_URL", "")
 
 
 def build_optimizer(model: GPT, cfg: TrainConfig, device: torch.device) -> torch.optim.AdamW:
@@ -206,16 +209,25 @@ def train(cfg: TrainConfig) -> None:
         torch.set_float32_matmul_precision("high")  # Enable TF32 for any fp32 matmuls
 
     # 1. Build model
+    fp8_active = bool(cfg.use_fp8 and use_cuda and has_mxfp8_support(device))
     model_cfg = GPTConfig(
         vocab_size=VOCAB_SIZE,
         seq_len=cfg.seq_len,
         n_layer=cfg.n_layer,
         n_head=cfg.n_head,
         n_embd=cfg.n_embd,
+        use_fp8=fp8_active,
+        use_fused_ce=cfg.use_fused_ce,
     )
     raw_model = GPT(model_cfg).to(device)
     total_params = raw_model.num_parameters(non_embedding=False)
     non_emb_params = raw_model.num_parameters(non_embedding=True)
+    # Exact fwd+bwd FLOPs/token: transformer blocks + lm_head + full causal self-attention
+    flops_per_token = (
+        6.0 * non_emb_params
+        + 6.0 * VOCAB_SIZE * cfg.n_embd
+        + 12.0 * cfg.n_layer * cfg.n_embd * cfg.seq_len
+    )
 
     # 2. Compute gradient accumulation steps
     tokens_per_micro = cfg.micro_batch_size * cfg.seq_len
@@ -228,7 +240,8 @@ def train(cfg: TrainConfig) -> None:
     print(f"=== Run: {cfg.run_name} ===")
     print(f"Device      : {device}" + (f" ({torch.cuda.get_device_name(0)})" if use_cuda else ""))
     print(f"Model       : {cfg.n_layer}L / {cfg.n_embd}d / {cfg.n_head}H | seq_len={cfg.seq_len} | vocab={VOCAB_SIZE}")
-    print(f"Params      : {total_params / 1e6:.2f}M total ({non_emb_params / 1e6:.2f}M non-embedding)")
+    print(f"Precision   : {'MXFP8 (1x32 E8M0)' if fp8_active else 'BF16'} | fused_ce={cfg.use_fused_ce}")
+    print(f"Params      : {total_params / 1e6:.2f}M total ({non_emb_params / 1e6:.2f}M non-embedding) | {flops_per_token/1e6:.1f} MFLOP/tok")
     print(f"Batch       : micro={cfg.micro_batch_size} x accum={grad_accum_steps} = {cfg.total_batch_tokens:,} tok/step")
 
     run = init_wandb(cfg, model_cfg, total_params, non_emb_params)
@@ -315,9 +328,7 @@ def train(cfg: TrainConfig) -> None:
 
             if step == 1 or step % cfg.log_every == 0:
                 tok_per_s = cfg.total_batch_tokens / max(dt, 1e-6)
-                # Standard PaLM MFU estimate: ~6 * N_non_emb FLOPs per token (fwd + bwd)
-                flops_per_s = 6.0 * non_emb_params * tok_per_s
-                mfu_pct = 100.0 * flops_per_s / (cfg.gpu_peak_tflops * 1e12)
+                mfu_pct = 100.0 * (flops_per_token * tok_per_s) / (cfg.gpu_peak_tflops * 1e12)
                 stage_tag = "S2" if in_stage2 else "S1"
                 print(
                     f"step {step:5d} | {stage_tag} | loss {loss_val:.4f} (ema {ema_loss:.4f}) "
@@ -360,7 +371,7 @@ def train(cfg: TrainConfig) -> None:
         if not cfg.skip_eval:
             report = evaluate_bpb_suite(
                 raw_model,
-                batch_size=cfg.micro_batch_size,
+                batch_size=16,
                 seq_len=cfg.seq_len,
                 device=device,
                 save_json=os.path.join(save_dir, "eval_bpb.json"),
@@ -403,8 +414,8 @@ def parse_args() -> TrainConfig:
     p.add_argument("--n-head", type=int, default=12)
     p.add_argument("--n-embd", type=int, default=768)
     p.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
-    p.add_argument("--micro-batch-size", type=int, default=16)
-    p.add_argument("--total-batch-tokens", type=int, default=524_288)
+    p.add_argument("--micro-batch-size", type=int, default=32)
+    p.add_argument("--total-batch-tokens", type=int, default=262_144)
     p.add_argument("--time-budget-s", type=float, default=900.0)
     p.add_argument("--max-steps", type=int, default=0)
     p.add_argument("--lr", type=float, default=6e-4)
@@ -413,10 +424,12 @@ def parse_args() -> TrainConfig:
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-compile", action="store_true")
+    p.add_argument("--no-fp8", action="store_true")
+    p.add_argument("--no-fused-ce", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
     p.add_argument("--no-wandb", action="store_true")
     p.add_argument("--project", type=str, default="autoresearch-v2")
-    p.add_argument("--wandb-host", type=str, default=os.environ.get("WANDB_BASE_URL", "http://127.0.0.1:8080"))
+    p.add_argument("--wandb-host", type=str, default=os.environ.get("WANDB_BASE_URL", ""))
     a = p.parse_args()
     return TrainConfig(
         run_name=a.run_name,
@@ -435,6 +448,8 @@ def parse_args() -> TrainConfig:
         log_every=a.log_every,
         seed=a.seed,
         compile=not a.no_compile,
+        use_fp8=not a.no_fp8,
+        use_fused_ce=not a.no_fused_ce,
         skip_eval=a.skip_eval,
         wandb=not a.no_wandb,
         wandb_project=a.project,
