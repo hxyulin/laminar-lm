@@ -67,6 +67,12 @@ class GPTConfig:
     use_jepa: bool = False       # Hybrid AR + LLM-JEPA latent span predictor (training only)
     jepa_weight: float = 0.2     # Cosine-distance loss weight for JEPA span prediction
     jepa_span: int = 32          # Span length (tokens) for JEPA context -> target latent prediction
+    use_moe: bool = False        # DeepSeek-V3 aux-loss-free fine-grained Sparse MoE MLP
+    moe_num_experts: int = 8     # Number of routed experts per MoE layer
+    moe_top_k: int = 2           # Active routed experts per token
+    moe_expert_dim: int = 1024   # Hidden width per routed expert
+    moe_shared_dim: int = 1024   # Always-active shared expert hidden width (0 = disabled)
+    moe_first_layer: int = 2     # Keep first N layers dense for stable early representations
     use_fp8: bool = False     # Use Blackwell 1x32 MXFP8 Linear kernels during CUDA training
     use_fused_ce: bool = True # Chunked in-place Triton CE (avoids 4.3 GB fp32 logits spike)
 
@@ -248,6 +254,82 @@ class MLP(nn.Module):
         return x
 
 
+class MoEMLP(nn.Module):
+    """
+    DeepSeek-V3 Fine-Grained Sparse MoE MLP:
+      - Always-active shared expert (MXFP8 + fused ReLU^2)
+      - Sigmoid-gated top-K routed experts via native torch._grouped_mm (BF16 on CUDA)
+      - Auxiliary-loss-free dynamic router bias balancing (updated outside backprop)
+    """
+
+    def __init__(self, cfg: GPTConfig):
+        super().__init__()
+        self.n_embd = cfg.n_embd
+        self.n_experts = cfg.moe_num_experts
+        self.top_k = cfg.moe_top_k
+        self.expert_dim = cfg.moe_expert_dim
+        self.shared_dim = cfg.moe_shared_dim
+
+        self.router = nn.Linear(cfg.n_embd, self.n_experts, bias=False)
+        self.w1_r = nn.Parameter(torch.empty(self.n_experts, cfg.n_embd, self.expert_dim))
+        self.w2_r = nn.Parameter(torch.empty(self.n_experts, self.expert_dim, cfg.n_embd))
+        if self.shared_dim > 0:
+            self.c_fc_s = _make_linear(cfg.n_embd, self.shared_dim, cfg)
+            self.c_proj_s = _make_linear(self.shared_dim, cfg.n_embd, cfg)
+        else:
+            self.c_fc_s = None
+            self.c_proj_s = None
+        self.register_buffer("expert_bias", torch.zeros(self.n_experts, dtype=torch.float32))
+        self.register_buffer("last_counts", torch.zeros(self.n_experts, dtype=torch.float32), persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, C = x.shape
+        x_flat = x.reshape(B * T, C)
+        y_shared = fused_relu2_linear(self.c_fc_s(x_flat), self.c_proj_s) if self.c_fc_s is not None else None
+
+        probs = torch.sigmoid(self.router(x_flat).float())
+        sel_scores = probs + self.expert_bias
+        _, top_idx = torch.topk(sel_scores, self.top_k, dim=-1)
+        top_w = probs.gather(-1, top_idx)
+        top_w = top_w / (top_w.sum(dim=-1, keepdim=True) + 1e-6)
+
+        if x.is_cuda and hasattr(torch, "_grouped_mm"):
+            x_bf16 = x_flat.to(torch.bfloat16)
+            flat_e = top_idx.reshape(-1)
+            order = torch.argsort(flat_e, stable=False)
+            tok_idx = order // self.top_k
+            counts = torch.bincount(flat_e, minlength=self.n_experts)
+            if self.training:
+                self.last_counts.detach().copy_(counts.detach().float())
+            offs = counts.cumsum(0, dtype=torch.int32)
+
+            x_sorted = x_bf16.index_select(0, tok_idx)
+            h = F.relu(
+                torch._grouped_mm(x_sorted, self.w1_r.to(torch.bfloat16), offs=offs, out_dtype=torch.bfloat16)
+            ).square().to(torch.bfloat16)
+            y_sorted = torch._grouped_mm(h, self.w2_r.to(torch.bfloat16), offs=offs, out_dtype=torch.bfloat16)
+
+            w_sorted = top_w.to(torch.bfloat16).reshape(-1).index_select(0, order).unsqueeze(-1)
+            y_routed = torch.zeros_like(x_bf16)
+            y_routed.index_add_(0, tok_idx, (y_sorted * w_sorted).to(x_bf16.dtype))
+            y_routed = y_routed.to(x.dtype)
+        else:
+            # Clean CPU / fallback path for portable eval
+            y_routed = torch.zeros_like(x_flat)
+            for e in range(self.n_experts):
+                mask = top_idx == e  # (N, K)
+                if not mask.any():
+                    continue
+                tok_pos, slot = mask.nonzero(as_tuple=True)
+                w_e = top_w[tok_pos, slot].to(x.dtype).unsqueeze(-1)
+                h_e = F.relu(x_flat[tok_pos] @ self.w1_r[e].to(x.dtype)).square()
+                y_e = h_e @ self.w2_r[e].to(x.dtype)
+                y_routed.index_add_(0, tok_pos, y_e * w_e)
+
+        out = y_routed if y_shared is None else (y_shared + y_routed)
+        return out.view(B, T, C)
+
+
 class BlockAttnResMixer(nn.Module):
     """Depth-wise softmax attention over cached block summaries (V_hist, K_hist) + running partial sum."""
 
@@ -320,9 +402,9 @@ class MHCSublayerWrapper(nn.Module):
 
 
 class Block(nn.Module):
-    """One Pre-Norm Transformer block: Attention/DeltaNet mixer + MLP sub-layer with residual skips."""
+    """One Pre-Norm Transformer block: Attention/DeltaNet mixer + MLP/MoE sub-layer with residual skips."""
 
-    def __init__(self, cfg: GPTConfig, mixer_kind: str = "A"):
+    def __init__(self, cfg: GPTConfig, mixer_kind: str = "A", layer_idx: int = 0):
         super().__init__()
         self.resid_type = cfg.resid_type
         self.mixer_kind = mixer_kind
@@ -332,7 +414,7 @@ class Block(nn.Module):
         else:
             self.attn = CausalSelfAttention(cfg)
         self.ln_2 = _make_norm(cfg.n_embd, cfg)
-        self.mlp = MLP(cfg)
+        self.mlp = MoEMLP(cfg) if (cfg.use_moe and layer_idx >= cfg.moe_first_layer) else MLP(cfg)
         if cfg.resid_type == "attnres":
             self.attnres_1 = BlockAttnResMixer(cfg.n_embd)
             self.attnres_2 = BlockAttnResMixer(cfg.n_embd)
@@ -382,7 +464,7 @@ class GPT(nn.Module):
         self.drop = nn.Dropout(cfg.dropout)
         pat = cfg.layer_pattern or "A"
         self.blocks = nn.ModuleList(
-            [Block(cfg, mixer_kind=pat[i % len(pat)]) for i in range(cfg.n_layer)]
+            [Block(cfg, mixer_kind=pat[i % len(pat)], layer_idx=i) for i in range(cfg.n_layer)]
         )
         self.attnres_final = BlockAttnResMixer(cfg.n_embd) if cfg.resid_type == "attnres" else None
         self.ln_f = _make_norm(cfg.n_embd, cfg)
@@ -414,7 +496,14 @@ class GPT(nn.Module):
         resid_std = 0.02 / math.sqrt(2.0 * cfg.n_layer)
         for block in self.blocks:
             nn.init.normal_(block.attn.c_proj.weight, mean=0.0, std=resid_std)
-            nn.init.normal_(block.mlp.c_proj.weight, mean=0.0, std=resid_std)
+            if isinstance(block.mlp, MoEMLP):
+                nn.init.normal_(block.mlp.w1_r, mean=0.0, std=0.02)
+                nn.init.normal_(block.mlp.w2_r, mean=0.0, std=resid_std)
+                if block.mlp.c_proj_s is not None:
+                    nn.init.normal_(block.mlp.c_proj_s.weight, mean=0.0, std=resid_std)
+                nn.init.normal_(block.mlp.router.weight, mean=0.0, std=0.02)
+            else:
+                nn.init.normal_(block.mlp.c_proj.weight, mean=0.0, std=resid_std)
             if isinstance(block.attn, CausalSelfAttention) and block.attn.c_gate is not None:
                 nn.init.zeros_(block.attn.c_gate.weight)
             if isinstance(block.attn, GatedDeltaNetLayer):
@@ -458,6 +547,14 @@ class GPT(nn.Module):
             if self.cfg.tie_weights:
                 total -= self.wte.weight.numel()
         return total
+
+    def active_parameters(self, non_embedding: bool = False) -> int:
+        total = self.num_parameters(non_embedding=non_embedding)
+        inactive = 0
+        for blk in self.blocks:
+            if isinstance(blk.mlp, MoEMLP):
+                inactive += (blk.mlp.n_experts - blk.mlp.top_k) * 2 * blk.mlp.n_embd * blk.mlp.expert_dim
+        return total - inactive
 
     def forward(
         self,

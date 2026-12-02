@@ -27,7 +27,7 @@ from data.tokenizer import MultiDomainTokenizer
 from eval.bpb_suite import evaluate_bpb_suite, format_bpb_report
 from ops import has_mxfp8_support
 from optim import build_muon_adamw
-from model import GPT, GPTConfig
+from model import GPT, GPTConfig, MoEMLP
 
 SAMPLE_PROMPTS = [
     ("prose", "The history of scientific computing began when"),
@@ -62,6 +62,13 @@ class TrainConfig:
     use_jepa: bool = False
     jepa_weight: float = 0.2
     jepa_span: int = 32
+    use_moe: bool = False
+    moe_num_experts: int = 8
+    moe_top_k: int = 2
+    moe_expert_dim: int = 1024
+    moe_shared_dim: int = 1024
+    moe_first_layer: int = 2
+    moe_bias_lr: float = 0.001
 
     # Batching
     micro_batch_size: int = 32         # Sequences per micro-step (32 * 2048 = 65,536 tok)
@@ -271,13 +278,20 @@ def train(cfg: TrainConfig) -> None:
         use_jepa=cfg.use_jepa,
         jepa_weight=cfg.jepa_weight,
         jepa_span=cfg.jepa_span,
+        use_moe=cfg.use_moe,
+        moe_num_experts=cfg.moe_num_experts,
+        moe_top_k=cfg.moe_top_k,
+        moe_expert_dim=cfg.moe_expert_dim,
+        moe_shared_dim=cfg.moe_shared_dim,
+        moe_first_layer=cfg.moe_first_layer,
         use_fp8=fp8_active,
         use_fused_ce=cfg.use_fused_ce,
     )
     raw_model = GPT(model_cfg).to(device)
     total_params = raw_model.num_parameters(non_embedding=False)
-    non_emb_params = raw_model.num_parameters(non_embedding=True)
-    # Exact fwd+bwd FLOPs/token: transformer blocks + lm_head + full causal self-attention
+    active_params = raw_model.active_parameters(non_embedding=False)
+    non_emb_params = raw_model.active_parameters(non_embedding=True)
+    # Exact fwd+bwd FLOPs/token: active transformer blocks + lm_head + full causal self-attention
     flops_per_token = (
         6.0 * non_emb_params
         + 6.0 * VOCAB_SIZE * cfg.n_embd
@@ -296,7 +310,7 @@ def train(cfg: TrainConfig) -> None:
     print(f"Device      : {device}" + (f" ({torch.cuda.get_device_name(0)})" if use_cuda else ""))
     print(f"Model       : {cfg.n_layer}L / {cfg.n_embd}d / {cfg.n_head}H | seq_len={cfg.seq_len} | vocab={VOCAB_SIZE}")
     print(f"Precision   : {'MXFP8 (1x32 E8M0)' if fp8_active else 'BF16'} | fused_ce={cfg.use_fused_ce}")
-    print(f"Params      : {total_params / 1e6:.2f}M total ({non_emb_params / 1e6:.2f}M non-embedding) | {flops_per_token/1e6:.1f} MFLOP/tok")
+    print(f"Params      : {total_params / 1e6:.2f}M total / {active_params / 1e6:.2f}M active ({non_emb_params / 1e6:.2f}M active non-emb) | {flops_per_token/1e6:.1f} MFLOP/tok")
     print(f"Batch       : micro={cfg.micro_batch_size} x accum={grad_accum_steps} = {cfg.total_batch_tokens:,} tok/step")
 
     run = init_wandb(cfg, model_cfg, total_params, non_emb_params)
@@ -375,6 +389,12 @@ def train(cfg: TrainConfig) -> None:
 
             grad_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip).item()
             optimizer.step()
+            if model_cfg.use_moe and cfg.moe_bias_lr > 0.0:
+                with torch.no_grad():
+                    for blk in raw_model.blocks:
+                        if isinstance(blk.mlp, MoEMLP):
+                            c = blk.mlp.last_counts
+                            blk.mlp.expert_bias.add_(torch.sign(c.mean() - c), alpha=cfg.moe_bias_lr).clamp_(-2.0, 2.0)
 
             if use_cuda:
                 torch.cuda.synchronize()
@@ -426,6 +446,7 @@ def train(cfg: TrainConfig) -> None:
             "avg_tok_per_s": round(avg_tok_s, 1),
             "final_train_loss": round(ema_loss or 0.0, 6),
             "total_params": total_params,
+            "active_params": active_params,
             "non_emb_params": non_emb_params,
         }
         ckpt_path = save_checkpoint(raw_model, cfg, save_dir, meta)
@@ -512,6 +533,13 @@ def parse_args() -> TrainConfig:
     p.add_argument("--jepa", action="store_true")
     p.add_argument("--jepa-weight", type=float, default=0.2)
     p.add_argument("--jepa-span", type=int, default=32)
+    p.add_argument("--moe", action="store_true")
+    p.add_argument("--moe-experts", type=int, default=8)
+    p.add_argument("--moe-top-k", type=int, default=2)
+    p.add_argument("--moe-expert-dim", type=int, default=1024)
+    p.add_argument("--moe-shared-dim", type=int, default=1024)
+    p.add_argument("--moe-first-layer", type=int, default=2)
+    p.add_argument("--moe-bias-lr", type=float, default=0.001)
     p.add_argument("--no-fp8", action="store_true")
     p.add_argument("--no-fused-ce", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
@@ -560,6 +588,13 @@ def parse_args() -> TrainConfig:
         use_jepa=a.jepa,
         jepa_weight=a.jepa_weight,
         jepa_span=a.jepa_span,
+        use_moe=a.moe,
+        moe_num_experts=a.moe_experts,
+        moe_top_k=a.moe_top_k,
+        moe_expert_dim=a.moe_expert_dim,
+        moe_shared_dim=a.moe_shared_dim,
+        moe_first_layer=a.moe_first_layer,
+        moe_bias_lr=a.moe_bias_lr,
         use_fp8=not a.no_fp8,
         use_fused_ce=not a.no_fused_ce,
         skip_eval=a.skip_eval,
