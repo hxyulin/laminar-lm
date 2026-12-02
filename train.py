@@ -41,6 +41,9 @@ class TrainConfig:
     # Model size & architecture (GPT-2 Small default: ~110.2M params with RoPE & 32K tied vocab)
     n_layer: int = 12
     n_head: int = 12
+    n_kv_head: int = 12
+    attn_type: str = "mha"
+    kv_lora_rank: int = 256
     n_embd: int = 768
     seq_len: int = DEFAULT_SEQ_LEN
     use_rope: bool = True
@@ -239,6 +242,9 @@ def train(cfg: TrainConfig) -> None:
         seq_len=cfg.seq_len,
         n_layer=cfg.n_layer,
         n_head=cfg.n_head,
+        n_kv_head=cfg.n_kv_head,
+        attn_type=cfg.attn_type,
+        kv_lora_rank=cfg.kv_lora_rank,
         n_embd=cfg.n_embd,
         use_rope=cfg.use_rope,
         rope_base=cfg.rope_base,
@@ -448,6 +454,9 @@ def parse_args() -> TrainConfig:
     p.add_argument("--out-dir", type=str, default="runs")
     p.add_argument("--n-layer", type=int, default=12)
     p.add_argument("--n-head", type=int, default=12)
+    p.add_argument("--n-kv-head", type=int, default=12)
+    p.add_argument("--attn-type", type=str, default="mha", choices=["mha", "gqa", "mla"])
+    p.add_argument("--kv-lora-rank", type=int, default=256)
     p.add_argument("--n-embd", type=int, default=768)
     p.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
     p.add_argument("--micro-batch-size", type=int, default=32)
@@ -484,6 +493,9 @@ def parse_args() -> TrainConfig:
         out_dir=a.out_dir,
         n_layer=a.n_layer,
         n_head=a.n_head,
+        n_kv_head=a.n_kv_head,
+        attn_type=a.attn_type,
+        kv_lora_rank=a.kv_lora_rank,
         n_embd=a.n_embd,
         seq_len=a.seq_len,
         micro_batch_size=a.micro_batch_size,

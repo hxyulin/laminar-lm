@@ -32,7 +32,11 @@ class GPTConfig:
     vocab_size: int = 32768   # 32K multi-domain BPE tokenizer (divisible by 128)
     seq_len: int = 2048       # Maximum context window (block size)
     n_layer: int = 12         # Number of Transformer blocks
-    n_head: int = 12          # Number of attention heads (head_dim = n_embd // n_head = 64)
+    n_head: int = 12          # Number of query attention heads (head_dim = n_embd // n_head = 64)
+    n_kv_head: int = 12       # KV heads for GQA (e.g. 4 for 3:1 GQA; ignored for MLA)
+    attn_type: str = "mha"    # "mha", "gqa", or "mla" (DeepSeek Multi-Head Latent Attention)
+    kv_lora_rank: int = 256   # MLA compressed KV latent dimension (multiple of 128 for MXFP8)
+    mla_rope_dim: int = 32    # MLA decoupled RoPE head dimension (head_dim = nope_dim + rope_dim)
     n_embd: int = 768         # Residual stream width (d_model)
     mlp_ratio: int = 4        # MLP hidden width multiplier (4 * 768 = 3072)
     dropout: float = 0.0      # 0.0 for multi-billion-token pretraining
@@ -101,19 +105,36 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 
 
 class CausalSelfAttention(nn.Module):
-    """Multi-head causal self-attention using PyTorch's fused SDPA (FlashAttention)."""
+    """Multi-head / Grouped-Query / Multi-Head Latent causal self-attention."""
 
     def __init__(self, cfg: GPTConfig):
         super().__init__()
         assert cfg.n_embd % cfg.n_head == 0, "n_embd must be divisible by n_head"
+        self.attn_type = cfg.attn_type
         self.n_head = cfg.n_head
         self.head_dim = cfg.n_embd // cfg.n_head
         self.dropout = cfg.dropout
         self.use_qk_norm = cfg.use_qk_norm
         self.use_attn_gate = cfg.use_attn_gate
 
-        # Single fused projection for Query, Key, Value: (n_embd -> 3 * n_embd)
-        self.c_attn = _make_linear(cfg.n_embd, 3 * cfg.n_embd, cfg)
+        if cfg.attn_type == "mla":
+            assert 0 < cfg.mla_rope_dim < self.head_dim
+            self.n_kv_head = cfg.n_head
+            self.kv_lora_rank = cfg.kv_lora_rank
+            self.rope_dim = cfg.mla_rope_dim
+            self.nope_dim = self.head_dim - self.rope_dim
+            # DeepSeek-V2/V3 decoupled-RoPE MLA (MXFP8-aligned projections)
+            self.w_q = _make_linear(cfg.n_embd, cfg.n_embd, cfg)
+            self.w_dkv = _make_linear(cfg.n_embd, cfg.kv_lora_rank, cfg)
+            self.w_ukv = _make_linear(cfg.kv_lora_rank, cfg.n_head * (self.nope_dim + self.head_dim), cfg)
+            self.w_kr = nn.Linear(cfg.n_embd, self.rope_dim, bias=False)
+        else:
+            self.n_kv_head = cfg.n_kv_head if cfg.attn_type == "gqa" else cfg.n_head
+            assert cfg.n_head % self.n_kv_head == 0, "n_head must be divisible by n_kv_head"
+            self.kv_dim = self.n_kv_head * self.head_dim
+            # Single fused projection for Q, K, V: (n_embd -> n_embd + 2 * kv_dim)
+            self.c_attn = _make_linear(cfg.n_embd, cfg.n_embd + 2 * self.kv_dim, cfg)
+
         # Optional Qwen3-Next per-head sigmoid gate (zero-init -> 2*sigmoid(0) = 1.0 identity)
         self.c_gate = nn.Linear(cfg.n_embd, cfg.n_head, bias=False) if cfg.use_attn_gate else None
         # Output projection back into the residual stream
@@ -129,17 +150,34 @@ class CausalSelfAttention(nn.Module):
     ) -> torch.Tensor:
         B, T, C = x.shape
 
-        # 1. Project x into Q, K, V in (B, T, n_head, head_dim) layout
-        qkv = self.c_attn(x)
-        q, k, v = qkv.split(C, dim=2)
-        q = q.view(B, T, self.n_head, self.head_dim)
-        k = k.view(B, T, self.n_head, self.head_dim)
-        v = v.view(B, T, self.n_head, self.head_dim)
+        if self.attn_type == "mla":
+            # 1. MLA: compress KV into shared low-rank latent c_kv, decouple RoPE dims
+            q = self.w_q(x).view(B, T, self.n_head, self.head_dim)
+            q_nope, q_rope = q.split([self.nope_dim, self.rope_dim], dim=-1)
 
-        # 1b. Apply RoPE to Q and K if enabled
-        if cos is not None and sin is not None:
-            q = apply_rope(q, cos, sin)
-            k = apply_rope(k, cos, sin)
+            c_kv = F.rms_norm(self.w_dkv(x), (self.kv_lora_rank,))
+            ukv = self.w_ukv(c_kv).view(B, T, self.n_head, self.nope_dim + self.head_dim)
+            k_nope, v = ukv.split([self.nope_dim, self.head_dim], dim=-1)
+
+            k_rope = self.w_kr(x).view(B, T, 1, self.rope_dim)
+            if cos is not None and sin is not None:
+                q_rope = apply_rope(q_rope, cos, sin)
+                k_rope = apply_rope(k_rope, cos, sin)
+            k_rope = k_rope.expand(-1, -1, self.n_head, -1)
+
+            q = torch.cat((q_nope, q_rope), dim=-1)
+            k = torch.cat((k_nope, k_rope), dim=-1)
+        else:
+            # 1. MHA / GQA: fused QKV projection in (B, T, n_head, head_dim) layout
+            qkv = self.c_attn(x)
+            q, k, v = qkv.split([C, self.kv_dim, self.kv_dim], dim=2)
+            q = q.view(B, T, self.n_head, self.head_dim)
+            k = k.view(B, T, self.n_kv_head, self.head_dim)
+            v = v.view(B, T, self.n_kv_head, self.head_dim)
+
+            if cos is not None and sin is not None:
+                q = apply_rope(q, cos, sin)
+                k = apply_rope(k, cos, sin)
 
         # 1c. Apply QK-Norm (RMSNorm per head) to stabilize attention logits
         if self.use_qk_norm:
@@ -158,6 +196,7 @@ class CausalSelfAttention(nn.Module):
                 attn_mask=None,
                 dropout_p=drop_p,
                 is_causal=True,
+                enable_gqa=(self.n_kv_head != self.n_head),
             ).transpose(1, 2)
 
         # 2b. Optional per-head sigmoid gate (eliminates attention sinks)
@@ -225,7 +264,8 @@ class GPT(nn.Module):
         self.wte = nn.Embedding(cfg.vocab_size, cfg.n_embd)
         self.wpe = None if cfg.use_rope else nn.Embedding(cfg.seq_len, cfg.n_embd)
         if cfg.use_rope:
-            cos, sin = precompute_rope_cache(cfg.seq_len, cfg.n_embd // cfg.n_head, base=cfg.rope_base)
+            rope_dim = cfg.mla_rope_dim if cfg.attn_type == "mla" else (cfg.n_embd // cfg.n_head)
+            cos, sin = precompute_rope_cache(cfg.seq_len, rope_dim, base=cfg.rope_base)
             self.register_buffer("rope_cos", cos, persistent=False)
             self.register_buffer("rope_sin", sin, persistent=False)
         else:
