@@ -14,7 +14,7 @@ zig-out/
 # Data, checkpoints, logs & experiment state
 results/
 checkpoints/
-data/
+datasets_cache/
 *.pt
 *.pth
 *.bin
