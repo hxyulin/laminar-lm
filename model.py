@@ -24,7 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from kernels import MXFP8Linear, fused_linear_cross_entropy
+from kernels import MXFP8Linear, build_doc_mask_inputs, flash_varlen_attn, fused_linear_cross_entropy
 
 
 @dataclass
@@ -44,6 +44,8 @@ class GPTConfig:
     use_qk_norm: bool = True     # RMSNorm on Q and K after RoPE (stabilizes attention logits)
     mlp_act: str = "relu2"       # "relu2" (ReLU^2) or "gelu"
     use_attn_gate: bool = True   # Per-head sigmoid attention gate (2 * sigmoid(gate), zero-init)
+    use_doc_mask: bool = True    # Strict intra-document causal masking (FlashAttention varlen)
+    bos_token_id: int = 32752    # <|bos|> token ID for document boundaries
     use_fp8: bool = False     # Use Blackwell 1x32 MXFP8 Linear kernels during CUDA training
     use_fused_ce: bool = True # Chunked in-place Triton CE (avoids 4.3 GB fp32 logits spike)
 
@@ -80,17 +82,17 @@ def precompute_rope_cache(
     base: float = 100000.0,
     device: torch.device | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Precompute half-split (GPT-NeoX / Llama) RoPE cos & sin tables: (1, 1, T, head_dim // 2)."""
+    """Precompute half-split (GPT-NeoX / Llama) RoPE cos & sin tables: (T, 1, head_dim // 2)."""
     inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
     t = torch.arange(seq_len, dtype=torch.float32, device=device)
     freqs = torch.outer(t, inv_freq)  # (T, head_dim // 2)
-    cos = freqs.cos()[None, None, :, :]
-    sin = freqs.sin()[None, None, :, :]
+    cos = freqs.cos().unsqueeze(1)
+    sin = freqs.sin().unsqueeze(1)
     return cos, sin
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Apply rotary positional embedding to (B, n_head, T, head_dim) tensor."""
+    """Apply rotary positional embedding to (B, T, n_head, head_dim) tensor."""
     half = x.shape[-1] // 2
     x1, x2 = x[..., :half], x[..., half:]
     c = cos.to(dtype=x.dtype)
@@ -123,15 +125,16 @@ class CausalSelfAttention(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor | None = None,
         sin: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, T, C = x.shape
 
-        # 1. Project x into Q, K, V and split into (B, n_head, T, head_dim)
+        # 1. Project x into Q, K, V in (B, T, n_head, head_dim) layout
         qkv = self.c_attn(x)
         q, k, v = qkv.split(C, dim=2)
-        q = q.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
-        k = k.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
-        v = v.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+        q = q.view(B, T, self.n_head, self.head_dim)
+        k = k.view(B, T, self.n_head, self.head_dim)
+        v = v.view(B, T, self.n_head, self.head_dim)
 
         # 1b. Apply RoPE to Q and K if enabled
         if cos is not None and sin is not None:
@@ -143,24 +146,27 @@ class CausalSelfAttention(nn.Module):
             q = F.rms_norm(q, (self.head_dim,))
             k = F.rms_norm(k, (self.head_dim,))
 
-        # 2. Scaled Dot-Product Attention with causal mask:
-        #    softmax((Q @ K^T) / sqrt(head_dim) + causal_mask) @ V
-        y = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=None,
-            dropout_p=self.dropout if self.training else 0.0,
-            is_causal=True,
-        )
+        # 2. Causal self-attention: FlashAttention varlen (doc-masked) or PyTorch SDPA
+        drop_p = self.dropout if self.training else 0.0
+        if cu_seqlens is not None and x.is_cuda:
+            y = flash_varlen_attn(q, k, v, cu_seqlens, max_seqlen=T, dropout_p=drop_p)
+        else:
+            y = F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                attn_mask=None,
+                dropout_p=drop_p,
+                is_causal=True,
+            ).transpose(1, 2)
 
         # 2b. Optional per-head sigmoid gate (eliminates attention sinks)
         if self.c_gate is not None:
             gate = 2.0 * torch.sigmoid(self.c_gate(x))  # (B, T, n_head)
-            y = y * gate.transpose(1, 2).unsqueeze(-1)
+            y = y * gate.unsqueeze(-1)
 
         # 3. Reassemble all heads side-by-side: (B, T, C) and project out
-        y = y.transpose(1, 2).contiguous().view(B, T, C)
+        y = y.contiguous().view(B, T, C)
         y = self.resid_drop(self.c_proj(y))
         return y
 
@@ -202,8 +208,9 @@ class Block(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor | None = None,
         sin: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.ln_1(x), cos=cos, sin=sin)
+        x = x + self.attn(self.ln_1(x), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -292,12 +299,18 @@ class GPT(nn.Module):
             x = x + self.wpe(pos)
         x = self.drop(x)
 
-        cos = self.rope_cos[:, :, :T, :] if self.rope_cos is not None else None
-        sin = self.rope_sin[:, :, :T, :] if self.rope_sin is not None else None
+        cu_seqlens = None
+        if self.cfg.use_doc_mask and idx.is_cuda:
+            cu_seqlens, doc_pos = build_doc_mask_inputs(idx, self.cfg.bos_token_id)
+            cos = self.rope_cos[doc_pos] if self.rope_cos is not None else None
+            sin = self.rope_sin[doc_pos] if self.rope_sin is not None else None
+        else:
+            cos = self.rope_cos[:T].unsqueeze(0) if self.rope_cos is not None else None
+            sin = self.rope_sin[:T].unsqueeze(0) if self.rope_sin is not None else None
 
         # 2. Pass through all Transformer blocks
         for block in self.blocks:
-            x = block(x, cos=cos, sin=sin)
+            x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
 
         # 3. Final normalization + vocabulary head / fused cross-entropy
         x = self.ln_f(x)

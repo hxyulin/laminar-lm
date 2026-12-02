@@ -48,6 +48,7 @@ class TrainConfig:
     use_qk_norm: bool = True
     mlp_act: str = "relu2"
     use_attn_gate: bool = True
+    use_doc_mask: bool = True
 
     # Batching
     micro_batch_size: int = 32         # Sequences per micro-step (32 * 2048 = 65,536 tok)
@@ -228,6 +229,7 @@ def train(cfg: TrainConfig) -> None:
         use_qk_norm=cfg.use_qk_norm,
         mlp_act=cfg.mlp_act,
         use_attn_gate=cfg.use_attn_gate,
+        use_doc_mask=cfg.use_doc_mask,
         use_fp8=fp8_active,
         use_fused_ce=cfg.use_fused_ce,
     )
@@ -442,6 +444,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--no-qk-norm", action="store_true")
     p.add_argument("--mlp-act", type=str, default="relu2", choices=["relu2", "gelu"])
     p.add_argument("--no-attn-gate", action="store_true")
+    p.add_argument("--no-doc-mask", action="store_true")
     p.add_argument("--no-fp8", action="store_true")
     p.add_argument("--no-fused-ce", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
@@ -472,6 +475,7 @@ def parse_args() -> TrainConfig:
         use_qk_norm=not a.no_qk_norm,
         mlp_act=a.mlp_act,
         use_attn_gate=not a.no_attn_gate,
+        use_doc_mask=not a.no_doc_mask,
         use_fp8=not a.no_fp8,
         use_fused_ce=not a.no_fused_ce,
         skip_eval=a.skip_eval,

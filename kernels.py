@@ -465,3 +465,81 @@ def fused_linear_cross_entropy(
         return losses
 
     raise ValueError(f"Unsupported reduction={reduction!r}; expected 'mean' or 'none'.")
+
+
+# ----------------------------------------------------------------------
+# FlashAttention-2/3 Varlen Document Boundary Masking
+# ----------------------------------------------------------------------
+
+_FLASH_ATTN = None
+
+
+def get_flash_attn():
+    """Lazily load FlashAttention-3 (Hopper) or FlashAttention-2 (Blackwell/Ampere) via kernels."""
+    global _FLASH_ATTN
+    if _FLASH_ATTN is None:
+        from kernels import get_kernel
+
+        cap = torch.cuda.get_device_capability()
+        repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn2"
+        _FLASH_ATTN = get_kernel(repo).flash_attn_interface
+    return _FLASH_ATTN
+
+
+@torch.compiler.disable
+def build_doc_mask_inputs(idx: torch.Tensor, bos_token_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Build FlashAttention varlen cumulative sequence lengths and document-local RoPE positions
+    from packed token IDs (B, T) where each document starts at <|bos|> (or col 0).
+
+    Returns:
+        cu_seqlens: (num_docs + 1,) int32 cumulative offsets into flattened (B * T,) tokens
+        doc_pos:    (B, T) int64 document-local positions resetting to 0 at every <|bos|>
+    """
+    B, T = idx.shape
+    starts = idx.eq(bos_token_id)
+    starts[:, 0] = True
+
+    pos_idx = torch.arange(T, device=idx.device, dtype=torch.long).unsqueeze(0).expand(B, T)
+    doc_start_pos = torch.where(starts, pos_idx, torch.zeros_like(pos_idx)).cummax(dim=1).values
+    doc_pos = pos_idx - doc_start_pos
+
+    flat_starts = starts.reshape(-1).nonzero(as_tuple=False).squeeze(-1).to(torch.int32)
+    total = torch.tensor([B * T], dtype=torch.int32, device=idx.device)
+    cu_seqlens = torch.cat([flat_starts, total], dim=0).contiguous()
+    return cu_seqlens, doc_pos
+
+
+@torch.compiler.disable
+def flash_varlen_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    dropout_p: float = 0.0,
+) -> torch.Tensor:
+    """
+    Run FlashAttention varlen causal self-attention with strict intra-document isolation.
+    Args:
+        q, k, v: (B, T, n_head, head_dim) bfloat16/float16 CUDA tensors
+    Returns:
+        y: (B, T, n_head, head_dim)
+    """
+    B, T, H, D = q.shape
+    fa = get_flash_attn()
+    q_f = q.reshape(B * T, H, D).to(torch.bfloat16)
+    k_f = k.reshape(B * T, k.shape[2], D).to(torch.bfloat16)
+    v_f = v.reshape(B * T, v.shape[2], D).to(torch.bfloat16)
+    out = fa.flash_attn_varlen_func(
+        q_f,
+        k_f,
+        v_f,
+        cu_seqlens,
+        cu_seqlens,
+        max_seqlen,
+        max_seqlen,
+        dropout_p=dropout_p,
+        causal=True,
+    )
+    return out.view(B, T, H, D).to(q.dtype)
