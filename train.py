@@ -59,6 +59,9 @@ class TrainConfig:
     mhc_streams: int = 4
     use_mtp: bool = False
     mtp_weight: float = 0.3
+    use_jepa: bool = False
+    jepa_weight: float = 0.2
+    jepa_span: int = 32
 
     # Batching
     micro_batch_size: int = 32         # Sequences per micro-step (32 * 2048 = 65,536 tok)
@@ -265,6 +268,9 @@ def train(cfg: TrainConfig) -> None:
         mhc_streams=cfg.mhc_streams,
         use_mtp=cfg.use_mtp,
         mtp_weight=cfg.mtp_weight,
+        use_jepa=cfg.use_jepa,
+        jepa_weight=cfg.jepa_weight,
+        jepa_span=cfg.jepa_span,
         use_fp8=fp8_active,
         use_fused_ce=cfg.use_fused_ce,
     )
@@ -503,6 +509,9 @@ def parse_args() -> TrainConfig:
     p.add_argument("--mhc-streams", type=int, default=4)
     p.add_argument("--mtp", action="store_true")
     p.add_argument("--mtp-weight", type=float, default=0.3)
+    p.add_argument("--jepa", action="store_true")
+    p.add_argument("--jepa-weight", type=float, default=0.2)
+    p.add_argument("--jepa-span", type=int, default=32)
     p.add_argument("--no-fp8", action="store_true")
     p.add_argument("--no-fused-ce", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
@@ -548,6 +557,9 @@ def parse_args() -> TrainConfig:
         mhc_streams=a.mhc_streams,
         use_mtp=a.mtp,
         mtp_weight=a.mtp_weight,
+        use_jepa=a.jepa,
+        jepa_weight=a.jepa_weight,
+        jepa_span=a.jepa_span,
         use_fp8=not a.no_fp8,
         use_fused_ce=not a.no_fused_ce,
         skip_eval=a.skip_eval,

@@ -64,6 +64,9 @@ class GPTConfig:
     mhc_sinkhorn_iters: int = 5  # Sinkhorn-Knopp iterations for doubly-stochastic H_res
     use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
     mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
+    use_jepa: bool = False       # Hybrid AR + LLM-JEPA latent span predictor (training only)
+    jepa_weight: float = 0.2     # Cosine-distance loss weight for JEPA span prediction
+    jepa_span: int = 32          # Span length (tokens) for JEPA context -> target latent prediction
     use_fp8: bool = False     # Use Blackwell 1x32 MXFP8 Linear kernels during CUDA training
     use_fused_ce: bool = True # Chunked in-place Triton CE (avoids 4.3 GB fp32 logits spike)
 
@@ -395,6 +398,16 @@ class GPT(nn.Module):
             self.mtp_block = None
             self.mtp_ln = None
 
+        # Optional Hybrid AR + LLM-JEPA latent span predictor (training only; 0 eval/inference cost)
+        if cfg.use_jepa:
+            self.jepa_pred = nn.Sequential(
+                nn.Linear(cfg.n_embd, 2 * cfg.n_embd, bias=False),
+                nn.GELU(),
+                nn.Linear(2 * cfg.n_embd, cfg.n_embd, bias=False),
+            )
+        else:
+            self.jepa_pred = None
+
         # GPT-2 initialization
         self.apply(self._init_weights)
         # Scale residual output projections by 1/sqrt(2 * n_layer) so residual variance stays O(1)
@@ -562,6 +575,24 @@ class GPT(nn.Module):
                     ignore_index=-100,
                 )
             loss = loss + self.cfg.mtp_weight * loss_t2
+
+        # 3c. Optional Hybrid AR + LLM-JEPA: predict next span's mean latent from current span's end state
+        if self.training and self.jepa_pred is not None and reduction == "mean" and T >= 2 * self.cfg.jepa_span:
+            S = self.cfg.jepa_span
+            N = T // S
+            T_use = N * S
+            x_spans = x[:, :T_use, :].view(B, N, S, -1)
+            z_c = x_spans[:, :-1, -1, :]                      # (B, N-1, D) causal end-of-span state
+            z_t = x_spans[:, 1:, :, :].mean(dim=2).detach()   # (B, N-1, D) stop-grad target span latent
+            pred = self.jepa_pred(z_c)
+            jepa_err = 1.0 - F.cosine_similarity(pred.float(), z_t.float(), dim=-1)
+            if self.cfg.use_doc_mask:
+                next_span_ids = idx[:, :T_use].view(B, N, S)[:, 1:, :]
+                valid = (~next_span_ids.eq(self.cfg.bos_token_id).any(dim=-1)).float()
+                loss_jepa = (jepa_err * valid).sum() / valid.sum().clamp_min(1.0)
+            else:
+                loss_jepa = jepa_err.mean()
+            loss = loss + self.cfg.jepa_weight * loss_jepa
 
         return loss
 
