@@ -40,6 +40,19 @@ def load_checkpoint(ckpt_dir: str, device: str | torch.device = "cuda") -> Tuple
         cfg_blob = json.load(f)
 
     m_dict = dict(cfg_blob["model"])
+    # Backwards compatibility for legacy Day-0 checkpoints whose config.json omitted newer flags
+    legacy_defaults = {
+        "attn_type": "mha",
+        "n_kv_head": m_dict.get("n_head", 12),
+        "use_rope": False,
+        "norm_type": "layernorm",
+        "use_qk_norm": False,
+        "mlp_act": "gelu",
+        "use_attn_gate": False,
+        "use_doc_mask": False,
+    }
+    for k, v in legacy_defaults.items():
+        m_dict.setdefault(k, v)
     # Disable training-only FP8 for clean exact-BF16 evaluation
     m_dict["use_fp8"] = False
     valid_fields = {f.name for f in GPTConfig.__dataclass_fields__.values()}

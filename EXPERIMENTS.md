@@ -15,3 +15,14 @@ All Tier-1 runs use a fixed **15-minute (900s)** wall-clock budget on Talos (`1x
 | 5a | `v5a_gqa_4kv` | `3:1` Grouped-Query Attention (`n_kv_head=4`, `3x` smaller KV cache) | 100.8M | 985 / 258.2M | 286.4k (56.8%) | **1.036789** | 1.0860 | 1.1099 | 1.1242 | 0.7947 | 1.1089 | 0.8915 | 1.2296 | 1.0999 | 1.0916 | 1.0863 | +0.1433 |
 | 5b | `v5b_mla_256` | DeepSeek-style decoupled-RoPE MLA (`kv_lora_rank=256`, `5.3x` smaller KV cache) | 102.2M | 908 / 238.0M | 263.9k (52.9%) | **1.052137** | 1.0999 | 1.1228 | 1.1357 | 0.8181 | 1.1297 | 0.9009 | 1.2424 | 1.1121 | 1.1044 | 1.0973 | +0.1450 |
 | 6 | `v6_fused_relu2_gqa` | Fused `ReLU^2 + MXFP8` dual-quant MLP + `3:1` GQA default (Phase-1 Champion) | 100.8M | 1007 / 264.0M | 292.8k (58.1%) | **1.036164** | 1.0850 | 1.1094 | 1.1239 | 0.7940 | 1.1094 | 0.8895 | 1.2313 | 1.0991 | 1.0917 | 1.0859 | +0.1454 |
+
+### Phase-1 Tier-2 Guardrails & SFT Plasticity (`v6_fused_relu2_gqa`)
+- **Passkey Retrieval (5-digit exact):** `100.0%` @ `256` · `100.0%` @ `512` · `100.0%` @ `1024` · `65.0%` @ `1800` tokens
+- **ICL Copy:** `100.0%` 1-shot (`nll=0.4473`) | `0.0%` 8-shot (`nll=1.9623`)
+- **Zero-Shot MCQ:** `50.0%` (`12/24`, random `25.0%`)
+- **3-Min SFT Plasticity Probe (`smol-smoltalk`):** `assistant_bpb` `0.8266 → 0.6549` (`+0.1717` BPB gain; `assistant_nll` `2.6326 → 2.0856`, `+0.5469` gain in 741 steps)
+
+## Phase 2 — Residual Stream, Linear-Attention Hybrids & MTP
+
+| # | Run Name | Change | Params | Steps / Tokens | tok/s (BF16-eq MFU) | **`composite_bpb`** | `web` | `edu` | `longdoc` | `code` | `math` | `chat` | `pos_0_256` | `pos_256_512` | `pos_512_1024` | `pos_1024_2048` | **`long_ctx_gain`** |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
