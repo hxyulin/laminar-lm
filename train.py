@@ -68,9 +68,9 @@ class TrainConfig:
     out_dir: str = "runs"
     skip_eval: bool = False
     gpu_peak_tflops: float = 419.0     # RTX 5090 BF16 Tensor Core peak (419 TFLOP/s)
-    aim: bool = True
-    aim_experiment: str = "autoresearch-v2"
-    aim_repo: str = "."
+    wandb: bool = True
+    wandb_project: str = "autoresearch-v2"
+    wandb_host: str = os.environ.get("WANDB_BASE_URL", "http://127.0.0.1:8080")
 
 
 def build_optimizer(model: GPT, cfg: TrainConfig, device: torch.device) -> torch.optim.AdamW:
@@ -147,28 +147,29 @@ def save_checkpoint(model: GPT, train_cfg: TrainConfig, save_dir: str, extra_met
     return ckpt_path
 
 
-def init_aim(cfg: TrainConfig, model_cfg: GPTConfig, total_params: int, non_emb_params: int):
-    """Initialize local Aim run tracker if enabled & installed."""
-    if not cfg.aim:
+def init_wandb(cfg: TrainConfig, model_cfg: GPTConfig, total_params: int, non_emb_params: int):
+    """Initialize self-hosted Weights & Biases run if enabled & installed."""
+    if not cfg.wandb:
         return None
     try:
-        import aim
+        import wandb
     except ImportError:
-        print("[warn] aim not installed; continuing without Aim tracking.")
+        print("[warn] wandb not installed; continuing without W&B tracking.")
         return None
 
-    run = aim.Run(
-        repo=cfg.aim_repo,
-        experiment=cfg.aim_experiment,
-        system_tracking_interval=10,
+    if cfg.wandb_host:
+        os.environ.setdefault("WANDB_BASE_URL", cfg.wandb_host)
+
+    run = wandb.init(
+        project=cfg.wandb_project,
+        name=cfg.run_name,
+        config={
+            **asdict(cfg),
+            **model_cfg.to_dict(),
+            "total_params_m": round(total_params / 1e6, 2),
+            "non_emb_params_m": round(non_emb_params / 1e6, 2),
+        },
     )
-    run.name = cfg.run_name
-    run["hparams"] = {
-        **asdict(cfg),
-        **model_cfg.to_dict(),
-        "total_params_m": round(total_params / 1e6, 2),
-        "non_emb_params_m": round(non_emb_params / 1e6, 2),
-    }
     return run
 
 
@@ -230,7 +231,7 @@ def train(cfg: TrainConfig) -> None:
     print(f"Params      : {total_params / 1e6:.2f}M total ({non_emb_params / 1e6:.2f}M non-embedding)")
     print(f"Batch       : micro={cfg.micro_batch_size} x accum={grad_accum_steps} = {cfg.total_batch_tokens:,} tok/step")
 
-    run = init_aim(cfg, model_cfg, total_params, non_emb_params)
+    run = init_wandb(cfg, model_cfg, total_params, non_emb_params)
 
     try:
         # 3. Optimizer & optional torch.compile
@@ -324,19 +325,18 @@ def train(cfg: TrainConfig) -> None:
                     f"| mfu {mfu_pct:4.1f}% | {train_elapsed_s:6.1f}s | {total_tokens/1e6:7.1f}M tok"
                 )
                 if run is not None:
-                    run.track(
+                    run.log(
                         {
-                            "loss": loss_val,
-                            "ema_loss": ema_loss,
-                            "lr": lr,
-                            "grad_norm": grad_norm,
-                            "tok_per_s": tok_per_s,
-                            "mfu_pct": mfu_pct,
-                            "tokens_m": total_tokens / 1e6,
-                            "stage": 2 if in_stage2 else 1,
+                            "train/loss": loss_val,
+                            "train/ema_loss": ema_loss,
+                            "train/lr": lr,
+                            "train/grad_norm": grad_norm,
+                            "train/tok_per_s": tok_per_s,
+                            "train/mfu_pct": mfu_pct,
+                            "train/tokens_m": total_tokens / 1e6,
+                            "train/stage": 2 if in_stage2 else 1,
                         },
                         step=step,
-                        context={"subset": "train"},
                     )
 
         avg_tok_s = timed_tokens / max(train_elapsed_s, 1e-6)
@@ -368,17 +368,17 @@ def train(cfg: TrainConfig) -> None:
             print("\n" + format_bpb_report(report))
 
             if run is not None:
-                run.track(report["composite_bpb"], name="bpb", step=step, context={"subset": "val", "domain": "composite"})
-                for dom, val in report["domain_bpb"].items():
-                    run.track(val, name="bpb", step=step, context={"subset": "val", "domain": dom})
-                for bucket, val in report.get("longdoc_pos_bpb", {}).items():
-                    run.track(val, name=bucket, step=step, context={"subset": "longdoc"})
-                run["summary"] = {
-                    **meta,
-                    "composite_bpb": report["composite_bpb"],
-                    "domain_bpb": report["domain_bpb"],
-                    "longdoc_pos_bpb": report.get("longdoc_pos_bpb", {}),
+                eval_metrics = {
+                    "val/composite_bpb": report["composite_bpb"],
+                    "summary/avg_tok_per_s": avg_tok_s,
+                    "summary/total_tokens_m": total_tokens / 1e6,
                 }
+                for dom, val in report["domain_bpb"].items():
+                    eval_metrics[f"val/{dom}_bpb"] = val
+                for bucket, val in report.get("longdoc_pos_bpb", {}).items():
+                    eval_metrics[f"longdoc/{bucket}"] = val
+                run.log(eval_metrics, step=step)
+                run.summary.update(eval_metrics)
 
             samples = generate_samples(raw_model, device=device)
             if samples:
@@ -386,13 +386,13 @@ def train(cfg: TrainConfig) -> None:
                 for tag, text in samples:
                     print(f"[{tag}] {text[:240].replace(chr(10), ' ')}")
                 if run is not None:
-                    import aim
+                    import wandb
 
-                    for tag, text in samples:
-                        run.track(aim.Text(text), name="samples", step=step, context={"prompt": tag})
+                    table = wandb.Table(columns=["prompt", "completion"], data=samples)
+                    run.log({"samples": table}, step=step)
     finally:
         if run is not None:
-            run.close()
+            run.finish()
 
 
 def parse_args() -> TrainConfig:
@@ -414,9 +414,9 @@ def parse_args() -> TrainConfig:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
-    p.add_argument("--no-aim", action="store_true")
-    p.add_argument("--experiment", type=str, default="autoresearch-v2")
-    p.add_argument("--aim-repo", type=str, default=".")
+    p.add_argument("--no-wandb", action="store_true")
+    p.add_argument("--project", type=str, default="autoresearch-v2")
+    p.add_argument("--wandb-host", type=str, default=os.environ.get("WANDB_BASE_URL", "http://127.0.0.1:8080"))
     a = p.parse_args()
     return TrainConfig(
         run_name=a.run_name,
@@ -436,9 +436,9 @@ def parse_args() -> TrainConfig:
         seed=a.seed,
         compile=not a.no_compile,
         skip_eval=a.skip_eval,
-        aim=not a.no_aim,
-        aim_experiment=a.experiment,
-        aim_repo=a.aim_repo,
+        wandb=not a.no_wandb,
+        wandb_project=a.project,
+        wandb_host=a.wandb_host,
     )
 
 

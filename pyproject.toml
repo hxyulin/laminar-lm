@@ -4,7 +4,6 @@ version = "0.2.0"
 description = "Clean-slate multi-domain LLM pretraining, evaluation, post-training & systems lab"
 requires-python = ">=3.10"
 dependencies = [
-    "aim>=3.29.1",
     "kernels>=0.11.7",
     "matplotlib>=3.10.8",
     "numpy>=2.2.6",
@@ -15,6 +14,7 @@ dependencies = [
     "safetensors>=0.8.0",
     "tiktoken>=0.11.0",
     "torch==2.9.1",
+    "wandb>=0.31.2",
 ]
 
 [tool.uv.sources]

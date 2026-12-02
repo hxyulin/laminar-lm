@@ -16,6 +16,7 @@ results/
 runs/
 swanlog/
 .aim/
+wandb/
 checkpoints/
 datasets_cache/
 *.pt
