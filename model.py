@@ -252,11 +252,17 @@ class BlockAttnResMixer(nn.Module):
     def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
         if len(sources) == 1:
             return sources[0]
-        V = torch.stack(sources, dim=0)  # (S, B, T, D)
-        K = F.rms_norm(V, (self.dim,))
-        logits = torch.einsum("d,sbtd->sbt", self.query.to(K.dtype), K)
-        weights = F.softmax(logits.float(), dim=0).to(V.dtype)
-        return (weights.unsqueeze(-1) * V).sum(dim=0)
+        q = self.query.to(sources[0].dtype)
+        # Compute scalar logits per source without materializing a stacked (S, B, T, D) activation tensor
+        logits = torch.stack(
+            [(F.rms_norm(s, (self.dim,)) * q).sum(dim=-1) for s in sources],
+            dim=0,
+        )  # (S, B, T)
+        weights = F.softmax(logits.float(), dim=0).to(sources[0].dtype)
+        out = weights[0].unsqueeze(-1) * sources[0]
+        for i in range(1, len(sources)):
+            out = out + weights[i].unsqueeze(-1) * sources[i]
+        return out
 
 
 class MHCSublayerWrapper(nn.Module):
