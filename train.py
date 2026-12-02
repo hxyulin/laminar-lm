@@ -25,7 +25,7 @@ from data.loader import MixedTokenLoader
 from data.mix_config import DEFAULT_SEQ_LEN, STAGE1_WEIGHTS, STAGE2_WEIGHTS, VOCAB_SIZE
 from data.tokenizer import MultiDomainTokenizer
 from eval.bpb_suite import evaluate_bpb_suite, format_bpb_report
-from kernels import has_mxfp8_support
+from ops import has_mxfp8_support
 from model import GPT, GPTConfig
 
 SAMPLE_PROMPTS = [

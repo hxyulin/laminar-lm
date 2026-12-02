@@ -24,7 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from kernels import MXFP8Linear, build_doc_mask_inputs, flash_varlen_attn, fused_linear_cross_entropy
+from ops import MXFP8Linear, build_doc_mask_inputs, flash_varlen_attn, fused_linear_cross_entropy
 
 
 @dataclass
