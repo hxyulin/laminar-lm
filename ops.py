@@ -189,6 +189,105 @@ try:
             torch.empty(num_k_tiles * num_m_tiles * 512, device=x.device, dtype=torch.float8_e8m0fnu),
         )
 
+    @triton.jit
+    def _mxfp8_relu2_dual_64x64_kernel(
+        x_ptr,
+        q_ptr,
+        s_ptr,
+        qt_ptr,
+        st_ptr,
+        M,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_qm,
+        stride_qk,
+        stride_qtk,
+        stride_qtm,
+        num_k_tiles,
+        num_m_tiles,
+    ):
+        """Fused ReLU^2 activation + MXFP8 dual-quant (X and X^T) in a single HBM read."""
+        pid_m64 = tl.program_id(0)
+        pid_k64 = tl.program_id(1)
+        rm = pid_m64 * 64 + tl.arange(0, 64)
+        rk = pid_k64 * 64 + tl.arange(0, 64)
+        mask = (rm[:, None] < M) & (rk[None, :] < K)
+
+        h_bf = tl.load(x_ptr + rm[:, None] * stride_xm + rk[None, :] * stride_xk, mask=mask, other=0.0)
+        r_f = tl.maximum(h_bf.to(tl.float32), 0.0)
+        x_bf = (r_f * r_f).to(tl.bfloat16)
+
+        x = tl.reshape(x_bf.to(tl.float32), (64, 2, 32))
+        amax = tl.max(tl.abs(x), axis=2)
+        raw = amax * (1.0 / 448.0)
+        raw_i = raw.to(tl.int32, bitcast=True)
+        exp = ((raw_i + 0x007FFFFF) & 0x7F800000) >> 23
+        exp = tl.where(raw <= 1.17549435e-38, 1, tl.minimum(exp, 254))
+        inv_scale = ((254 - exp) << 23).to(tl.float32, bitcast=True)
+        q = tl.reshape(tl.clamp(x * inv_scale[:, :, None], -448.0, 448.0).to(tl.float8e4nv), (64, 64))
+        tl.store(q_ptr + rm[:, None] * stride_qm + rk[None, :] * stride_qk, q, mask=mask)
+
+        tile_m = pid_m64 >> 1
+        half_m = pid_m64 & 1
+        tile_k = pid_k64 >> 1
+        half_k = pid_k64 & 1
+        r_idx = tl.arange(0, 64)
+        kb_valid = (pid_k64 * 64 + tl.arange(0, 2) * 32)[None, :] < K
+        s_u8 = tl.where((rm[:, None] < M) & kb_valid, exp.to(tl.uint8), 127)
+        sub_m4 = half_m * 2 + (r_idx >> 5)
+        sub_m32 = r_idx & 31
+        sub_k4 = half_k * 2 + tl.arange(0, 2)
+        s_off = (tile_m * num_k_tiles + tile_k) * 512 + sub_m32[:, None] * 16 + sub_m4[:, None] * 4 + sub_k4[None, :]
+        tl.store(s_ptr + s_off, s_u8)
+
+        xt_bf = tl.trans(x_bf)
+        xt = tl.reshape(xt_bf.to(tl.float32), (64, 2, 32))
+        amax_t = tl.max(tl.abs(xt), axis=2)
+        raw_t = amax_t * (1.0 / 448.0)
+        raw_ti = raw_t.to(tl.int32, bitcast=True)
+        exp_t = ((raw_ti + 0x007FFFFF) & 0x7F800000) >> 23
+        exp_t = tl.where(raw_t <= 1.17549435e-38, 1, tl.minimum(exp_t, 254))
+        inv_scale_t = ((254 - exp_t) << 23).to(tl.float32, bitcast=True)
+        qt = tl.reshape(tl.clamp(xt * inv_scale_t[:, :, None], -448.0, 448.0).to(tl.float8e4nv), (64, 64))
+        mask_t = (rk[:, None] < K) & (rm[None, :] < M)
+        tl.store(qt_ptr + rk[:, None] * stride_qtk + rm[None, :] * stride_qtm, qt, mask=mask_t)
+
+        mb_valid = (pid_m64 * 64 + tl.arange(0, 2) * 32)[None, :] < M
+        st_u8 = tl.where((rk[:, None] < K) & mb_valid, exp_t.to(tl.uint8), 127)
+        sub_k_m4 = half_k * 2 + (r_idx >> 5)
+        sub_k_m32 = r_idx & 31
+        sub_m_k4 = half_m * 2 + tl.arange(0, 2)
+        st_off = (tile_k * num_m_tiles + tile_m) * 512 + sub_k_m32[:, None] * 16 + sub_k_m4[:, None] * 4 + sub_m_k4[None, :]
+        tl.store(st_ptr + st_off, st_u8)
+
+    @torch.library.custom_op("autoresearch::mxfp8_relu2_dual_quant", mutates_args=())
+    def _triton_mxfp8_relu2_dual_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        M, K = x.shape
+        num_m_tiles = (M + 127) // 128
+        num_k_tiles = (K + 127) // 128
+        q = torch.empty((M, K), device=x.device, dtype=torch.float8_e4m3fn)
+        s = torch.empty(num_m_tiles * num_k_tiles * 512, device=x.device, dtype=torch.uint8)
+        qt = torch.empty((K, M), device=x.device, dtype=torch.float8_e4m3fn)
+        st = torch.empty(num_k_tiles * num_m_tiles * 512, device=x.device, dtype=torch.uint8)
+        _mxfp8_relu2_dual_64x64_kernel[(num_m_tiles * 2, num_k_tiles * 2)](
+            x, q, s, qt, st, M, K, x.stride(0), x.stride(1), q.stride(0), q.stride(1), qt.stride(0), qt.stride(1),
+            num_k_tiles, num_m_tiles, num_warps=4,
+        )
+        return q, s.view(torch.float8_e8m0fnu), qt, st.view(torch.float8_e8m0fnu)
+
+    @_triton_mxfp8_relu2_dual_quant.register_fake
+    def _(x: torch.Tensor):
+        M, K = x.shape
+        num_m_tiles = (M + 127) // 128
+        num_k_tiles = (K + 127) // 128
+        return (
+            torch.empty((M, K), device=x.device, dtype=torch.float8_e4m3fn),
+            torch.empty(num_m_tiles * num_k_tiles * 512, device=x.device, dtype=torch.float8_e8m0fnu),
+            torch.empty((K, M), device=x.device, dtype=torch.float8_e4m3fn),
+            torch.empty(num_k_tiles * num_m_tiles * 512, device=x.device, dtype=torch.float8_e8m0fnu),
+        )
+
     # ------------------------------------------------------------------
     # 2. In-Place Fused Triton Cross-Entropy (Exact FP32 Online Softmax)
     # ------------------------------------------------------------------
@@ -309,6 +408,56 @@ class MXFP8Linear(nn.Linear):
         ):
             return _MXFP8LinearFn.apply(x, self.weight)
         return F.linear(x, self.weight, self.bias)
+
+
+class _FusedReLU2MXFP8LinearFn(torch.autograd.Function):
+    """Fused ReLU^2(h) @ W^T in Blackwell MXFP8 (eliminates BF16 act HBM round-trip)."""
+
+    @staticmethod
+    def forward(ctx, h: torch.Tensor, w: torch.Tensor):
+        h_2d = h.reshape(-1, h.shape[-1]).to(torch.bfloat16)
+        w_bf = w.to(torch.bfloat16)
+        act8, sact, actt8, sactt = _triton_mxfp8_relu2_dual_quant(h_2d)
+        w8, sw, wt8, swt = _triton_mxfp8_dual_quant(w_bf)
+        y = torch._scaled_mm(
+            act8, w8.t(), scale_a=sact, scale_b=sw, out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        ctx.save_for_backward(h_2d, actt8, sactt, wt8, swt)
+        ctx.h_shape = h.shape
+        ctx.h_dtype = h.dtype
+        ctx.w_dtype = w.dtype
+        return y.view(*h.shape[:-1], w.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        h_2d, actt8, sactt, wt8, swt = ctx.saved_tensors
+        dy_2d = grad_out.reshape(-1, grad_out.shape[-1]).to(torch.bfloat16)
+        dy8, sdy, dyt8, sdyt = _triton_mxfp8_dual_quant(dy_2d)
+        d_act = torch._scaled_mm(
+            dy8, wt8.t(), scale_a=sdy, scale_b=swt, out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        dw = torch._scaled_mm(
+            dyt8, actt8.t(), scale_a=sdyt, scale_b=sactt, out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        # d/dh [relu(h)^2] = 2 * relu(h)
+        dh = d_act * (2.0 * F.relu(h_2d))
+        return dh.view(ctx.h_shape).to(ctx.h_dtype), dw.to(ctx.w_dtype)
+
+
+def fused_relu2_linear(h: torch.Tensor, proj: nn.Linear) -> torch.Tensor:
+    """Apply ReLU^2(h) followed by proj, using fused Triton MXFP8 when training on Blackwell."""
+    if (
+        proj.training
+        and isinstance(proj, MXFP8Linear)
+        and HAS_TRITON
+        and h.is_cuda
+        and proj.bias is None
+        and proj.in_features % 128 == 0
+        and proj.out_features % 128 == 0
+        and (h.numel() // h.shape[-1]) % 128 == 0
+    ):
+        return _FusedReLU2MXFP8LinearFn.apply(h, proj.weight)
+    return proj(F.relu(h).square())
 
 
 # ----------------------------------------------------------------------

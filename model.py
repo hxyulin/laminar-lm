@@ -24,7 +24,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ops import MXFP8Linear, build_doc_mask_inputs, flash_varlen_attn, fused_linear_cross_entropy
+from ops import (
+    MXFP8Linear,
+    build_doc_mask_inputs,
+    flash_varlen_attn,
+    fused_linear_cross_entropy,
+    fused_relu2_linear,
+)
 
 
 @dataclass
@@ -33,8 +39,8 @@ class GPTConfig:
     seq_len: int = 2048       # Maximum context window (block size)
     n_layer: int = 12         # Number of Transformer blocks
     n_head: int = 12          # Number of query attention heads (head_dim = n_embd // n_head = 64)
-    n_kv_head: int = 12       # KV heads for GQA (e.g. 4 for 3:1 GQA; ignored for MLA)
-    attn_type: str = "mha"    # "mha", "gqa", or "mla" (DeepSeek Multi-Head Latent Attention)
+    n_kv_head: int = 4        # KV heads for GQA (4 = 3:1 GQA winner; ignored for MHA/MLA)
+    attn_type: str = "gqa"    # "gqa" (default winner), "mha", or "mla"
     kv_lora_rank: int = 256   # MLA compressed KV latent dimension (multiple of 128 for MXFP8)
     mla_rope_dim: int = 32    # MLA decoupled RoPE head dimension (head_dim = nope_dim + rope_dim)
     n_embd: int = 768         # Residual stream width (d_model)
@@ -224,10 +230,9 @@ class MLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.c_fc(x)
         if self.act == "relu2":
-            x = F.relu(x).square()
+            x = fused_relu2_linear(x, self.c_proj)
         else:
-            x = F.gelu(x, approximate="tanh")
-        x = self.c_proj(x)
+            x = self.c_proj(F.gelu(x, approximate="tanh"))
         x = self.dropout(x)
         return x
 

@@ -38,11 +38,11 @@ SAMPLE_PROMPTS = [
 
 @dataclass
 class TrainConfig:
-    # Model size & architecture (GPT-2 Small default: ~110.2M params with RoPE & 32K tied vocab)
+    # Model size & architecture (3:1 GQA clean core: ~100.8M params with RoPE & 32K tied vocab)
     n_layer: int = 12
     n_head: int = 12
-    n_kv_head: int = 12
-    attn_type: str = "mha"
+    n_kv_head: int = 4
+    attn_type: str = "gqa"
     kv_lora_rank: int = 256
     n_embd: int = 768
     seq_len: int = DEFAULT_SEQ_LEN
@@ -454,8 +454,8 @@ def parse_args() -> TrainConfig:
     p.add_argument("--out-dir", type=str, default="runs")
     p.add_argument("--n-layer", type=int, default=12)
     p.add_argument("--n-head", type=int, default=12)
-    p.add_argument("--n-kv-head", type=int, default=12)
-    p.add_argument("--attn-type", type=str, default="mha", choices=["mha", "gqa", "mla"])
+    p.add_argument("--n-kv-head", type=int, default=4)
+    p.add_argument("--attn-type", type=str, default="gqa", choices=["mha", "gqa", "mla"])
     p.add_argument("--kv-lora-rank", type=int, default=256)
     p.add_argument("--n-embd", type=int, default=768)
     p.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
