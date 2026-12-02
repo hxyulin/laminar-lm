@@ -57,6 +57,8 @@ class TrainConfig:
     resid_type: str = "standard"
     attnres_blocks: int = 4
     mhc_streams: int = 4
+    use_mtp: bool = False
+    mtp_weight: float = 0.3
 
     # Batching
     micro_batch_size: int = 32         # Sequences per micro-step (32 * 2048 = 65,536 tok)
@@ -261,6 +263,8 @@ def train(cfg: TrainConfig) -> None:
         resid_type=cfg.resid_type,
         attnres_blocks=cfg.attnres_blocks,
         mhc_streams=cfg.mhc_streams,
+        use_mtp=cfg.use_mtp,
+        mtp_weight=cfg.mtp_weight,
         use_fp8=fp8_active,
         use_fused_ce=cfg.use_fused_ce,
     )
@@ -497,6 +501,8 @@ def parse_args() -> TrainConfig:
     p.add_argument("--resid-type", type=str, default="standard", choices=["standard", "attnres", "mhc"])
     p.add_argument("--attnres-blocks", type=int, default=4)
     p.add_argument("--mhc-streams", type=int, default=4)
+    p.add_argument("--mtp", action="store_true")
+    p.add_argument("--mtp-weight", type=float, default=0.3)
     p.add_argument("--no-fp8", action="store_true")
     p.add_argument("--no-fused-ce", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
@@ -540,6 +546,8 @@ def parse_args() -> TrainConfig:
         resid_type=a.resid_type,
         attnres_blocks=a.attnres_blocks,
         mhc_streams=a.mhc_streams,
+        use_mtp=a.mtp,
+        mtp_weight=a.mtp_weight,
         use_fp8=not a.no_fp8,
         use_fused_ce=not a.no_fused_ce,
         skip_eval=a.skip_eval,

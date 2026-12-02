@@ -62,6 +62,8 @@ class GPTConfig:
     attnres_blocks: int = 4      # Number of depth blocks for Block AttnRes (12L / 4 = 3L/block)
     mhc_streams: int = 4         # Number of parallel residual streams for DeepSeek mHC
     mhc_sinkhorn_iters: int = 5  # Sinkhorn-Knopp iterations for doubly-stochastic H_res
+    use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
+    mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
     use_fp8: bool = False     # Use Blackwell 1x32 MXFP8 Linear kernels during CUDA training
     use_fused_ce: bool = True # Chunked in-place Triton CE (avoids 4.3 GB fp32 logits spike)
 
@@ -383,6 +385,16 @@ class GPT(nn.Module):
         self.ln_f = _make_norm(cfg.n_embd, cfg)
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
 
+        # Optional DeepSeek-V3 Multi-Token Prediction (MTP) depth-1 auxiliary head (training only)
+        if cfg.use_mtp:
+            self.mtp_proj = _make_linear(2 * cfg.n_embd, cfg.n_embd, cfg)
+            self.mtp_block = Block(cfg, mixer_kind="A")
+            self.mtp_ln = _make_norm(cfg.n_embd, cfg)
+        else:
+            self.mtp_proj = None
+            self.mtp_block = None
+            self.mtp_ln = None
+
         # GPT-2 initialization
         self.apply(self._init_weights)
         # Scale residual output projections by 1/sqrt(2 * n_layer) so residual variance stays O(1)
@@ -400,6 +412,11 @@ class GPT(nn.Module):
             if cfg.resid_type == "mhc":
                 nn.init.zeros_(block.mhc_1.phi.weight)
                 nn.init.zeros_(block.mhc_2.phi.weight)
+        if self.mtp_block is not None:
+            nn.init.normal_(self.mtp_block.attn.c_proj.weight, mean=0.0, std=resid_std)
+            nn.init.normal_(self.mtp_block.mlp.c_proj.weight, mean=0.0, std=resid_std)
+            if isinstance(self.mtp_block.attn, CausalSelfAttention) and self.mtp_block.attn.c_gate is not None:
+                nn.init.zeros_(self.mtp_block.attn.c_gate.weight)
 
         # Tie input token embeddings and output unembedding matrix
         if cfg.tie_weights:
@@ -500,20 +517,53 @@ class GPT(nn.Module):
             return self.lm_head(x)
 
         if self.cfg.use_fused_ce:
-            return fused_linear_cross_entropy(
+            loss = fused_linear_cross_entropy(
                 x,
                 self.lm_head.weight,
                 targets,
                 reduction=reduction,
                 use_fp8=self.cfg.use_fp8 and self.training,
             )
+        else:
+            logits = self.lm_head(x)
+            loss = F.cross_entropy(
+                logits.float().view(-1, logits.size(-1)),
+                targets.view(-1),
+                reduction=reduction,
+            )
 
-        logits = self.lm_head(x)
-        return F.cross_entropy(
-            logits.float().view(-1, logits.size(-1)),
-            targets.view(-1),
-            reduction=reduction,
-        )
+        # 3b. Optional DeepSeek-V3 Multi-Token Prediction (predict t+2 during training; zero eval cost)
+        if self.training and self.mtp_block is not None and reduction == "mean" and T > 1:
+            # Pair h_t with embed(y_t) to predict y_{t+1}; pad last col with -100 to keep (B, T) 128-aligned
+            next_emb = self.wte(targets.clamp(min=0))
+            mtp_in = self.mtp_proj(
+                torch.cat((F.rms_norm(x, (self.cfg.n_embd,)), F.rms_norm(next_emb, (self.cfg.n_embd,))), dim=-1)
+            )
+            h_mtp = self.mtp_ln(self.mtp_block(mtp_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens))
+            targets_t2 = torch.full_like(targets, -100)
+            targets_t2[:, :-1] = targets[:, 1:]
+            # Mask across document boundaries so MTP never predicts across <|bos|>
+            if self.cfg.use_doc_mask:
+                cross_doc = targets[:, :-1].eq(self.cfg.bos_token_id) | targets[:, 1:].eq(self.cfg.bos_token_id)
+                targets_t2[:, :-1] = torch.where(cross_doc, torch.full_like(targets_t2[:, :-1], -100), targets_t2[:, :-1])
+            if self.cfg.use_fused_ce:
+                loss_t2 = fused_linear_cross_entropy(
+                    h_mtp,
+                    self.lm_head.weight,
+                    targets_t2,
+                    reduction="mean",
+                    use_fp8=self.cfg.use_fp8 and self.training,
+                )
+            else:
+                logits_t2 = self.lm_head(h_mtp)
+                loss_t2 = F.cross_entropy(
+                    logits_t2.float().view(-1, logits_t2.size(-1)),
+                    targets_t2.view(-1),
+                    ignore_index=-100,
+                )
+            loss = loss + self.cfg.mtp_weight * loss_t2
+
+        return loss
 
     @torch.no_grad()
     def generate(
