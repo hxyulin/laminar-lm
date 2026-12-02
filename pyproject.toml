@@ -4,6 +4,7 @@ version = "0.2.0"
 description = "Clean-slate multi-domain LLM pretraining, evaluation, post-training & systems lab"
 requires-python = ">=3.10"
 dependencies = [
+    "aim>=3.29.1",
     "kernels>=0.11.7",
     "matplotlib>=3.10.8",
     "numpy>=2.2.6",
@@ -12,7 +13,6 @@ dependencies = [
     "requests>=2.32.0",
     "rustbpe>=0.1.0",
     "safetensors>=0.8.0",
-    "swanlab[dashboard]>=0.10.6",
     "tiktoken>=0.11.0",
     "torch==2.9.1",
 ]

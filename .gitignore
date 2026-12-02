@@ -15,6 +15,7 @@ zig-out/
 results/
 runs/
 swanlog/
+.aim/
 checkpoints/
 datasets_cache/
 *.pt
