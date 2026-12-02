@@ -26,3 +26,5 @@ All Tier-1 runs use a fixed **15-minute (900s)** wall-clock budget on Talos (`1x
 
 | # | Run Name | Change | Params | Steps / Tokens | tok/s (BF16-eq MFU) | **`composite_bpb`** | `web` | `edu` | `longdoc` | `code` | `math` | `chat` | `pos_0_256` | `pos_256_512` | `pos_512_1024` | `pos_1024_2048` | **`long_ctx_gain`** |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8a | `v8a_block_attnres` | Block Attention Residuals (Kimi 2026, `4` depth blocks, `mb=16`) | 100.8M | 648 / 169.9M | 188.3k (37.3%) | **1.085500** | 1.1277 | 1.1513 | 1.1598 | 0.8614 | 1.1761 | 0.9372 | 1.2606 | 1.1324 | 1.1288 | 1.1244 | +0.1362 |
+| 8b | `v8b_mhc_4stream` | DeepSeek mHC (`4`-stream Sinkhorn-Knopp residual, `mb=16`; `-0.34` nats iso-tok @52M, slower wall-clock) | 101.2M | 426 / 111.7M | 123.8k (24.6%) | **1.151469** | 1.1830 | 1.2058 | 1.2241 | 0.9492 | 1.2582 | 0.9983 | 1.3345 | 1.2005 | 1.1925 | 1.1885 | +0.1460 |
