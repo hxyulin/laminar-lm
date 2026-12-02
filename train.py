@@ -1,0 +1,445 @@
+"""
+Clean, readable Day-0 GPT-2 pretraining loop on the multi-domain uint16 dataset.
+
+Features:
+  - Standard AdamW with proper parameter-group weight decay (2D weights decayed, 1D norms/biases exempt)
+  - 2-stage WSD learning-rate & data-mixture schedule:
+      Stage 1 (0% -> 80%):  warmup + stable plateau on STAGE1_WEIGHTS
+      Stage 2 (80% -> 100%): linear cooldown on STAGE2_WEIGHTS (live loader weight switch)
+  - BF16 mixed precision + gradient accumulation + gradient clipping + optional torch.compile
+  - Atomic checkpoint export (config.json + model.safetensors or model.pt)
+  - Automatic 6-domain + position-bucketed long-context BPB evaluation at end of run
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from dataclasses import asdict, dataclass
+
+import torch
+
+from data.loader import MixedTokenLoader
+from data.mix_config import DEFAULT_SEQ_LEN, STAGE1_WEIGHTS, STAGE2_WEIGHTS, VOCAB_SIZE
+from data.tokenizer import MultiDomainTokenizer
+from eval.bpb_suite import evaluate_bpb_suite, format_bpb_report
+from model import GPT, GPTConfig
+
+SAMPLE_PROMPTS = [
+    ("prose", "The history of scientific computing began when"),
+    ("code", "def binary_search(arr, target):\n    "),
+    ("math", "Theorem: For any positive integer n, the sum 1 + 2 + ... + n equals"),
+]
+
+
+@dataclass
+class TrainConfig:
+    # Model size (GPT-2 Small default: ~111.7M params with 32K tied vocab)
+    n_layer: int = 12
+    n_head: int = 12
+    n_embd: int = 768
+    seq_len: int = DEFAULT_SEQ_LEN
+
+    # Batching
+    micro_batch_size: int = 16         # Sequences per micro-step on 1 GPU (16 * 2048 = 32,768 tok)
+    total_batch_tokens: int = 524_288  # Effective batch size per optimizer step (0.5M tokens)
+
+    # Budget (stop on whichever limit is reached first; max_steps=0 means time-budget only)
+    time_budget_s: float = 900.0       # 15-minute Tier-1 baseline by default
+    max_steps: int = 0
+
+    # Optimizer & WSD schedule
+    lr: float = 6e-4
+    min_lr: float = 6e-5
+    weight_decay: float = 0.1
+    beta1: float = 0.9
+    beta2: float = 0.95
+    grad_clip: float = 1.0
+    warmup_frac: float = 0.05          # 0% -> 5%: linear warmup
+    cooldown_frac: float = 0.20        # 80% -> 100%: linear LR decay + Stage 2 data mix
+
+    # Runtime, tracking & output
+    seed: int = 42
+    compile: bool = True
+    log_every: int = 10
+    run_name: str = "gpt2_v0_baseline"
+    out_dir: str = "runs"
+    skip_eval: bool = False
+    gpu_peak_tflops: float = 419.0     # RTX 5090 BF16 Tensor Core peak (419 TFLOP/s)
+    swanlab: bool = True
+    swanlab_project: str = "autoresearch-v2"
+    swanlab_logdir: str = "swanlog"
+    swanlab_mode: str = "local"
+
+
+def build_optimizer(model: GPT, cfg: TrainConfig, device: torch.device) -> torch.optim.AdamW:
+    """Apply weight decay only to 2D+ weight matrices (not LayerNorm gains, biases, or 1D params)."""
+    decay_params = []
+    nodecay_params = []
+    seen = set()
+    for name, p in model.named_parameters():
+        if not p.requires_grad or p.data_ptr() in seen:
+            continue
+        seen.add(p.data_ptr())
+        # Don't decay 1D params (LayerNorm/bias) or embedding tables
+        if p.ndim >= 2 and "wte" not in name and "wpe" not in name:
+            decay_params.append(p)
+        else:
+            nodecay_params.append(p)
+
+    groups = [
+        {"params": decay_params, "weight_decay": cfg.weight_decay},
+        {"params": nodecay_params, "weight_decay": 0.0},
+    ]
+    use_fused = device.type == "cuda"
+    return torch.optim.AdamW(
+        groups,
+        lr=cfg.lr,
+        betas=(cfg.beta1, cfg.beta2),
+        fused=use_fused,
+    )
+
+
+def get_wsd_lr(progress: float, cfg: TrainConfig) -> float:
+    """Warmup -> Stable -> Linear Decay (WSD) schedule over progress in [0, 1]."""
+    progress = max(0.0, min(1.0, progress))
+    if cfg.warmup_frac > 0.0 and progress < cfg.warmup_frac:
+        return cfg.lr * (progress / cfg.warmup_frac)
+    cooldown_start = 1.0 - cfg.cooldown_frac
+    if cfg.cooldown_frac > 0.0 and progress > cooldown_start:
+        t = (progress - cooldown_start) / cfg.cooldown_frac
+        return cfg.lr + t * (cfg.min_lr - cfg.lr)
+    return cfg.lr
+
+
+def save_checkpoint(model: GPT, train_cfg: TrainConfig, save_dir: str, extra_meta: dict) -> str:
+    """Atomically save config.json + model weights (safetensors if installed, else .pt)."""
+    os.makedirs(save_dir, exist_ok=True)
+    with open(os.path.join(save_dir, "config.json"), "w") as f:
+        json.dump(
+            {
+                "model": model.cfg.to_dict(),
+                "train": asdict(train_cfg),
+                "meta": extra_meta,
+            },
+            f,
+            indent=2,
+        )
+
+    # Deduplicate tied weights cleanly for safetensors compatibility
+    state = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}
+    try:
+        from safetensors.torch import save_file
+
+        if model.cfg.tie_weights and "lm_head.weight" in state and "wte.weight" in state:
+            # safetensors forbids shared storage aliases; store wte.weight once and retie on load
+            state.pop("lm_head.weight")
+        ckpt_path = os.path.join(save_dir, "model.safetensors")
+        tmp_path = ckpt_path + ".tmp"
+        save_file(state, tmp_path)
+        os.replace(tmp_path, ckpt_path)
+    except ImportError:
+        ckpt_path = os.path.join(save_dir, "model.pt")
+        tmp_path = ckpt_path + ".tmp"
+        torch.save(state, tmp_path)
+        os.replace(tmp_path, ckpt_path)
+    return ckpt_path
+
+
+def init_swanlab(cfg: TrainConfig, model_cfg: GPTConfig, total_params: int, non_emb_params: int):
+    """Initialize local SwanLab tracker if enabled & installed."""
+    if not cfg.swanlab:
+        return None
+    try:
+        import swanlab
+    except ImportError:
+        print("[warn] swanlab not installed; continuing without SwanLab tracking.")
+        return None
+
+    swanlab.init(
+        project=cfg.swanlab_project,
+        experiment_name=cfg.run_name,
+        config={
+            **asdict(cfg),
+            **model_cfg.to_dict(),
+            "total_params_m": round(total_params / 1e6, 2),
+            "non_emb_params_m": round(non_emb_params / 1e6, 2),
+        },
+        mode=cfg.swanlab_mode,
+        logdir=cfg.swanlab_logdir,
+    )
+    return swanlab
+
+
+@torch.no_grad()
+def generate_samples(model: GPT, device: torch.device, max_new_tokens: int = 80) -> list[tuple[str, str]]:
+    """Generate short qualitative samples on fixed prompts to track quality across runs."""
+    was_training = model.training
+    model.eval()
+    samples: list[tuple[str, str]] = []
+    try:
+        tok = MultiDomainTokenizer.from_directory()
+        use_amp = device.type == "cuda"
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+            for tag, prompt in SAMPLE_PROMPTS:
+                ids = tok.encode(prompt, prepend="<|bos|>")
+                idx = torch.tensor([ids], dtype=torch.long, device=device)
+                out = model.generate(idx, max_new_tokens=max_new_tokens, temperature=0.7, top_k=40)
+                text = tok.decode(out[0].tolist())
+                samples.append((tag, text))
+    except Exception as exc:
+        print(f"[warn] sample generation skipped: {exc}")
+    finally:
+        if was_training:
+            model.train()
+    return samples
+
+
+def train(cfg: TrainConfig) -> None:
+    torch.manual_seed(cfg.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_cuda = device.type == "cuda"
+    if use_cuda:
+        torch.cuda.manual_seed_all(cfg.seed)
+        torch.set_float32_matmul_precision("high")  # Enable TF32 for any fp32 matmuls
+
+    # 1. Build model
+    model_cfg = GPTConfig(
+        vocab_size=VOCAB_SIZE,
+        seq_len=cfg.seq_len,
+        n_layer=cfg.n_layer,
+        n_head=cfg.n_head,
+        n_embd=cfg.n_embd,
+    )
+    raw_model = GPT(model_cfg).to(device)
+    total_params = raw_model.num_parameters(non_embedding=False)
+    non_emb_params = raw_model.num_parameters(non_embedding=True)
+
+    # 2. Compute gradient accumulation steps
+    tokens_per_micro = cfg.micro_batch_size * cfg.seq_len
+    assert cfg.total_batch_tokens % tokens_per_micro == 0, (
+        f"total_batch_tokens ({cfg.total_batch_tokens}) must be a multiple of "
+        f"micro_batch_size * seq_len ({tokens_per_micro})"
+    )
+    grad_accum_steps = cfg.total_batch_tokens // tokens_per_micro
+
+    print(f"=== Run: {cfg.run_name} ===")
+    print(f"Device      : {device}" + (f" ({torch.cuda.get_device_name(0)})" if use_cuda else ""))
+    print(f"Model       : {cfg.n_layer}L / {cfg.n_embd}d / {cfg.n_head}H | seq_len={cfg.seq_len} | vocab={VOCAB_SIZE}")
+    print(f"Params      : {total_params / 1e6:.2f}M total ({non_emb_params / 1e6:.2f}M non-embedding)")
+    print(f"Batch       : micro={cfg.micro_batch_size} x accum={grad_accum_steps} = {cfg.total_batch_tokens:,} tok/step")
+
+    tracker = init_swanlab(cfg, model_cfg, total_params, non_emb_params)
+
+    try:
+        # 3. Optimizer & optional torch.compile
+        optimizer = build_optimizer(raw_model, cfg, device)
+        model = torch.compile(raw_model) if (cfg.compile and use_cuda) else raw_model
+
+        # 4. Zero-overhead multi-domain dataloader (starts on Stage 1 weights)
+        loader = MixedTokenLoader(
+            batch_size=cfg.micro_batch_size,
+            seq_len=cfg.seq_len,
+            weights=STAGE1_WEIGHTS,
+            device=device,
+            seed=cfg.seed,
+        )
+        data_iter = iter(loader)
+        in_stage2 = False
+        cooldown_start = 1.0 - cfg.cooldown_frac
+
+        # 5. Training loop (time starts after first compiled warmup step so compile latency isn't counted)
+        model.train()
+        step = 0
+        total_tokens = 0
+        timed_tokens = 0
+        train_elapsed_s = 0.0
+        ema_loss = None
+
+        while True:
+            # Compute training progress in [0, 1]
+            if cfg.max_steps > 0 and cfg.time_budget_s > 0:
+                progress = max(step / cfg.max_steps, train_elapsed_s / cfg.time_budget_s)
+            elif cfg.max_steps > 0:
+                progress = step / cfg.max_steps
+            else:
+                progress = train_elapsed_s / max(cfg.time_budget_s, 1e-6)
+
+            if step > 0 and progress >= 1.0:
+                break
+
+            # Switch data mixture live when entering Stage 2 WSD cooldown
+            if not in_stage2 and progress >= cooldown_start:
+                loader.set_weights(STAGE2_WEIGHTS)
+                in_stage2 = True
+                print(f"[step {step:5d}] Entering Stage 2 WSD cooldown (progress={progress:.3f})")
+
+            # Update learning rate
+            lr = get_wsd_lr(progress, cfg)
+            for group in optimizer.param_groups:
+                group["lr"] = lr
+
+            if use_cuda:
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+
+            # Gradient accumulation over micro-batches
+            optimizer.zero_grad(set_to_none=True)
+            loss_accum = torch.zeros((), device=device)
+            for _ in range(grad_accum_steps):
+                x, y, _ = next(data_iter)
+                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_cuda):
+                    loss = model(x, y, reduction="mean")
+                    scaled_loss = loss / grad_accum_steps
+                scaled_loss.backward()
+                loss_accum += loss.detach() / grad_accum_steps
+
+            grad_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip).item()
+            optimizer.step()
+
+            if use_cuda:
+                torch.cuda.synchronize()
+            dt = time.perf_counter() - t0
+            loss_val = loss_accum.item()
+
+            step += 1
+            total_tokens += cfg.total_batch_tokens
+            # Exclude step 1 from wall-clock timer if torch.compile is tracing/compiling kernels
+            if step > 1 or not cfg.compile:
+                train_elapsed_s += dt
+                timed_tokens += cfg.total_batch_tokens
+
+            ema_loss = loss_val if ema_loss is None else 0.9 * ema_loss + 0.1 * loss_val
+
+            if step == 1 or step % cfg.log_every == 0:
+                tok_per_s = cfg.total_batch_tokens / max(dt, 1e-6)
+                # Standard PaLM MFU estimate: ~6 * N_non_emb FLOPs per token (fwd + bwd)
+                flops_per_s = 6.0 * non_emb_params * tok_per_s
+                mfu_pct = 100.0 * flops_per_s / (cfg.gpu_peak_tflops * 1e12)
+                stage_tag = "S2" if in_stage2 else "S1"
+                print(
+                    f"step {step:5d} | {stage_tag} | loss {loss_val:.4f} (ema {ema_loss:.4f}) "
+                    f"| lr {lr:.2e} | gnorm {grad_norm:.2f} | {tok_per_s/1e3:6.1f}k tok/s "
+                    f"| mfu {mfu_pct:4.1f}% | {train_elapsed_s:6.1f}s | {total_tokens/1e6:7.1f}M tok"
+                )
+                if tracker is not None:
+                    tracker.log(
+                        {
+                            "train/loss": loss_val,
+                            "train/ema_loss": ema_loss,
+                            "train/lr": lr,
+                            "train/grad_norm": grad_norm,
+                            "train/tok_per_s": tok_per_s,
+                            "train/mfu_pct": mfu_pct,
+                            "train/tokens_m": total_tokens / 1e6,
+                            "train/stage": 2 if in_stage2 else 1,
+                        },
+                        step=step,
+                    )
+
+        avg_tok_s = timed_tokens / max(train_elapsed_s, 1e-6)
+        print(f"\nTraining complete: {step} steps, {total_tokens/1e6:.2f}M tokens in {train_elapsed_s:.1f}s ({avg_tok_s/1e3:.1f}k tok/s)")
+
+        # 6. Save checkpoint
+        save_dir = os.path.join(cfg.out_dir, cfg.run_name)
+        meta = {
+            "steps": step,
+            "total_tokens": total_tokens,
+            "train_elapsed_s": round(train_elapsed_s, 2),
+            "avg_tok_per_s": round(avg_tok_s, 1),
+            "final_train_loss": round(ema_loss or 0.0, 6),
+            "total_params": total_params,
+            "non_emb_params": non_emb_params,
+        }
+        ckpt_path = save_checkpoint(raw_model, cfg, save_dir, meta)
+        print(f"Checkpoint saved to {ckpt_path}")
+
+        # 7. Run 6-domain + position-bucketed long-context validation BPB suite
+        if not cfg.skip_eval:
+            report = evaluate_bpb_suite(
+                raw_model,
+                batch_size=cfg.micro_batch_size,
+                seq_len=cfg.seq_len,
+                device=device,
+                save_json=os.path.join(save_dir, "eval_bpb.json"),
+            )
+            print("\n" + format_bpb_report(report))
+
+            if tracker is not None:
+                eval_metrics = {
+                    "val/composite_bpb": report["composite_bpb"],
+                    "summary/avg_tok_per_s": avg_tok_s,
+                    "summary/total_tokens_m": total_tokens / 1e6,
+                }
+                for dom, val in report["domain_bpb"].items():
+                    eval_metrics[f"val/{dom}_bpb"] = val
+                for bucket, val in report.get("longdoc_pos_bpb", {}).items():
+                    eval_metrics[f"longdoc/{bucket}"] = val
+                tracker.log(eval_metrics, step=step)
+
+            samples = generate_samples(raw_model, device=device)
+            if samples:
+                print("\n=== Sample Generations ===")
+                for tag, text in samples:
+                    print(f"[{tag}] {text[:240].replace(chr(10), ' ')}")
+                if tracker is not None:
+                    tracker.log(
+                        {f"samples/{tag}": tracker.Text(text, caption=tag) for tag, text in samples},
+                        step=step,
+                    )
+    finally:
+        if tracker is not None:
+            tracker.finish()
+
+
+def parse_args() -> TrainConfig:
+    p = argparse.ArgumentParser(description="Vanilla GPT-2 Day-0 Pretraining")
+    p.add_argument("--run-name", type=str, default="gpt2_v0_baseline")
+    p.add_argument("--out-dir", type=str, default="runs")
+    p.add_argument("--n-layer", type=int, default=12)
+    p.add_argument("--n-head", type=int, default=12)
+    p.add_argument("--n-embd", type=int, default=768)
+    p.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
+    p.add_argument("--micro-batch-size", type=int, default=16)
+    p.add_argument("--total-batch-tokens", type=int, default=524_288)
+    p.add_argument("--time-budget-s", type=float, default=900.0)
+    p.add_argument("--max-steps", type=int, default=0)
+    p.add_argument("--lr", type=float, default=6e-4)
+    p.add_argument("--min-lr", type=float, default=6e-5)
+    p.add_argument("--weight-decay", type=float, default=0.1)
+    p.add_argument("--log-every", type=int, default=10)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--no-compile", action="store_true")
+    p.add_argument("--skip-eval", action="store_true")
+    p.add_argument("--no-swanlab", action="store_true")
+    p.add_argument("--project", type=str, default="autoresearch-v2")
+    p.add_argument("--swanlog-dir", type=str, default="swanlog")
+    a = p.parse_args()
+    return TrainConfig(
+        run_name=a.run_name,
+        out_dir=a.out_dir,
+        n_layer=a.n_layer,
+        n_head=a.n_head,
+        n_embd=a.n_embd,
+        seq_len=a.seq_len,
+        micro_batch_size=a.micro_batch_size,
+        total_batch_tokens=a.total_batch_tokens,
+        time_budget_s=a.time_budget_s,
+        max_steps=a.max_steps,
+        lr=a.lr,
+        min_lr=a.min_lr,
+        weight_decay=a.weight_decay,
+        log_every=a.log_every,
+        seed=a.seed,
+        compile=not a.no_compile,
+        skip_eval=a.skip_eval,
+        swanlab=not a.no_swanlab,
+        swanlab_project=a.project,
+        swanlab_logdir=a.swanlog_dir,
+    )
+
+
+if __name__ == "__main__":
+    train(parse_args())

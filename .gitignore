@@ -13,6 +13,8 @@ zig-out/
 
 # Data, checkpoints, logs & experiment state
 results/
+runs/
+swanlog/
 checkpoints/
 datasets_cache/
 *.pt
