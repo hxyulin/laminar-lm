@@ -255,17 +255,16 @@ class BlockAttnResMixer(nn.Module):
         k_hist: torch.Tensor,
         partial: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if partial is None and v_hist.size(0) == 1:
+            return v_hist[0]
         q = self.query.to(v_hist.dtype)
-        logits_h = torch.einsum("d,sbtd->sbt", q, k_hist)
+        logits_h = torch.matmul(k_hist, q)  # (S, B, T)
         if partial is None:
-            if v_hist.size(0) == 1:
-                return v_hist[0]
             w = F.softmax(logits_h.float(), dim=0).to(v_hist.dtype)
-            return torch.einsum("sbt,sbtd->btd", w, v_hist)
-        logit_p = (F.rms_norm(partial, (self.dim,)) * q).sum(dim=-1).unsqueeze(0)
-        logits = torch.cat((logits_h, logit_p), dim=0)
-        w = F.softmax(logits.float(), dim=0).to(v_hist.dtype)
-        return torch.einsum("sbt,sbtd->btd", w[:-1], v_hist) + w[-1].unsqueeze(-1) * partial
+            return (w.unsqueeze(-1) * v_hist).sum(dim=0)
+        logit_p = torch.matmul(F.rms_norm(partial, (self.dim,)), q).unsqueeze(0)
+        w = F.softmax(torch.cat((logits_h, logit_p), dim=0).float(), dim=0).to(v_hist.dtype)
+        return (w[:-1].unsqueeze(-1) * v_hist).sum(dim=0) + w[-1].unsqueeze(-1) * partial
 
 
 class MHCSublayerWrapper(nn.Module):
