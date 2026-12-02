@@ -35,3 +35,4 @@ All Tier-1 runs use a fixed **15-minute (900s)** wall-clock budget on Talos (`1x
 
 | # | Run Name | Paradigm & Notes | Params | Steps / Tokens | tok/s | **`composite_bpb`** | `web` | `edu` | `longdoc` | `code` | `math` | `chat` | Extra Metrics |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 11 | `v11_bd3lm_blk16` | Block Diffusion `BD3-LM` (`L=1024`, `2L=2048` flex-attn, `B=16`, `<\|mask\|>=32755`, stratified antithetic noise, MXFP8+NorMuon) | 100.8M | 558 / 146.3M clean | 162.1k clean (324.2k `2L`) | **1.413124** *(NELBO)* | 1.3946 | 1.4440 | 1.4843 | 1.2831 | 1.5799 | 1.2355 | Parallel 8-step/block decoding (`2 tok/step`) |
