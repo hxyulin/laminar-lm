@@ -65,8 +65,14 @@ class GPTConfig:
     use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
     mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
     use_jepa: bool = False       # Hybrid AR + LLM-JEPA latent span predictor (training only)
-    jepa_weight: float = 0.2     # Cosine-distance loss weight for JEPA span prediction
+    jepa_weight: float = 0.2     # Loss weight for JEPA / Diffusion-JEPA objective
     jepa_span: int = 32          # Span length (tokens) for JEPA context -> target latent prediction
+    jepa_mode: str = "cosine"    # "cosine" (deterministic MLP) or "diffusion" (Flow-Matching AdaLN head)
+    jepa_horizons: str = "1"     # Comma-separated span horizons (e.g. "1" or "1,2,4" = +32/+64/+128 tok)
+    jepa_ema_layers: int = 0     # Top-K blocks mirrored as no_grad EMA target encoder (0 = online stop-grad)
+    jepa_ema_decay: float = 0.996  # EMA momentum for target encoder updates
+    jepa_diff_depth: int = 3     # Depth of AdaLN-Zero Flow-Matching MLP head
+    jepa_diff_samples: int = 2   # Independent (t, eps) draws per (span, horizon) pair
     use_moe: bool = False        # DeepSeek-V3 aux-loss-free fine-grained Sparse MoE MLP
     moe_num_experts: int = 8     # Number of routed experts per MoE layer
     moe_top_k: int = 2           # Active routed experts per token
@@ -330,6 +336,86 @@ class MoEMLP(nn.Module):
         return out.view(B, T, C)
 
 
+class AdaLNFlowBlock(nn.Module):
+    """MAR / DiT-style residual AdaLN-Zero MLP block for continuous latent Flow Matching."""
+
+    def __init__(self, dim: int, hidden_mult: int = 2):
+        super().__init__()
+        self.dim = dim
+        self.ada = nn.Linear(dim, 3 * dim, bias=True)
+        self.fc1 = nn.Linear(dim, hidden_mult * dim, bias=False)
+        self.fc2 = nn.Linear(hidden_mult * dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        shift, scale, gate = self.ada(F.silu(cond)).chunk(3, dim=-1)
+        h = F.rms_norm(x, (self.dim,)) * (1.0 + scale) + shift
+        h = self.fc2(F.silu(self.fc1(h)))
+        return x + gate * h
+
+
+class DiffJEPAPredictor(nn.Module):
+    """
+    Continuous Flow-Matching (Rectified Flow) Diffusion Head on top of JEPA span latents.
+    Models the full multimodal distribution p(z_{k+h} | z_c, h) by denoising Gaussian noise
+    eps ~ N(0, I) along z_t = (1 - t) * eps + t * z_target with logit-normal timesteps.
+    """
+
+    def __init__(self, dim: int, num_horizons: int = 3, depth: int = 3, time_dim: int = 256):
+        super().__init__()
+        self.dim = dim
+        self.horizon_emb = nn.Embedding(num_horizons, dim)
+        self.time_mlp = nn.Sequential(
+            nn.Linear(time_dim, dim, bias=False),
+            nn.SiLU(),
+            nn.Linear(dim, dim, bias=False),
+        )
+        self.in_proj = nn.Linear(dim, dim, bias=False)
+        self.blocks = nn.ModuleList([AdaLNFlowBlock(dim, hidden_mult=2) for _ in range(depth)])
+        self.out_proj = nn.Linear(dim, dim, bias=False)
+        half = time_dim // 2
+        freqs = torch.exp(-math.log(10000.0) * torch.arange(half, dtype=torch.float32) / half)
+        self.register_buffer("time_freqs", freqs, persistent=False)
+
+    def _time_embed(self, t: torch.Tensor) -> torch.Tensor:
+        args = t.float() * self.time_freqs
+        emb = torch.cat((args.sin(), args.cos()), dim=-1)
+        return self.time_mlp(emb.to(self.time_mlp[0].weight.dtype))
+
+    def flow_matching_loss(
+        self,
+        z_c: torch.Tensor,
+        z_t: torch.Tensor,
+        horizon_idx: int,
+        valid: torch.Tensor | None = None,
+        num_samples: int = 2,
+    ) -> torch.Tensor:
+        # Standardize target to zero-mean unit-variance per vector to match eps ~ N(0, I)
+        z_target = F.layer_norm(z_t.float(), (self.dim,))
+        c_base = F.rms_norm(z_c, (self.dim,)) + self.horizon_emb.weight[horizon_idx]
+
+        if num_samples > 1:
+            z_target = z_target.unsqueeze(0).expand(num_samples, -1, -1, -1)
+            c_base = c_base.unsqueeze(0).expand(num_samples, -1, -1, -1)
+
+        eps = torch.randn_like(z_target)
+        t = torch.sigmoid(torch.randn((*z_target.shape[:-1], 1), device=z_target.device, dtype=torch.float32))
+        z_noisy = (1.0 - t) * eps + t * z_target
+        v_target = z_target - eps
+
+        cond = c_base + self._time_embed(t).to(c_base.dtype)
+        h = self.in_proj(z_noisy.to(c_base.dtype)) + cond
+        for blk in self.blocks:
+            h = blk(h, cond)
+        v_pred = self.out_proj(F.rms_norm(h, (self.dim,))).float()
+
+        mse = (v_pred - v_target).square().mean(dim=-1)
+        if num_samples > 1:
+            mse = mse.mean(dim=0)
+        if valid is not None:
+            return (mse * valid).sum() / valid.sum().clamp_min(1.0)
+        return mse.mean()
+
+
 class BlockAttnResMixer(nn.Module):
     """Depth-wise softmax attention over cached block summaries (V_hist, K_hist) + running partial sum."""
 
@@ -480,15 +566,38 @@ class GPT(nn.Module):
             self.mtp_block = None
             self.mtp_ln = None
 
-        # Optional Hybrid AR + LLM-JEPA latent span predictor (training only; 0 eval/inference cost)
+        # Optional Hybrid AR + LLM-JEPA / Diffusion-JEPA predictor (training only; 0 eval/inference cost)
+        self._jepa_horizons = tuple(int(h) for h in cfg.jepa_horizons.split(",") if h.strip()) if cfg.use_jepa else ()
         if cfg.use_jepa:
-            self.jepa_pred = nn.Sequential(
-                nn.Linear(cfg.n_embd, 2 * cfg.n_embd, bias=False),
-                nn.GELU(),
-                nn.Linear(2 * cfg.n_embd, cfg.n_embd, bias=False),
-            )
+            if cfg.jepa_mode == "diffusion":
+                self.jepa_pred = DiffJEPAPredictor(
+                    cfg.n_embd,
+                    num_horizons=max(1, len(self._jepa_horizons)),
+                    depth=cfg.jepa_diff_depth,
+                )
+            else:
+                self.jepa_pred = nn.Sequential(
+                    nn.Linear(cfg.n_embd, 2 * cfg.n_embd, bias=False),
+                    nn.GELU(),
+                    nn.Linear(2 * cfg.n_embd, cfg.n_embd, bias=False),
+                )
+            if cfg.jepa_ema_layers > 0:
+                k_ema = min(cfg.jepa_ema_layers, cfg.n_layer)
+                self.jepa_ema_blocks = nn.ModuleList(
+                    [
+                        Block(
+                            cfg,
+                            mixer_kind=pat[(cfg.n_layer - k_ema + i) % len(pat)],
+                            layer_idx=cfg.n_layer - k_ema + i,
+                        )
+                        for i in range(k_ema)
+                    ]
+                )
+            else:
+                self.jepa_ema_blocks = None
         else:
             self.jepa_pred = None
+            self.jepa_ema_blocks = None
 
         # GPT-2 initialization
         self.apply(self._init_weights)
@@ -520,6 +629,17 @@ class GPT(nn.Module):
             if isinstance(self.mtp_block.attn, CausalSelfAttention) and self.mtp_block.attn.c_gate is not None:
                 nn.init.zeros_(self.mtp_block.attn.c_gate.weight)
 
+        if isinstance(self.jepa_pred, DiffJEPAPredictor):
+            for blk in self.jepa_pred.blocks:
+                nn.init.zeros_(blk.ada.weight)
+                nn.init.zeros_(blk.ada.bias)
+
+        if self.jepa_ema_blocks is not None:
+            k_ema = len(self.jepa_ema_blocks)
+            for p_ema, p_src in zip(self.jepa_ema_blocks.parameters(), self.blocks[-k_ema:].parameters()):
+                p_ema.data.copy_(p_src.data)
+                p_ema.requires_grad_(False)
+
         # Tie input token embeddings and output unembedding matrix
         if cfg.tie_weights:
             self.lm_head.weight = self.wte.weight
@@ -533,11 +653,23 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
+    @torch.no_grad()
+    def update_jepa_ema(self, decay: float | None = None) -> None:
+        """Update top-K EMA target encoder blocks from the live online blocks."""
+        if self.jepa_ema_blocks is None:
+            return
+        tau = self.cfg.jepa_ema_decay if decay is None else decay
+        k_ema = len(self.jepa_ema_blocks)
+        for p_ema, p_src in zip(self.jepa_ema_blocks.parameters(), self.blocks[-k_ema:].parameters()):
+            p_ema.lerp_(p_src.data, 1.0 - tau)
+
     def num_parameters(self, non_embedding: bool = False) -> int:
-        # Deduplicate tied parameters automatically via p.data_ptr()
+        # Deduplicate tied parameters automatically via p.data_ptr(); exclude frozen EMA copies
         seen = set()
         total = 0
         for p in self.parameters():
+            if not p.requires_grad:
+                continue
             if p.data_ptr() not in seen:
                 seen.add(p.data_ptr())
                 total += p.numel()
@@ -591,6 +723,7 @@ class GPT(nn.Module):
             sin = self.rope_sin[:T].unsqueeze(0) if self.rope_sin is not None else None
 
         # 2. Pass through all Transformer blocks
+        h_ema_in: torch.Tensor | None = None
         if self.cfg.resid_type == "attnres":
             # Block AttnRes: cache normalized keys once per completed depth block
             block_size = max(1, self.cfg.n_layer // max(1, self.cfg.attnres_blocks))
@@ -618,7 +751,10 @@ class GPT(nn.Module):
                 x_streams = block(x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
             x = x_streams.mean(dim=-2)
         else:
-            for block in self.blocks:
+            ema_start = len(self.blocks) - len(self.jepa_ema_blocks) if (self.training and self.jepa_ema_blocks is not None) else -1
+            for i, block in enumerate(self.blocks):
+                if i == ema_start:
+                    h_ema_in = x.detach()
                 x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
 
         # 3. Final normalization + vocabulary head / fused cross-entropy
@@ -673,23 +809,57 @@ class GPT(nn.Module):
                 )
             loss = loss + self.cfg.mtp_weight * loss_t2
 
-        # 3c. Optional Hybrid AR + LLM-JEPA: predict next span's mean latent from current span's end state
+        # 3c. Optional Hybrid AR + LLM-JEPA / Diffusion-JEPA (training only; 0 eval/inference cost)
         if self.training and self.jepa_pred is not None and reduction == "mean" and T >= 2 * self.cfg.jepa_span:
             S = self.cfg.jepa_span
             N = T // S
             T_use = N * S
-            x_spans = x[:, :T_use, :].view(B, N, S, -1)
-            z_c = x_spans[:, :-1, -1, :]                      # (B, N-1, D) causal end-of-span state
-            z_t = x_spans[:, 1:, :, :].mean(dim=2).detach()   # (B, N-1, D) stop-grad target span latent
-            pred = self.jepa_pred(z_c)
-            jepa_err = 1.0 - F.cosine_similarity(pred.float(), z_t.float(), dim=-1)
-            if self.cfg.use_doc_mask:
-                next_span_ids = idx[:, :T_use].view(B, N, S)[:, 1:, :]
-                valid = (~next_span_ids.eq(self.cfg.bos_token_id).any(dim=-1)).float()
-                loss_jepa = (jepa_err * valid).sum() / valid.sum().clamp_min(1.0)
+            x_ctx_spans = x[:, :T_use, :].view(B, N, S, -1)
+
+            # Compute target span representations via EMA target encoder (if enabled) or online stop-grad
+            if self.jepa_ema_blocks is not None and h_ema_in is not None:
+                with torch.no_grad():
+                    x_t = h_ema_in
+                    for ema_blk in self.jepa_ema_blocks:
+                        x_t = ema_blk(x_t, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+                    x_t = self.ln_f(x_t)
+                x_tgt_spans = x_t[:, :T_use, :].view(B, N, S, -1).detach()
             else:
-                loss_jepa = jepa_err.mean()
-            loss = loss + self.cfg.jepa_weight * loss_jepa
+                x_tgt_spans = x_ctx_spans.detach()
+
+            # Precompute cumulative <|bos|> counts per span for O(1) multi-horizon doc-boundary masking
+            bos_prefix = None
+            if self.cfg.use_doc_mask:
+                has_bos = idx[:, :T_use].view(B, N, S).eq(self.cfg.bos_token_id).any(dim=-1).int()
+                bos_prefix = has_bos.cumsum(dim=1)
+
+            span_end = x_ctx_spans[:, :, -1, :]         # (B, N, D) causal end-of-span state
+            span_mean = x_tgt_spans.mean(dim=2)         # (B, N, D) target span semantic mean
+
+            jepa_losses = []
+            for h_idx, h_step in enumerate(self._jepa_horizons):
+                if h_step >= N:
+                    continue
+                z_c = span_end[:, :-h_step, :]
+                z_t = span_mean[:, h_step:, :]
+                valid = (bos_prefix[:, h_step:] == bos_prefix[:, :-h_step]).float() if bos_prefix is not None else None
+                if isinstance(self.jepa_pred, DiffJEPAPredictor):
+                    loss_h = self.jepa_pred.flow_matching_loss(
+                        z_c,
+                        z_t,
+                        horizon_idx=h_idx,
+                        valid=valid,
+                        num_samples=self.cfg.jepa_diff_samples,
+                    )
+                else:
+                    pred = self.jepa_pred(z_c)
+                    jepa_err = 1.0 - F.cosine_similarity(pred.float(), z_t.float(), dim=-1)
+                    loss_h = (jepa_err * valid).sum() / valid.sum().clamp_min(1.0) if valid is not None else jepa_err.mean()
+                jepa_losses.append(loss_h)
+
+            if jepa_losses:
+                loss_jepa = sum(jepa_losses) / len(jepa_losses)
+                loss = loss + self.cfg.jepa_weight * loss_jepa
 
         return loss
 

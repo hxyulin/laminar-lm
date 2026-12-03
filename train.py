@@ -62,6 +62,12 @@ class TrainConfig:
     use_jepa: bool = False
     jepa_weight: float = 0.2
     jepa_span: int = 32
+    jepa_mode: str = "cosine"
+    jepa_horizons: str = "1"
+    jepa_ema_layers: int = 0
+    jepa_ema_decay: float = 0.996
+    jepa_diff_depth: int = 3
+    jepa_diff_samples: int = 2
     use_moe: bool = False
     moe_num_experts: int = 8
     moe_top_k: int = 2
@@ -278,6 +284,12 @@ def train(cfg: TrainConfig) -> None:
         use_jepa=cfg.use_jepa,
         jepa_weight=cfg.jepa_weight,
         jepa_span=cfg.jepa_span,
+        jepa_mode=cfg.jepa_mode,
+        jepa_horizons=cfg.jepa_horizons,
+        jepa_ema_layers=cfg.jepa_ema_layers,
+        jepa_ema_decay=cfg.jepa_ema_decay,
+        jepa_diff_depth=cfg.jepa_diff_depth,
+        jepa_diff_samples=cfg.jepa_diff_samples,
         use_moe=cfg.use_moe,
         moe_num_experts=cfg.moe_num_experts,
         moe_top_k=cfg.moe_top_k,
@@ -389,6 +401,8 @@ def train(cfg: TrainConfig) -> None:
 
             grad_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip).item()
             optimizer.step()
+            if model_cfg.use_jepa and model_cfg.jepa_ema_layers > 0:
+                raw_model.update_jepa_ema()
             if model_cfg.use_moe and cfg.moe_bias_lr > 0.0:
                 with torch.no_grad():
                     for blk in raw_model.blocks:
@@ -533,6 +547,12 @@ def parse_args() -> TrainConfig:
     p.add_argument("--jepa", action="store_true")
     p.add_argument("--jepa-weight", type=float, default=0.2)
     p.add_argument("--jepa-span", type=int, default=32)
+    p.add_argument("--jepa-mode", type=str, default="cosine", choices=["cosine", "diffusion"])
+    p.add_argument("--jepa-horizons", type=str, default="1")
+    p.add_argument("--jepa-ema-layers", type=int, default=0)
+    p.add_argument("--jepa-ema-decay", type=float, default=0.996)
+    p.add_argument("--jepa-diff-depth", type=int, default=3)
+    p.add_argument("--jepa-diff-samples", type=int, default=2)
     p.add_argument("--moe", action="store_true")
     p.add_argument("--moe-experts", type=int, default=8)
     p.add_argument("--moe-top-k", type=int, default=2)
@@ -588,6 +608,12 @@ def parse_args() -> TrainConfig:
         use_jepa=a.jepa,
         jepa_weight=a.jepa_weight,
         jepa_span=a.jepa_span,
+        jepa_mode=a.jepa_mode,
+        jepa_horizons=a.jepa_horizons,
+        jepa_ema_layers=a.jepa_ema_layers,
+        jepa_ema_decay=a.jepa_ema_decay,
+        jepa_diff_depth=a.jepa_diff_depth,
+        jepa_diff_samples=a.jepa_diff_samples,
         use_moe=a.moe,
         moe_num_experts=a.moe_experts,
         moe_top_k=a.moe_top_k,
