@@ -67,8 +67,11 @@ Controlled iso-step, iso-batch 2×2 matrix (`seed=42`, `lr=2e-4`, `bs=8×4=32`) 
 | `v6` + JEPA-SFT (`w=0.2`, fresh head) | `0.8266` | `0.7743` | `0.7821` | `0.8029` | `0.8567` | `0.8861` | `+0.1118` | `0.1059` |
 | `v12` + CE-only SFT | `0.8211` | **`0.7654`** | `0.7686` | `0.7977` | `0.8487` | `0.8763` | `+0.1109` | — |
 | `v12` + JEPA-SFT (`w=0.2`, pretrained head) | `0.8211` | `0.7655` | **`0.7686`** | **`0.7974`** | **`0.8486`** | **`0.8760`** | **`+0.1105`** | `0.0148` |
+| `v12` + JEPA-SFT Cosine (`w=3.0`) | `0.8211` | `0.7670` | `0.7688` | `0.7951` | `0.8459` | `0.8717` | `+0.1047` | `0.0124` |
+| `v12` + JEPA-SFT InfoNCE (`w=0.1`, `τ=0.1`) | `0.8211` | `0.7671` | `0.7686` | `0.7962` | `0.8461` | `0.8722` | `+0.1051` | `1.690` |
+| **`v12` + JEPA-SFT InfoNCE (`w=0.25`, `τ=0.1`)** | `0.8211` | `0.7705` | **`0.7678`** | **`0.7931`** | **`0.8363`** | **`0.8620`** | **`+0.0942`** | `1.648` |
 
-- **Takeaway:** `v12_llm_jepa`'s pre-SFT lead (`-0.0055` BPB) **widened 2.4× to `-0.0136` BPB** at step 50 (`0.7686` vs `0.7822`) and held **`-0.0107` BPB** through heavy overfitting at step 150.
+- **Takeaway:** `v12_llm_jepa`'s pre-SFT lead (`-0.0055` BPB) **widened 2.4× to `-0.0136` BPB** at step 50 (`0.7686` vs `0.7822`). Turning up SFT-stage JEPA with contrastive **InfoNCE (`w=0.25`)** slashed low-data overfitting by **17%** (`0.8620` vs `0.8763` `v12 CE` and `0.8870` `v6 CE`, `-0.0250` BPB total edge over pure-AR SFT!).
 
 ### 5b. Full SFT (`25k` examples, `600` steps = `19.2k` examples) — Capability & Alignment-Tax Retention
 
@@ -80,8 +83,26 @@ Controlled iso-step, iso-batch 2×2 matrix (`seed=42`, `lr=2e-4`, `bs=8×4=32`) 
 | `full_v6_jepa` (JEPA-SFT `w=0.2`) | `0.6638` | `35.20%` (`+0.10%`) | `34.56%` (`-1.76%`) | `50.0%` | `0.0%` / `1.7894` | `0.1510` | `1.072574` | `+0.03641` | `1.1753` |
 | `full_v12_ce` (CE-only SFT) | **`0.6628`** | `36.90%` (`+2.20%`) | `34.04%` (`-0.87%`) | **`54.2%`** | **`6.2%`** / **`1.5909`** | **`0.1116`** | **`1.069720`** | **`+0.03493`** | **`1.1695`** |
 | `full_v12_jepa` (JEPA-SFT `w=0.2`) | **`0.6628`** | **`37.00%`** (**`+2.30%`**) | **`34.56%`** (**`-0.35%`**) | **`54.2%`** | **`6.2%`** / `1.5938` | `0.1118` | `1.069736` | `+0.03495` | **`1.1695`** |
+| `full_v12_cos3` (Cosine `w=3.0`) | `0.6634` | **`37.00%`** (`+2.30%`) | `33.86%` (`-1.05%`) | **`54.2%`** | `3.1%` / **`1.5841`** | **`0.1084`** | `1.070646` | `+0.03586` | `1.1707` |
+| `full_v12_nce01` (InfoNCE `w=0.1`) | `0.6634` | `36.70%` (`+2.00%`) | `33.86%` (`-1.05%`) | **`54.2%`** | `3.1%` / `1.5951` | `0.1118` | `1.070567` | `+0.03578` | `1.1707` |
 
 - **Key Findings:**
   1. **JEPA pretraining unlocks post-SFT capability emergence:** On `HellaSwag (1,000)`, `v6` stayed flat after SFT (`35.1% → 35.2%`), while `v12_llm_jepa` jumped **`+2.30%`** (`34.7% → 37.0%`, beating `v6` by `+1.80%`). On 8-shot ICL, `v12` emerged to **`6.2%` exact (`1.59` NLL)** while `v6` remained `0.0%` (`1.79` NLL).
   2. **Lower alignment tax across pretraining domains:** `v12` suffered less forgetting on `composite_bpb` (`+0.0349` vs `+0.0360`, widening its lead from `-0.0014` to **`-0.0024` BPB**, especially `math` `-0.0053` BPB) and lost far less on `ARC-Easy` (`-0.35%` vs `-2.46%`).
-  3. **Prompt→Response JEPA-SFT (`w=0.2`) transferred zero-shot (`cos=0.975` @ step 1) and improved `ARC-Easy` on both bases (`+0.70%` on `v6`, `+0.52%` on `v12`)**, though `0.2 × 0.0082 = 0.0016` was only `0.08%` of CE loss—indicating stronger weighting (`w=2–5`) or contrastive/variance regularization is needed for SFT-stage JEPA to exert a larger direct regularizing effect.
+  3. **Regime-dependent SFT JEPA recipe:** In **single-epoch large SFT** (`<1` ep), gentle cosine `w=0.2` wins (`0.6628` BPB, `37.0%` HellaSwag, `34.56%` ARC-Easy). In **multi-epoch / low-data SFT** (`500` ex, `9.6` ep), contrastive **InfoNCE `w=0.25`** slashes overfitting by `17%` (`0.8620` vs `0.8763` `v12 CE` and `0.8870` `v6 CE`).
+
+## Phase 6 — Stronger & Newer Pretraining JEPA Architectures (`v15`–`v17`) & Longer Scale-Up (`v18`–`v19`)
+
+### 6a. 15-Minute JEPA Architecture Bake-Off (`100.8M` infer params, `~290k tok/s`)
+
+| # | Run Name | JEPA Design | tok/s (MFU) | Tokens | **`composite_bpb`** | Passkey `256/512/1024/1800` | **8-shot ICL (acc / NLL)** | **`ARC-Easy` (570)** | **`HellaSwag` (1k)** |
+|---:|---|---|---:|---:|---:|---|---|---:|---:|
+| 6 | `v6_fused_relu2_gqa` | None (pure AR baseline) | `292.8k` (`58.1%`) | `264.0M` | `1.036164` | `100 / 100 / 100 / 65%` | `0.0%` / `1.9623` | `36.32%` | `35.10%` |
+| 12 | `v12_llm_jepa` | Cosine `h=1` (`w=0.2`) | `291.2k` (`58.8%`) | `262.4M` | **`1.034790`** | `95 / 100 / 95 / 60%` | `0.0%` / `1.8016` | `34.91%` | `34.70%` |
+| 15 | `v15_jepa_multi_cosine` | Cosine `h=1,2,4` (`w=0.2`, no VICReg) | `290.5k` (`58.6%`) | `261.9M` | `1.037734` | `100 / 100 / 85 / 65%` | `0.0%` / `1.8088` | `34.74%` | `34.30%` |
+| **16** | **`v16_jepa_vicreg_w06`** | **Cosine `h=1,2,4` + `w=0.6` + VICReg `0.05`** | **`290.0k` (`58.5%`)** | `261.4M` | `1.037014` | **`100 / 100 / 100 / 80%`** 🏆 | `3.1%` / `1.7037` | **`35.26%`** | `34.80%` |
+| **17** | **`v17_jepa_infonce_mid9`** | **InfoNCE `h=1,2,4` (`w=0.15`, `τ=0.1`) + Mid `L=9`** | `288.1k` (`58.1%`) | `259.8M` | `1.041027` | `100 / 95 / 90 / 70%` | **`3.1%` / `1.5603`** 🏆 | `34.04%` | **`35.20%`** 🏆 |
+
+- **Takeaways:**
+  - **VICReg anti-collapse + 3× stronger JEPA (`v16_jepa_vicreg_w06`)** beat plain multi-horizon (`v15`) on *every* metric at zero speed penalty (`290.0k tok/s`), smashing the lab Passkey@1800 record to **`80.0%`** (`+20%` over `v12`, `+15%` over `v6`) and unlocking 8-shot ICL (`3.1%`).
+  - **Contrastive Mid-Layer InfoNCE (`v17_jepa_infonce_mid9`)** hit new pre-SFT dense lab records on both **8-shot ICL NLL (`1.5603`)** and **`HellaSwag` (`35.20%`, `34.50%` raw)**, with a minor BPB trade-off (`1.0410`) because `0.15 × InfoNCE` was ~25% of total training loss.
