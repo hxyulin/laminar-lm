@@ -21,12 +21,13 @@ from typing import List, Tuple
 
 import pyarrow.parquet as pq
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from data.mix_config import TOKENIZER_DIR, build_domain_specs, resolve_local_path
 from data.tokenizer import MultiDomainTokenizer, get_token_bytes
 from eval.downstream import load_checkpoint
-from model import GPT
+from model import DiffJEPAPredictor, GPT
 from train import save_checkpoint
 
 
@@ -34,9 +35,12 @@ def encode_sft_example(
     messages: list[dict],
     tok: MultiDomainTokenizer,
     max_len: int,
-) -> Tuple[List[int], List[int]] | None:
+) -> Tuple[List[int], List[int], List[Tuple[int, int, int]]] | None:
     """
-    Encode chat messages into (input_ids, labels) where labels mask non-assistant tokens with -100.
+    Encode chat messages into (x, y, spans) where:
+      - y masks non-assistant tokens with -100
+      - spans holds (prompt_pos, resp_start, resp_end) indices in x for each
+        (prompt -> assistant response) turn pair, used by JEPA-SFT.
     """
     role_map = {
         "system": tok.system_id,
@@ -45,17 +49,22 @@ def encode_sft_example(
     }
     ids: List[int] = [tok.bos_id]
     labels: List[int] = [-100]
+    raw_spans: List[Tuple[int, int, int]] = []
 
     for msg in messages:
         role = (msg.get("role") or "").strip().lower()
         content = (msg.get("content") or "").strip()
         if not content or role not in role_map:
             continue
+        header_pos = len(ids)
         ids.append(role_map[role])
         labels.append(-100)
         body = tok.enc.encode_ordinary(content)
+        resp_start = len(ids)
         ids.extend(body)
+        resp_end = len(ids)
         if role == "assistant":
+            raw_spans.append((header_pos, resp_start, resp_end))
             labels.extend(body)
             ids.append(tok.turn_end_id)
             labels.append(tok.turn_end_id)
@@ -73,7 +82,13 @@ def encode_sft_example(
     y = labels[1:]
     if not any(v != -100 for v in y):
         return None
-    return x, y
+    x_len = len(x)
+    spans = []
+    for p_pos, r_start, r_end in raw_spans:
+        r_end_c = min(r_end, x_len)
+        if p_pos < x_len and (r_end_c - r_start) >= 2:
+            spans.append((p_pos, r_start, r_end_c))
+    return x, y, spans
 
 
 def load_sft_split(
@@ -81,11 +96,11 @@ def load_sft_split(
     tok: MultiDomainTokenizer,
     max_len: int = 1024,
     max_examples: int = 20000,
-) -> List[Tuple[List[int], List[int]]]:
+) -> List[Tuple[List[int], List[int], List[Tuple[int, int, int]]]]:
     specs = build_domain_specs()
     chat_spec = specs["chat"]
     files = chat_spec.train_files if split == "train" else chat_spec.val_files
-    examples: List[Tuple[List[int], List[int]]] = []
+    examples: List[Tuple[List[int], List[int], List[Tuple[int, int, int]]]] = []
     for rf in files:
         path = resolve_local_path(chat_spec, rf)
         if not os.path.exists(path):
@@ -104,26 +119,29 @@ def load_sft_split(
 
 
 def collate_padded(
-    batch: List[Tuple[List[int], List[int]]],
+    batch: List[Tuple[List[int], List[int], List[Tuple[int, int, int]]]],
     pad_id: int,
     device: torch.device,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    max_t = max(len(x) for x, _ in batch)
+) -> Tuple[torch.Tensor, torch.Tensor, List[Tuple[int, int, int, int]]]:
+    max_t = max(len(x) for x, _, _ in batch)
     # Pad to multiple of 16 for clean FlashAttention / Tensor Core alignment
     max_t = ((max_t + 15) // 16) * 16
     B = len(batch)
     x_t = torch.full((B, max_t), pad_id, dtype=torch.long)
     y_t = torch.full((B, max_t), -100, dtype=torch.long)
-    for i, (x, y) in enumerate(batch):
+    turn_spans: List[Tuple[int, int, int, int]] = []
+    for i, (x, y, spans) in enumerate(batch):
         x_t[i, : len(x)] = torch.tensor(x, dtype=torch.long)
         y_t[i, : len(y)] = torch.tensor(y, dtype=torch.long)
-    return x_t.to(device, non_blocking=True), y_t.to(device, non_blocking=True)
+        for p_pos, r_start, r_end in spans:
+            turn_spans.append((i, p_pos, r_start, r_end))
+    return x_t.to(device, non_blocking=True), y_t.to(device, non_blocking=True), turn_spans
 
 
 @torch.no_grad()
 def evaluate_sft_val(
     model: GPT,
-    val_examples: List[Tuple[List[int], List[int]]],
+    val_examples: List[Tuple[List[int], List[int], List[Tuple[int, int, int]]]],
     token_bytes: torch.Tensor,
     pad_id: int,
     device: torch.device,
@@ -137,7 +155,7 @@ def evaluate_sft_val(
     use_amp = device.type == "cuda"
 
     for start in range(0, len(val_examples), batch_size):
-        x, y = collate_padded(val_examples[start : start + batch_size], pad_id, device)
+        x, y, _ = collate_padded(val_examples[start : start + batch_size], pad_id, device)
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
             logits = model(x)
         loss_flat = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y.view(-1), ignore_index=-100, reduction="none")
@@ -183,35 +201,95 @@ def sample_chat(model: GPT, tok: MultiDomainTokenizer, device: torch.device) -> 
     return out_samples
 
 
+def _build_sft_jepa_head(dim: int, device: torch.device) -> nn.Module:
+    head = nn.Sequential(
+        nn.Linear(dim, dim * 2, bias=False),
+        nn.SiLU(),
+        nn.Linear(dim * 2, dim, bias=False),
+    ).to(device)
+    for m in head.modules():
+        if isinstance(m, nn.Linear):
+            nn.init.normal_(m.weight, mean=0.0, std=0.02)
+    return head
+
+
+def compute_prompt_response_jepa_loss(
+    hidden: torch.Tensor,
+    turn_spans: List[Tuple[int, int, int, int]],
+    jepa_head: nn.Module,
+) -> torch.Tensor | None:
+    """
+    Prompt -> Response LLM-JEPA loss for SFT:
+      z_c = hidden[b, prompt_pos]                      (<|assistant|> boundary state)
+      z_t = hidden[b, resp_start:resp_end].mean(0)     (stop-grad response semantic mean)
+      loss = 1 - cos(jepa_head(z_c), z_t.detach())
+    """
+    if not turn_spans:
+        return None
+    z_c = torch.stack([hidden[b, p] for (b, p, _, _) in turn_spans], dim=0)
+    z_t = torch.stack([hidden[b, s:e].mean(dim=0) for (b, _, s, e) in turn_spans], dim=0).detach()
+    pred = jepa_head(z_c)
+    return (1.0 - F.cosine_similarity(pred.float(), z_t.float(), dim=-1)).mean()
+
+
 def run_sft(
     ckpt_dir: str,
     time_budget_s: float = 180.0,
+    max_steps: int = 0,
+    max_train_examples: int = 25000,
     lr: float = 2e-4,
     batch_size: int = 8,
     grad_accum: int = 4,
     max_len: int = 1024,
+    jepa_weight: float = 0.0,
+    eval_every: int = 0,
     seed: int = 42,
     save_sft: bool = False,
+    out_dir: str | None = None,
 ) -> dict:
     random.seed(seed)
     torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_cuda = device.type == "cuda"
 
     model, _ = load_checkpoint(ckpt_dir, device=device)
     # Disable doc_mask during padded SFT batches (1 conversation per row, no cross-doc packing)
+    orig_doc_mask = model.cfg.use_doc_mask
     model.cfg.use_doc_mask = False
     tok = MultiDomainTokenizer.from_directory(TOKENIZER_DIR)
     token_bytes = get_token_bytes(device=device, tokenizer_dir=TOKENIZER_DIR)
 
     val_ex = load_sft_split("val", tok, max_len=max_len, max_examples=512)
-    train_ex = load_sft_split("train", tok, max_len=max_len, max_examples=25000)
+    train_ex = load_sft_split("train", tok, max_len=max_len, max_examples=max_train_examples)
+
+    jepa_head: nn.Module | None = None
+    reused_pretrained_jepa = False
+    opt_params = [p for p in model.parameters() if p.requires_grad]
+    if jepa_weight > 0.0:
+        if model.jepa_pred is not None and not isinstance(model.jepa_pred, DiffJEPAPredictor):
+            jepa_head = model.jepa_pred
+            reused_pretrained_jepa = True
+        else:
+            jepa_head = _build_sft_jepa_head(model.cfg.n_embd, device)
+            opt_params = opt_params + list(jepa_head.parameters())
 
     pre_val = evaluate_sft_val(model, val_ex, token_bytes, tok.pad_id, device)
-    print(f"Pre-SFT  val | assistant_nll={pre_val['assistant_nll']:.4f} | assistant_bpb={pre_val['assistant_bpb']:.4f}")
+    mode_tag = (
+        f"JEPA-SFT (w={jepa_weight}, {'pretrained' if reused_pretrained_jepa else 'fresh'} head)"
+        if jepa_weight > 0.0
+        else "CE-only SFT"
+    )
+    print(
+        f"[{mode_tag}] train_n={len(train_ex)} | "
+        f"Pre-SFT val | assistant_nll={pre_val['assistant_nll']:.4f} | assistant_bpb={pre_val['assistant_bpb']:.4f}"
+    )
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.01, fused=use_cuda)
+    opt = torch.optim.AdamW(opt_params, lr=lr, betas=(0.9, 0.95), weight_decay=0.01, fused=use_cuda)
     model.train()
+    if jepa_head is not None:
+        jepa_head.train()
     step = 0
     t_start = time.perf_counter()
     rng = random.Random(seed)
@@ -219,11 +297,29 @@ def run_sft(
     rng.shuffle(order)
     cursor = 0
 
+    val_curve = [
+        {
+            "step": 0,
+            "assistant_nll": pre_val["assistant_nll"],
+            "assistant_bpb": pre_val["assistant_bpb"],
+        }
+    ]
+    best_val_bpb = pre_val["assistant_bpb"]
+    best_val_step = 0
+    jepa_loss_accum = 0.0
+    jepa_loss_steps = 0
+
     while True:
         elapsed = time.perf_counter() - t_start
-        progress = elapsed / max(time_budget_s, 1e-6)
-        if step > 0 and progress >= 1.0:
-            break
+        if max_steps > 0:
+            if step >= max_steps:
+                break
+            progress = step / max(max_steps, 1)
+        else:
+            progress = elapsed / max(time_budget_s, 1e-6)
+            if step > 0 and progress >= 1.0:
+                break
+
         # Cosine decay with 5% warmup
         if progress < 0.05:
             cur_lr = lr * (progress / 0.05)
@@ -233,32 +329,73 @@ def run_sft(
             g["lr"] = cur_lr
 
         opt.zero_grad(set_to_none=True)
-        loss_sum = 0.0
+        ce_sum = 0.0
+        jepa_sum = 0.0
         for _ in range(grad_accum):
             if cursor + batch_size > len(order):
                 rng.shuffle(order)
                 cursor = 0
             batch = [train_ex[i] for i in order[cursor : cursor + batch_size]]
             cursor += batch_size
-            x, y = collate_padded(batch, tok.pad_id, device)
+            x, y, turn_spans = collate_padded(batch, tok.pad_id, device)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_cuda):
-                logits = model(x)
-                loss = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y.view(-1), ignore_index=-100)
+                if jepa_head is not None:
+                    logits, hidden = model(x, return_hidden=True)
+                else:
+                    logits = model(x)
+                    hidden = None
+                loss_ce = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y.view(-1), ignore_index=-100)
+                loss = loss_ce
+                if jepa_head is not None and hidden is not None:
+                    l_jepa = compute_prompt_response_jepa_loss(hidden, turn_spans, jepa_head)
+                    if l_jepa is not None:
+                        loss = loss + jepa_weight * l_jepa
+                        jepa_sum += l_jepa.detach().item() / grad_accum
                 (loss / grad_accum).backward()
-            loss_sum += loss.detach().item() / grad_accum
+            ce_sum += loss_ce.detach().item() / grad_accum
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(opt_params, 1.0)
         opt.step()
         step += 1
+        if jepa_head is not None:
+            jepa_loss_accum += jepa_sum
+            jepa_loss_steps += 1
         if step == 1 or step % 25 == 0:
-            print(f"sft step {step:4d} | loss {loss_sum:.4f} | lr {cur_lr:.2e} | {elapsed:5.1f}s")
+            extra = f" | jepa {jepa_sum:.4f}" if jepa_head is not None else ""
+            print(f"sft step {step:4d} | ce {ce_sum:.4f}{extra} | lr {cur_lr:.2e} | {elapsed:5.1f}s")
+
+        if eval_every > 0 and step % eval_every == 0 and (max_steps == 0 or step < max_steps):
+            mid_val = evaluate_sft_val(model, val_ex, token_bytes, tok.pad_id, device)
+            val_curve.append(
+                {
+                    "step": step,
+                    "train_ce": round(ce_sum, 4),
+                    "assistant_nll": mid_val["assistant_nll"],
+                    "assistant_bpb": mid_val["assistant_bpb"],
+                }
+            )
+            if mid_val["assistant_bpb"] < best_val_bpb:
+                best_val_bpb = mid_val["assistant_bpb"]
+                best_val_step = step
+            print(f"  [val @ step {step:4d}] assistant_bpb={mid_val['assistant_bpb']:.4f} | assistant_nll={mid_val['assistant_nll']:.4f}")
 
     post_val = evaluate_sft_val(model, val_ex, token_bytes, tok.pad_id, device)
+    val_curve.append(
+        {
+            "step": step,
+            "assistant_nll": post_val["assistant_nll"],
+            "assistant_bpb": post_val["assistant_bpb"],
+        }
+    )
+    if post_val["assistant_bpb"] < best_val_bpb:
+        best_val_bpb = post_val["assistant_bpb"]
+        best_val_step = step
     gain_bpb = round(pre_val["assistant_bpb"] - post_val["assistant_bpb"], 6)
     gain_nll = round(pre_val["assistant_nll"] - post_val["assistant_nll"], 6)
+    overfit_gap = round(post_val["assistant_bpb"] - best_val_bpb, 6)
     print(
         f"Post-SFT val | assistant_nll={post_val['assistant_nll']:.4f} (gain={gain_nll:+.4f}) "
-        f"| assistant_bpb={post_val['assistant_bpb']:.4f} (gain={gain_bpb:+.4f}) | steps={step}"
+        f"| assistant_bpb={post_val['assistant_bpb']:.4f} (gain={gain_bpb:+.4f}, best={best_val_bpb:.4f}@{best_val_step}) | steps={step}"
     )
 
     samples = sample_chat(model, tok, device)
@@ -269,20 +406,35 @@ def run_sft(
     report = {
         "ckpt_dir": ckpt_dir,
         "sft_steps": step,
+        "max_steps": max_steps,
+        "max_train_examples": len(train_ex),
         "time_budget_s": time_budget_s,
+        "jepa_weight": jepa_weight,
+        "reused_pretrained_jepa": reused_pretrained_jepa,
+        "seed": seed,
         "pre_sft": pre_val,
         "post_sft": post_val,
+        "best_val_bpb": best_val_bpb,
+        "best_val_step": best_val_step,
+        "overfit_gap_bpb": overfit_gap,
+        "avg_jepa_loss": round(jepa_loss_accum / max(jepa_loss_steps, 1), 6) if jepa_loss_steps > 0 else None,
         "plasticity_gain_nll": gain_nll,
         "plasticity_gain_bpb": gain_bpb,
+        "val_curve": val_curve,
         "samples": [{"q": q, "a": a} for q, a in samples],
     }
-    with open(os.path.join(ckpt_dir, "eval_sft_probe.json"), "w") as f:
+
+    target_dir = out_dir or ckpt_dir
+    os.makedirs(target_dir, exist_ok=True)
+    with open(os.path.join(target_dir, "eval_sft_probe.json"), "w") as f:
         json.dump(report, f, indent=2)
 
     if save_sft:
         from train import TrainConfig
 
-        sft_dir = ckpt_dir.rstrip("/") + "_sft"
+        # Restore original doc_mask setting before persisting so packed evals match pretraining config
+        model.cfg.use_doc_mask = orig_doc_mask
+        sft_dir = out_dir if out_dir else (ckpt_dir.rstrip("/") + "_sft")
         save_checkpoint(model, TrainConfig(run_name=os.path.basename(sft_dir)), sft_dir, report)
         print(f"Saved SFT checkpoint to {sft_dir}")
     return report
@@ -292,20 +444,32 @@ def main():
     p = argparse.ArgumentParser(description="Tier-2 SFT Plasticity Probe / Stage-3 Chat SFT")
     p.add_argument("--ckpt", type=str, required=True)
     p.add_argument("--time-budget-s", type=float, default=180.0)
+    p.add_argument("--max-steps", type=int, default=0, help="If >0, run exact step count instead of wall-clock budget")
+    p.add_argument("--max-train-examples", type=int, default=25000)
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--max-len", type=int, default=1024)
+    p.add_argument("--jepa-weight", type=float, default=0.0, help="Prompt->Response LLM-JEPA SFT regularization weight")
+    p.add_argument("--eval-every", type=int, default=0, help="If >0, evaluate val BPB every K steps")
+    p.add_argument("--seed", type=int, default=42)
     p.add_argument("--save-sft", action="store_true")
+    p.add_argument("--out-dir", type=str, default=None, help="Output directory for report (and checkpoint if --save-sft)")
     a = p.parse_args()
     run_sft(
         ckpt_dir=a.ckpt,
         time_budget_s=a.time_budget_s,
+        max_steps=a.max_steps,
+        max_train_examples=a.max_train_examples,
         lr=a.lr,
         batch_size=a.batch_size,
         grad_accum=a.grad_accum,
         max_len=a.max_len,
+        jepa_weight=a.jepa_weight,
+        eval_every=a.eval_every,
+        seed=a.seed,
         save_sft=a.save_sft,
+        out_dir=a.out_dir,
     )
 
 

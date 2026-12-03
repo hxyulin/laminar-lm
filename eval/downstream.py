@@ -28,8 +28,9 @@ import torch
 import torch.nn.functional as F
 
 from data.loader import load_unpacked_longdoc_val
-from data.mix_config import TOKENIZER_DIR
+from data.mix_config import CACHE_ROOT, TOKENIZER_DIR
 from data.tokenizer import MultiDomainTokenizer
+from eval.bpb_suite import evaluate_bpb_suite
 from model import GPT, GPTConfig
 
 
@@ -248,7 +249,155 @@ def evaluate_mcq(model: GPT, tok: MultiDomainTokenizer, device: torch.device) ->
     }
 
 
-def evaluate_tier2(ckpt_dir: str, device: str = "cuda", save_json: str | None = None) -> dict:
+@torch.no_grad()
+def _score_choices_batched(
+    model: GPT,
+    items: List[Tuple[List[int], List[Tuple[List[int], int]], int]],
+    pad_id: int,
+    device: torch.device,
+    batch_size: int = 64,
+) -> dict:
+    """
+    Fast batched byte-normalized log-likelihood (acc_norm) and raw-token-mean NLL (acc_raw)
+    evaluator for multiple-choice benchmarks.
+    Each item is (prompt_ids, [(choice_ids, choice_nbytes), ...], gold_idx).
+    """
+    orig_doc_mask = model.cfg.use_doc_mask
+    model.cfg.use_doc_mask = False
+    use_amp = device.type == "cuda"
+    max_seq = model.cfg.seq_len
+
+    # Flatten all (item_idx, choice_idx, full_ids, cont_len, nbytes)
+    flat: List[Tuple[int, int, List[int], int, int]] = []
+    for item_i, (p_ids, choices, _) in enumerate(items):
+        for c_i, (c_ids, nbytes) in enumerate(choices):
+            if not c_ids:
+                continue
+            full = p_ids + c_ids
+            if len(full) > max_seq:
+                full = full[-max_seq:]
+            flat.append((item_i, c_i, full, len(c_ids), max(nbytes, 1)))
+
+    # Sort by length to minimize padding waste
+    order = sorted(range(len(flat)), key=lambda idx: len(flat[idx][2]))
+    scores_norm: List[List[float]] = [[float("inf")] * len(choices) for _, choices, _ in items]
+    scores_raw: List[List[float]] = [[float("inf")] * len(choices) for _, choices, _ in items]
+
+    for start in range(0, len(order), batch_size):
+        chunk = [flat[idx] for idx in order[start : start + batch_size]]
+        B = len(chunk)
+        max_t = max(len(c[2]) - 1 for c in chunk)
+        max_t = max(16, ((max_t + 15) // 16) * 16)
+        x_t = torch.full((B, max_t), pad_id, dtype=torch.long)
+        y_t = torch.full((B, max_t), -100, dtype=torch.long)
+        spans: List[Tuple[int, int, int, int, int]] = []
+        for b, (item_i, c_i, full, k, nbytes) in enumerate(chunk):
+            seq_len = len(full) - 1
+            x_t[b, :seq_len] = torch.tensor(full[:-1], dtype=torch.long)
+            y_t[b, :seq_len] = torch.tensor(full[1:], dtype=torch.long)
+            spans.append((item_i, c_i, seq_len - k, seq_len, nbytes))
+
+        x_t = x_t.to(device, non_blocking=True)
+        y_t = y_t.to(device, non_blocking=True)
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+            logits = model(x_t)
+        nll_bt = F.cross_entropy(
+            logits.float().view(-1, logits.size(-1)),
+            y_t.view(-1),
+            ignore_index=-100,
+            reduction="none",
+        ).view(B, max_t)
+
+        for b, (item_i, c_i, lo, hi, nbytes) in enumerate(spans):
+            nll_sum = nll_bt[b, lo:hi].sum().item()
+            scores_norm[item_i][c_i] = nll_sum / nbytes
+            scores_raw[item_i][c_i] = nll_sum / max(hi - lo, 1)
+
+    model.cfg.use_doc_mask = orig_doc_mask
+
+    correct_norm = 0
+    correct_raw = 0
+    for item_i, (_, _, gold) in enumerate(items):
+        if min(range(len(scores_norm[item_i])), key=lambda j: scores_norm[item_i][j]) == gold:
+            correct_norm += 1
+        if min(range(len(scores_raw[item_i])), key=lambda j: scores_raw[item_i][j]) == gold:
+            correct_raw += 1
+    n = max(len(items), 1)
+    return {
+        "acc_norm": round(correct_norm / n, 4),
+        "acc_raw": round(correct_raw / n, 4),
+        "correct_norm": correct_norm,
+        "total": len(items),
+    }
+
+
+def _ensure_hf_benchmark_parquet(repo: str, filename: str) -> str:
+    bench_dir = os.path.join(CACHE_ROOT, "benchmarks")
+    os.makedirs(bench_dir, exist_ok=True)
+    local_path = os.path.join(bench_dir, filename)
+    if not os.path.exists(local_path):
+        from huggingface_hub import hf_hub_download
+
+        local_path = hf_hub_download(repo, filename, repo_type="dataset", local_dir=bench_dir)
+    return local_path
+
+
+@torch.no_grad()
+def evaluate_arc_easy(model: GPT, tok: MultiDomainTokenizer, device: torch.device) -> dict:
+    import pyarrow.parquet as pq
+
+    path = _ensure_hf_benchmark_parquet("allenai/ai2_arc", "ARC-Easy/validation-00000-of-00001.parquet")
+    table = pq.read_table(path)
+    items = []
+    for q, ch, ans_key in zip(
+        table["question"].to_pylist(),
+        table["choices"].to_pylist(),
+        table["answerKey"].to_pylist(),
+    ):
+        labels = ch["label"]
+        texts = ch["text"]
+        if ans_key not in labels:
+            continue
+        gold = labels.index(ans_key)
+        p_ids = tok.encode(f"Question: {q}\nAnswer:", prepend="<|bos|>")
+        c_list = [(tok.encode(" " + t.strip()), len((" " + t.strip()).encode("utf-8"))) for t in texts]
+        items.append((p_ids, c_list, gold))
+    return _score_choices_batched(model, items, tok.pad_id, device)
+
+
+@torch.no_grad()
+def evaluate_hellaswag(
+    model: GPT,
+    tok: MultiDomainTokenizer,
+    device: torch.device,
+    max_items: int = 1000,
+) -> dict:
+    import pyarrow.parquet as pq
+
+    path = _ensure_hf_benchmark_parquet("Rowan/hellaswag", "data/validation-00000-of-00001.parquet")
+    table = pq.read_table(path)
+    items = []
+    for ctx, endings, label in zip(
+        table["ctx"].to_pylist()[:max_items],
+        table["endings"].to_pylist()[:max_items],
+        table["label"].to_pylist()[:max_items],
+    ):
+        if label == "" or label is None:
+            continue
+        gold = int(label)
+        p_ids = tok.encode(ctx.strip(), prepend="<|bos|>")
+        c_list = [(tok.encode(" " + e.strip()), len((" " + e.strip()).encode("utf-8"))) for e in endings]
+        items.append((p_ids, c_list, gold))
+    return _score_choices_batched(model, items, tok.pad_id, device)
+
+
+def evaluate_tier2(
+    ckpt_dir: str,
+    device: str = "cuda",
+    save_json: str | None = None,
+    include_benchmarks: bool = False,
+    include_bpb: bool = False,
+) -> dict:
     t0 = time.time()
     dev = torch.device(device if torch.cuda.is_available() else "cpu")
     model, _ = load_checkpoint(ckpt_dir, device=dev)
@@ -257,6 +406,15 @@ def evaluate_tier2(ckpt_dir: str, device: str = "cuda", save_json: str | None = 
     passkey = evaluate_passkey(model, tok, dev)
     icl = evaluate_icl_induction(model, tok, dev)
     mcq = evaluate_mcq(model, tok, dev)
+    benchmarks = None
+    if include_benchmarks:
+        benchmarks = {
+            "arc_easy": evaluate_arc_easy(model, tok, dev),
+            "hellaswag_1k": evaluate_hellaswag(model, tok, dev, max_items=1000),
+        }
+    bpb_report = None
+    if include_bpb:
+        bpb_report = evaluate_bpb_suite(model, batch_size=16, seq_len=model.cfg.seq_len, device=dev)
     dt = time.time() - t0
 
     report = {
@@ -266,6 +424,10 @@ def evaluate_tier2(ckpt_dir: str, device: str = "cuda", save_json: str | None = 
         "mcq": mcq,
         "elapsed_s": round(dt, 2),
     }
+    if benchmarks is not None:
+        report["benchmarks"] = benchmarks
+    if bpb_report is not None:
+        report["bpb"] = bpb_report
     if save_json:
         with open(save_json, "w") as f:
             json.dump(report, f, indent=2)
@@ -284,6 +446,25 @@ def format_tier2_report(r: dict) -> str:
     )
     mcq = r["mcq"]
     lines.append(f"  Zero-Shot : {mcq['mcq_acc']*100:5.1f}% ({mcq['mcq_correct']}/{mcq['mcq_total']}, random=25.0%)")
+    if r.get("benchmarks"):
+        b = r["benchmarks"]
+        ae = b["arc_easy"]
+        hs = b["hellaswag_1k"]
+        lines.append(
+            f"  ARC-Easy  : acc_norm={ae['acc_norm']*100:5.2f}% ({ae['correct_norm']}/{ae['total']}) | "
+            f"acc_raw={ae['acc_raw']*100:5.2f}%"
+        )
+        lines.append(
+            f"  HellaSwag : acc_norm={hs['acc_norm']*100:5.2f}% ({hs['correct_norm']}/{hs['total']}) | "
+            f"acc_raw={hs['acc_raw']*100:5.2f}%"
+        )
+    if r.get("bpb"):
+        bp = r["bpb"]
+        dom = bp["domain_bpb"]
+        lines.append(
+            f"  Base BPB  : composite={bp['composite_bpb']:.6f} | web={dom['web']:.4f} edu={dom['edu']:.4f} "
+            f"longdoc={dom['longdoc']:.4f} code={dom['code']:.4f} math={dom['math']:.4f} chat={dom['chat']:.4f}"
+        )
     return "\n".join(lines)
 
 
@@ -291,9 +472,18 @@ def main():
     p = argparse.ArgumentParser(description="Tier-2 Downstream & Long-Context Guardrail Eval")
     p.add_argument("--ckpt", type=str, required=True, help="Path to run directory containing config.json + model.safetensors")
     p.add_argument("--device", type=str, default="cuda")
+    p.add_argument("--benchmarks", action="store_true", help="Also run ARC-Easy (570) + HellaSwag (1000) zero-shot")
+    p.add_argument("--eval-bpb", action="store_true", help="Also run full 6-domain BPB suite (measures SFT retention / alignment tax)")
+    p.add_argument("--out-json", type=str, default=None)
     args = p.parse_args()
-    out_json = os.path.join(args.ckpt, "eval_tier2.json")
-    report = evaluate_tier2(args.ckpt, device=args.device, save_json=out_json)
+    out_json = args.out_json or os.path.join(args.ckpt, "eval_tier2.json")
+    report = evaluate_tier2(
+        args.ckpt,
+        device=args.device,
+        save_json=out_json,
+        include_benchmarks=args.benchmarks,
+        include_bpb=args.eval_bpb,
+    )
     print(format_tier2_report(report))
 
 

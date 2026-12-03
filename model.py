@@ -693,7 +693,8 @@ class GPT(nn.Module):
         idx: torch.Tensor,
         targets: torch.Tensor | None = None,
         reduction: str = "mean",
-    ) -> torch.Tensor:
+        return_hidden: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
             idx:     (B, T) int64 input token IDs
@@ -760,7 +761,8 @@ class GPT(nn.Module):
         # 3. Final normalization + vocabulary head / fused cross-entropy
         x = self.ln_f(x)
         if targets is None:
-            return self.lm_head(x)
+            logits = self.lm_head(x)
+            return (logits, x) if return_hidden else logits
 
         if self.cfg.use_fused_ce:
             loss = fused_linear_cross_entropy(
