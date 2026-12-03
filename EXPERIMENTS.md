@@ -106,3 +106,21 @@ Controlled iso-step, iso-batch 2×2 matrix (`seed=42`, `lr=2e-4`, `bs=8×4=32`) 
 - **Takeaways:**
   - **VICReg anti-collapse + 3× stronger JEPA (`v16_jepa_vicreg_w06`)** beat plain multi-horizon (`v15`) on *every* metric at zero speed penalty (`290.0k tok/s`), smashing the lab Passkey@1800 record to **`80.0%`** (`+20%` over `v12`, `+15%` over `v6`) and unlocking 8-shot ICL (`3.1%`).
   - **Contrastive Mid-Layer InfoNCE (`v17_jepa_infonce_mid9`)** hit new pre-SFT dense lab records on both **8-shot ICL NLL (`1.5603`)** and **`HellaSwag` (`35.20%`, `34.50%` raw)**, with a minor BPB trade-off (`1.0410`) because `0.15 × InfoNCE` was ~25% of total training loss.
+
+### 6b. Longer Runs & 300M Scale-Up (`v18`, `v19`) + Stage-3 JEPA-SFT
+
+Using our winning **`v16` VICReg + Multi-Horizon (`+32/+64/+128`, `w=0.6`, `reg=0.05`)** recipe on Talos (`1× RTX 5090`, `$0`), followed by 900-step Stage-3 Prompt→Response JEPA-SFT (`25k` `smol-smoltalk` conversations, `w=0.2` cosine):
+
+| # | Run Name | Scale / Budget | tok/s (MFU) | Tokens | **`composite_bpb`** | `pos_1024_2048` | **`asst_bpb`** | **Passkey `256/512/1024/1800`** | **8-shot ICL (acc / NLL)** | **`ARC-Easy` (570)** | **`HellaSwag` (1k)** | `MCQ-24` |
+|---:|---|---|---:|---:|---:|---:|---:|---|---|---:|---:|---:|
+| 18 | `v18_100m_jepa_vicreg_1h` | `100.8M` infer (`12L/768d`), `60m` | `290.5k` (`58.6%`) | `1,046M` | `0.937346` | `0.9902` | `0.7309` | `100/100/95/95%` | `3.1%` / `1.7855` | `38.42%` | `36.50%` | `58.3%` |
+| 18s | **`v18_100m_jepa_vicreg_1h_sft`** | Stage-3 JEPA-SFT (`900` steps) | — | — | `0.971869` | — | `0.5750` | `100/100/100/80%` | `6.2%` / `1.6303` | **`39.65%`** (`+1.23%`) | **`38.90%`** 🏆 (`+2.40%`) | **`62.5%`** 🏆 |
+| **19** | **`v19_300m_jepa_vicreg_90m`** | **`298.2M` infer (`24L/1024d`, `4:1` GQA), `90m`** | **`113.5k` (`65.5%`)** | `613M` | **`0.915323`** 🏆 | **`0.9650`** 🏆 | `0.7002` | **`100/95/100/100%`** 🏆 | `0.0%` / `1.7478` | **`40.53%`** 🏆 | `37.60%` | `58.3%` |
+| **19s** | **`v19_300m_jepa_vicreg_90m_sft`** | Stage-3 JEPA-SFT (`900` steps) | — | — | **`0.956261`** | — | **`0.5469`** 🏆 | **`100/95/100/95%`** | **`6.2%` / `1.5212`** 🏆 | **`39.65%`** | `36.70%` | `54.2%` |
+
+### 6c. Native Rust + Candle Metal Multi-Turn `--chat` Benchmarks (Apple Silicon, F16)
+
+| Checkpoint | Params (Infer) | Load Time | Turn-1 / Turn-2 Prefill | KV-Cached Decode |
+|---|---:|---:|---:|---:|
+| `v18_100m_jepa_vicreg_1h_sft` | `100.8M` (`12L/768d`, `3:1` GQA) | **`53.2 ms`** | `1,053` / **`5,511 tok/s`** | **`225.1` / `219.4 tok/s`** |
+| `v19_300m_jepa_vicreg_90m_sft` | `298.2M` (`24L/1024d`, `4:1` GQA) | **`132.2 ms`** | `1,664` / **`3,461 tok/s`** | **`100.9` / `96.1 tok/s`** |
