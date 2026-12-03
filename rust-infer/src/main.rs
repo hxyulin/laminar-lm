@@ -52,6 +52,14 @@ struct Args {
     /// Run an interactive REPL loop (resets KV-cache per prompt)
     #[arg(long, default_value_t = false)]
     interactive: bool,
+
+    /// Format prompt using multi-turn chat tokens (<|system|>, <|user|>, <|assistant|>, <|turn_end|>)
+    #[arg(long, default_value_t = false)]
+    chat: bool,
+
+    /// Optional system prompt when --chat is enabled
+    #[arg(long, default_value = "")]
+    system: String,
 }
 
 fn pick_device(force_cpu: bool) -> Result<Device> {
@@ -127,6 +135,10 @@ fn main() -> Result<()> {
 
     let bos_id = tok.special_id("<|bos|>").unwrap_or(u32::MAX);
     let eos_id = tok.special_id("<|eos|>").unwrap_or(u32::MAX);
+    let system_id = tok.special_id("<|system|>").unwrap_or(u32::MAX);
+    let user_id = tok.special_id("<|user|>").unwrap_or(u32::MAX);
+    let assistant_id = tok.special_id("<|assistant|>").unwrap_or(u32::MAX);
+    let turn_end_id = tok.special_id("<|turn_end|>").unwrap_or(u32::MAX);
     let mut rng = StdRng::seed_from_u64(args.seed);
 
     let run_once = |model: &mut GptModel, prompt: &str, rng: &mut StdRng| -> Result<()> {
@@ -175,7 +187,110 @@ fn main() -> Result<()> {
         Ok(())
     };
 
-    if args.interactive {
+    // Persistent multi-turn KV-cached chat step (exact match with sft.py chat template)
+    let mut chat_pos: usize = 0;
+    let run_chat_turn = |model: &mut GptModel, chat_pos: &mut usize, user_msg: &str, rng: &mut StdRng| -> Result<()> {
+        let mut turn_ids: Vec<u32> = Vec::new();
+        if *chat_pos == 0 {
+            if bos_id != u32::MAX {
+                turn_ids.push(bos_id);
+            }
+            if !args.system.trim().is_empty() && system_id != u32::MAX && turn_end_id != u32::MAX {
+                turn_ids.push(system_id);
+                turn_ids.extend(tok.encode(args.system.trim(), false)?);
+                turn_ids.push(turn_end_id);
+            }
+        }
+        if user_id != u32::MAX {
+            turn_ids.push(user_id);
+        }
+        turn_ids.extend(tok.encode(user_msg.trim(), false)?);
+        if turn_end_id != u32::MAX {
+            turn_ids.push(turn_end_id);
+        }
+        if assistant_id != u32::MAX {
+            turn_ids.push(assistant_id);
+        }
+
+        if *chat_pos + turn_ids.len() >= model.cfg.seq_len {
+            eprintln!("[chat] context full; resetting KV-cache");
+            model.reset_cache();
+            *chat_pos = 0;
+            if bos_id != u32::MAX && turn_ids.first().copied() != Some(bos_id) {
+                turn_ids.insert(0, bos_id);
+            }
+        }
+
+        let t_prefill = Instant::now();
+        let mut logits = model.forward_last_logits(&turn_ids, *chat_pos, &device)?;
+        let prefill_s = t_prefill.elapsed().as_secs_f64();
+        *chat_pos += turn_ids.len();
+
+        let mut generated = 0usize;
+        let t_decode = Instant::now();
+        for _ in 0..args.max_tokens {
+            let logits_vec: Vec<f32> = logits.to_vec1()?;
+            let next_id = sample_token(&logits_vec, args.temperature, args.top_k, rng);
+            if next_id == turn_end_id || next_id == eos_id || next_id == bos_id {
+                // Feed <|turn_end|> into KV-cache so next turn continues cleanly
+                if turn_end_id != u32::MAX && *chat_pos < model.cfg.seq_len {
+                    let _ = model.forward_last_logits(&[turn_end_id], *chat_pos, &device)?;
+                    *chat_pos += 1;
+                }
+                break;
+            }
+            print!("{}", tok.decode_token(next_id));
+            io::stdout().flush()?;
+            generated += 1;
+            if *chat_pos >= model.cfg.seq_len {
+                break;
+            }
+            logits = model.forward_last_logits(&[next_id], *chat_pos, &device)?;
+            *chat_pos += 1;
+        }
+        let decode_s = t_decode.elapsed().as_secs_f64();
+        println!();
+        eprintln!(
+            "[chat] prefill={} tok ({:.1} ms, {:.1} tok/s) | decode={} tok ({:.1} ms, {:.1} tok/s) | ctx={}/{}",
+            turn_ids.len(),
+            prefill_s * 1e3,
+            (turn_ids.len() as f64) / prefill_s.max(1e-6),
+            generated,
+            decode_s * 1e3,
+            (generated as f64) / decode_s.max(1e-6),
+            *chat_pos,
+            model.cfg.seq_len,
+        );
+        Ok(())
+    };
+
+    if args.chat && args.interactive {
+        eprintln!("[chat] multi-turn Metal REPL ready (type /reset to clear context, /quit to exit)");
+        let mut line = String::new();
+        loop {
+            eprint!("\nuser> ");
+            io::stderr().flush()?;
+            line.clear();
+            if io::stdin().read_line(&mut line)? == 0 {
+                break;
+            }
+            let msg = line.trim();
+            if msg.is_empty() || msg == "/quit" {
+                break;
+            }
+            if msg == "/reset" {
+                model.reset_cache();
+                chat_pos = 0;
+                eprintln!("[chat] context cleared");
+                continue;
+            }
+            eprint!("assistant> ");
+            io::stderr().flush()?;
+            run_chat_turn(&mut model, &mut chat_pos, msg, &mut rng)?;
+        }
+    } else if args.chat {
+        run_chat_turn(&mut model, &mut chat_pos, &args.prompt, &mut rng)?;
+    } else if args.interactive {
         let mut line = String::new();
         loop {
             eprint!("\nprompt> ");
