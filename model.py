@@ -67,8 +67,11 @@ class GPTConfig:
     use_jepa: bool = False       # Hybrid AR + LLM-JEPA latent span predictor (training only)
     jepa_weight: float = 0.2     # Loss weight for JEPA / Diffusion-JEPA objective
     jepa_span: int = 32          # Span length (tokens) for JEPA context -> target latent prediction
-    jepa_mode: str = "cosine"    # "cosine" (deterministic MLP) or "diffusion" (Flow-Matching AdaLN head)
+    jepa_mode: str = "cosine"    # "cosine", "infonce", or "diffusion" (Flow-Matching AdaLN head)
     jepa_horizons: str = "1"     # Comma-separated span horizons (e.g. "1" or "1,2,4" = +32/+64/+128 tok)
+    jepa_temp: float = 0.1       # InfoNCE temperature when jepa_mode == "infonce"
+    jepa_reg_weight: float = 0.0 # VICReg / LeJEPA variance+covariance anti-collapse regularizer weight
+    jepa_ctx_layer: int = -1     # Context tap layer (-1 = final ln_f; 1..n_layer = tap after block k-1)
     jepa_ema_layers: int = 0     # Top-K blocks mirrored as no_grad EMA target encoder (0 = online stop-grad)
     jepa_ema_decay: float = 0.996  # EMA momentum for target encoder updates
     jepa_diff_depth: int = 3     # Depth of AdaLN-Zero Flow-Matching MLP head
@@ -568,6 +571,7 @@ class GPT(nn.Module):
 
         # Optional Hybrid AR + LLM-JEPA / Diffusion-JEPA predictor (training only; 0 eval/inference cost)
         self._jepa_horizons = tuple(int(h) for h in cfg.jepa_horizons.split(",") if h.strip()) if cfg.use_jepa else ()
+        self.jepa_horizon_emb = None
         if cfg.use_jepa:
             if cfg.jepa_mode == "diffusion":
                 self.jepa_pred = DiffJEPAPredictor(
@@ -581,6 +585,8 @@ class GPT(nn.Module):
                     nn.GELU(),
                     nn.Linear(2 * cfg.n_embd, cfg.n_embd, bias=False),
                 )
+                if len(self._jepa_horizons) > 1:
+                    self.jepa_horizon_emb = nn.Embedding(len(self._jepa_horizons), cfg.n_embd)
             if cfg.jepa_ema_layers > 0:
                 k_ema = min(cfg.jepa_ema_layers, cfg.n_layer)
                 self.jepa_ema_blocks = nn.ModuleList(
@@ -725,6 +731,7 @@ class GPT(nn.Module):
 
         # 2. Pass through all Transformer blocks
         h_ema_in: torch.Tensor | None = None
+        h_jepa_ctx: torch.Tensor | None = None
         if self.cfg.resid_type == "attnres":
             # Block AttnRes: cache normalized keys once per completed depth block
             block_size = max(1, self.cfg.n_layer // max(1, self.cfg.attnres_blocks))
@@ -753,10 +760,13 @@ class GPT(nn.Module):
             x = x_streams.mean(dim=-2)
         else:
             ema_start = len(self.blocks) - len(self.jepa_ema_blocks) if (self.training and self.jepa_ema_blocks is not None) else -1
+            ctx_tap = (self.cfg.jepa_ctx_layer - 1) if (self.training and self.jepa_pred is not None and 1 <= self.cfg.jepa_ctx_layer < len(self.blocks)) else -1
             for i, block in enumerate(self.blocks):
                 if i == ema_start:
                     h_ema_in = x.detach()
                 x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+                if i == ctx_tap:
+                    h_jepa_ctx = x
 
         # 3. Final normalization + vocabulary head / fused cross-entropy
         x = self.ln_f(x)
@@ -811,12 +821,13 @@ class GPT(nn.Module):
                 )
             loss = loss + self.cfg.mtp_weight * loss_t2
 
-        # 3c. Optional Hybrid AR + LLM-JEPA / Diffusion-JEPA (training only; 0 eval/inference cost)
+        # 3c. Optional Hybrid AR + LLM-JEPA / InfoNCE-JEPA / Diffusion-JEPA (training only; 0 eval/inference cost)
         if self.training and self.jepa_pred is not None and reduction == "mean" and T >= 2 * self.cfg.jepa_span:
             S = self.cfg.jepa_span
             N = T // S
             T_use = N * S
-            x_ctx_spans = x[:, :T_use, :].view(B, N, S, -1)
+            x_ctx_src = F.rms_norm(h_jepa_ctx, (self.cfg.n_embd,)) if h_jepa_ctx is not None else x
+            x_ctx_spans = x_ctx_src[:, :T_use, :].view(B, N, S, -1)
 
             # Compute target span representations via EMA target encoder (if enabled) or online stop-grad
             if self.jepa_ema_blocks is not None and h_ema_in is not None:
@@ -827,7 +838,7 @@ class GPT(nn.Module):
                     x_t = self.ln_f(x_t)
                 x_tgt_spans = x_t[:, :T_use, :].view(B, N, S, -1).detach()
             else:
-                x_tgt_spans = x_ctx_spans.detach()
+                x_tgt_spans = x[:, :T_use, :].view(B, N, S, -1).detach()
 
             # Precompute cumulative <|bos|> counts per span for O(1) multi-horizon doc-boundary masking
             bos_prefix = None
@@ -854,14 +865,36 @@ class GPT(nn.Module):
                         num_samples=self.cfg.jepa_diff_samples,
                     )
                 else:
-                    pred = self.jepa_pred(z_c)
-                    jepa_err = 1.0 - F.cosine_similarity(pred.float(), z_t.float(), dim=-1)
-                    loss_h = (jepa_err * valid).sum() / valid.sum().clamp_min(1.0) if valid is not None else jepa_err.mean()
+                    z_in = (z_c + self.jepa_horizon_emb.weight[h_idx]) if self.jepa_horizon_emb is not None else z_c
+                    pred = self.jepa_pred(z_in)
+                    if self.cfg.jepa_mode == "infonce":
+                        M = pred.size(0) * pred.size(1)
+                        p_n = F.normalize(pred.float().reshape(M, -1), dim=-1)
+                        t_n = F.normalize(z_t.float().reshape(M, -1), dim=-1)
+                        sim = (p_n @ t_n.T) / max(self.cfg.jepa_temp, 1e-4)
+                        labels = torch.arange(M, device=sim.device)
+                        ce_per = F.cross_entropy(sim, labels, reduction="none")
+                        loss_h = (ce_per * valid.reshape(-1)).sum() / valid.sum().clamp_min(1.0) if valid is not None else ce_per.mean()
+                    else:
+                        jepa_err = 1.0 - F.cosine_similarity(pred.float(), z_t.float(), dim=-1)
+                        loss_h = (jepa_err * valid).sum() / valid.sum().clamp_min(1.0) if valid is not None else jepa_err.mean()
                 jepa_losses.append(loss_h)
 
             if jepa_losses:
                 loss_jepa = sum(jepa_losses) / len(jepa_losses)
                 loss = loss + self.cfg.jepa_weight * loss_jepa
+
+            # Optional VICReg / LeJEPA isotropic variance + off-diagonal covariance anti-collapse regularizer
+            if self.cfg.jepa_reg_weight > 0.0:
+                z_reg = span_end.float().reshape(-1, self.cfg.n_embd)
+                M_reg = z_reg.size(0)
+                D_reg = self.cfg.n_embd
+                z_centered = z_reg - z_reg.mean(dim=0, keepdim=True)
+                std = torch.sqrt(z_centered.square().mean(dim=0) + 1e-4)
+                var_loss = F.relu(1.0 - std).mean()
+                cov = (z_centered.T @ z_centered) / max(M_reg - 1, 1)
+                cov_loss = (cov.square().sum() - cov.diagonal().square().sum()) / D_reg
+                loss = loss + self.cfg.jepa_reg_weight * (var_loss + 0.04 * cov_loss)
 
         return loss
 

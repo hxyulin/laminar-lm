@@ -64,6 +64,9 @@ class TrainConfig:
     jepa_span: int = 32
     jepa_mode: str = "cosine"
     jepa_horizons: str = "1"
+    jepa_temp: float = 0.1
+    jepa_reg_weight: float = 0.0
+    jepa_ctx_layer: int = -1
     jepa_ema_layers: int = 0
     jepa_ema_decay: float = 0.996
     jepa_diff_depth: int = 3
@@ -286,6 +289,9 @@ def train(cfg: TrainConfig) -> None:
         jepa_span=cfg.jepa_span,
         jepa_mode=cfg.jepa_mode,
         jepa_horizons=cfg.jepa_horizons,
+        jepa_temp=cfg.jepa_temp,
+        jepa_reg_weight=cfg.jepa_reg_weight,
+        jepa_ctx_layer=cfg.jepa_ctx_layer,
         jepa_ema_layers=cfg.jepa_ema_layers,
         jepa_ema_decay=cfg.jepa_ema_decay,
         jepa_diff_depth=cfg.jepa_diff_depth,
@@ -547,8 +553,11 @@ def parse_args() -> TrainConfig:
     p.add_argument("--jepa", action="store_true")
     p.add_argument("--jepa-weight", type=float, default=0.2)
     p.add_argument("--jepa-span", type=int, default=32)
-    p.add_argument("--jepa-mode", type=str, default="cosine", choices=["cosine", "diffusion"])
+    p.add_argument("--jepa-mode", type=str, default="cosine", choices=["cosine", "infonce", "diffusion"])
     p.add_argument("--jepa-horizons", type=str, default="1")
+    p.add_argument("--jepa-temp", type=float, default=0.1)
+    p.add_argument("--jepa-reg-weight", type=float, default=0.0)
+    p.add_argument("--jepa-ctx-layer", type=int, default=-1)
     p.add_argument("--jepa-ema-layers", type=int, default=0)
     p.add_argument("--jepa-ema-decay", type=float, default=0.996)
     p.add_argument("--jepa-diff-depth", type=int, default=3)
@@ -610,6 +619,9 @@ def parse_args() -> TrainConfig:
         jepa_span=a.jepa_span,
         jepa_mode=a.jepa_mode,
         jepa_horizons=a.jepa_horizons,
+        jepa_temp=a.jepa_temp,
+        jepa_reg_weight=a.jepa_reg_weight,
+        jepa_ctx_layer=a.jepa_ctx_layer,
         jepa_ema_layers=a.jepa_ema_layers,
         jepa_ema_decay=a.jepa_ema_decay,
         jepa_diff_depth=a.jepa_diff_depth,

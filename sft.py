@@ -217,18 +217,29 @@ def compute_prompt_response_jepa_loss(
     hidden: torch.Tensor,
     turn_spans: List[Tuple[int, int, int, int]],
     jepa_head: nn.Module,
+    loss_type: str = "cosine",
+    temp: float = 0.1,
+    horizon_emb: nn.Embedding | None = None,
 ) -> torch.Tensor | None:
     """
     Prompt -> Response LLM-JEPA loss for SFT:
       z_c = hidden[b, prompt_pos]                      (<|assistant|> boundary state)
       z_t = hidden[b, resp_start:resp_end].mean(0)     (stop-grad response semantic mean)
-      loss = 1 - cos(jepa_head(z_c), z_t.detach())
+      loss = cosine (1 - cos) or in-batch InfoNCE over all turn pairs in the micro-batch.
     """
     if not turn_spans:
         return None
     z_c = torch.stack([hidden[b, p] for (b, p, _, _) in turn_spans], dim=0)
+    if horizon_emb is not None:
+        z_c = z_c + horizon_emb.weight[0]
     z_t = torch.stack([hidden[b, s:e].mean(dim=0) for (b, _, s, e) in turn_spans], dim=0).detach()
     pred = jepa_head(z_c)
+    if loss_type == "infonce" and z_c.size(0) >= 2:
+        p_n = F.normalize(pred.float(), dim=-1)
+        t_n = F.normalize(z_t.float(), dim=-1)
+        logits = (p_n @ t_n.T) / max(temp, 1e-4)
+        labels = torch.arange(logits.size(0), device=logits.device)
+        return F.cross_entropy(logits, labels)
     return (1.0 - F.cosine_similarity(pred.float(), z_t.float(), dim=-1)).mean()
 
 
@@ -242,6 +253,8 @@ def run_sft(
     grad_accum: int = 4,
     max_len: int = 1024,
     jepa_weight: float = 0.0,
+    jepa_loss: str = "cosine",
+    jepa_temp: float = 0.1,
     eval_every: int = 0,
     seed: int = 42,
     save_sft: bool = False,
@@ -277,7 +290,7 @@ def run_sft(
 
     pre_val = evaluate_sft_val(model, val_ex, token_bytes, tok.pad_id, device)
     mode_tag = (
-        f"JEPA-SFT (w={jepa_weight}, {'pretrained' if reused_pretrained_jepa else 'fresh'} head)"
+        f"JEPA-SFT ({jepa_loss}, w={jepa_weight}, {'pretrained' if reused_pretrained_jepa else 'fresh'} head)"
         if jepa_weight > 0.0
         else "CE-only SFT"
     )
@@ -347,7 +360,15 @@ def run_sft(
                 loss_ce = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y.view(-1), ignore_index=-100)
                 loss = loss_ce
                 if jepa_head is not None and hidden is not None:
-                    l_jepa = compute_prompt_response_jepa_loss(hidden, turn_spans, jepa_head)
+                    h_emb = getattr(model, "jepa_horizon_emb", None) if reused_pretrained_jepa else None
+                    l_jepa = compute_prompt_response_jepa_loss(
+                        hidden,
+                        turn_spans,
+                        jepa_head,
+                        loss_type=jepa_loss,
+                        temp=jepa_temp,
+                        horizon_emb=h_emb,
+                    )
                     if l_jepa is not None:
                         loss = loss + jepa_weight * l_jepa
                         jepa_sum += l_jepa.detach().item() / grad_accum
@@ -410,6 +431,8 @@ def run_sft(
         "max_train_examples": len(train_ex),
         "time_budget_s": time_budget_s,
         "jepa_weight": jepa_weight,
+        "jepa_loss": jepa_loss if jepa_weight > 0.0 else None,
+        "jepa_temp": jepa_temp if (jepa_weight > 0.0 and jepa_loss == "infonce") else None,
         "reused_pretrained_jepa": reused_pretrained_jepa,
         "seed": seed,
         "pre_sft": pre_val,
@@ -451,6 +474,8 @@ def main():
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--max-len", type=int, default=1024)
     p.add_argument("--jepa-weight", type=float, default=0.0, help="Prompt->Response LLM-JEPA SFT regularization weight")
+    p.add_argument("--jepa-loss", type=str, default="cosine", choices=["cosine", "infonce"])
+    p.add_argument("--jepa-temp", type=float, default=0.1)
     p.add_argument("--eval-every", type=int, default=0, help="If >0, evaluate val BPB every K steps")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--save-sft", action="store_true")
@@ -466,6 +491,8 @@ def main():
         grad_accum=a.grad_accum,
         max_len=a.max_len,
         jepa_weight=a.jepa_weight,
+        jepa_loss=a.jepa_loss,
+        jepa_temp=a.jepa_temp,
         eval_every=a.eval_every,
         seed=a.seed,
         save_sft=a.save_sft,
