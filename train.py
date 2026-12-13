@@ -336,12 +336,16 @@ def train(cfg: TrainConfig) -> None:
     print(f"Params      : {total_params / 1e6:.2f}M total / {active_params / 1e6:.2f}M active ({non_emb_params / 1e6:.2f}M active non-emb) | {flops_per_token/1e6:.1f} MFLOP/tok")
     print(f"Batch       : micro={cfg.micro_batch_size} x accum={grad_accum_steps} = {cfg.total_batch_tokens:,} tok/step")
 
-    # Configure Laminar PyTorch backend & custom CUDA ops when requested
-    use_laminar_backend = cfg.backend in ("laminar", "laminar-inductor")
-    want_lam_ce = cfg.laminar_ce or use_laminar_backend
-    want_lam_fa2 = cfg.laminar_fa2 or use_laminar_backend
-    want_lam_rms = cfg.laminar_rmsnorm or use_laminar_backend
-    if use_laminar_backend or want_lam_ce or want_lam_fa2 or want_lam_rms:
+    # Configure Laminar PyTorch backend & custom CUDA ops when requested.
+    # For `laminar-inductor`, enable Laminar's 2-pass online CE by default (matches peak MFU)
+    # and keep FA2 / RMSNorm opt-in via `--laminar-fa2` / `--laminar-rmsnorm`.
+    # For pure `laminar`, enable all three Laminar training kernels by default.
+    use_pure_laminar = cfg.backend == "laminar"
+    use_laminar_hybrid = cfg.backend == "laminar-inductor"
+    want_lam_ce = cfg.laminar_ce or use_pure_laminar or use_laminar_hybrid
+    want_lam_fa2 = cfg.laminar_fa2 or use_pure_laminar
+    want_lam_rms = cfg.laminar_rmsnorm or use_pure_laminar
+    if use_pure_laminar or use_laminar_hybrid or want_lam_ce or want_lam_fa2 or want_lam_rms:
         from laminar_backend import configure_laminar_ops, register_laminar_torch_backend
 
         reg = register_laminar_torch_backend(cfg.laminar_root or None)

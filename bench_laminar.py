@@ -135,7 +135,7 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
         torch.cuda.synchronize()
         return (time.perf_counter() - t0) * 1000.0 / iters
 
-    # 1a. Cross-Entropy (4096 x 32768 BF16)
+    # 1a. Cross-Entropy (4096 x 32768 BF16 Fwd+Bwd — apples-to-apples)
     M, V = 4096, 32768
     logits = torch.randn(M, V, device=device, dtype=torch.bfloat16)
     targets = torch.randint(0, V, (M,), device=device, dtype=torch.long)
@@ -145,7 +145,11 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
     lam_losses, lam_dlogits = laminar_ce_chunk(logits, targets, 1.0 / M, write_grad=True)
     ce_loss_err = abs(lam_losses.mean().item() - ref_loss.item())
     ce_grad_err = (lam_dlogits.float() - ref_logits.grad).abs().max().item()
-    ms_ce_pt = bench_ms(lambda: F.cross_entropy(logits, targets, reduction="mean"))
+    logits_req = logits.detach().requires_grad_(True)
+    def _pt_ce_fb():
+        logits_req.grad = None
+        F.cross_entropy(logits_req, targets, reduction="mean").backward()
+    ms_ce_pt = bench_ms(_pt_ce_fb)
     ms_ce_lam = bench_ms(lambda: laminar_ce_chunk(logits, targets, 1.0 / M, write_grad=True))
     print(f"  CE (4096x32K BF16 Fwd+Bwd): loss_err={ce_loss_err:.2e} grad_err={ce_grad_err:.2e} | PyTorch={ms_ce_pt:.3f}ms vs Laminar={ms_ce_lam:.3f}ms ({ms_ce_pt/ms_ce_lam:.2f}x)")
 
@@ -158,7 +162,9 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
     g_lam = torch.autograd.grad(y_lam, x_rms, dy_rms)[0]
     rms_fwd_err = (y_lam.float() - y_ref.float()).abs().max().item()
     rms_bwd_err = (g_lam.float() - g_ref.float()).abs().max().item()
-    print(f"  RMSNorm (32Kx768 BF16)    : fwd_err={rms_fwd_err:.2e} bwd_err={rms_bwd_err:.2e}")
+    ms_rms_pt = bench_ms(lambda: torch.autograd.grad(F.rms_norm(x_rms, (768,), eps=1e-6), x_rms, dy_rms))
+    ms_rms_lam = bench_ms(lambda: torch.autograd.grad(laminar_rms_norm(x_rms, 768, eps=1e-6), x_rms, dy_rms))
+    print(f"  RMSNorm (32Kx768 BF16)    : fwd_err={rms_fwd_err:.2e} bwd_err={rms_bwd_err:.2e} | PyTorch={ms_rms_pt:.3f}ms vs Laminar={ms_rms_lam:.3f}ms ({ms_rms_pt/ms_rms_lam:.2f}x)")
 
     # 1c. FA2 Causal GQA — Padded & Varlen (B=4, S=2048, 12H/4KV, D=64 BF16 Fwd+Bwd)
     from laminar_backend import laminar_varlen_causal_attn

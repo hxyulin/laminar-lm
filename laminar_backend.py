@@ -300,10 +300,27 @@ def laminar_varlen_causal_attn(
 
 
 def register_laminar_torch_backend(laminar_root: str | None = None) -> dict[str, Any]:
-    """Register upstream autograd-safe `laminar` and `laminar-inductor` backends in `torch._dynamo`."""
+    """Register autograd-safe `laminar` and Inductor-compiled `laminar-inductor` backends.
+
+    Note: Upstream `laminar` 1ffe92c's `laminar-inductor` calls `compile_fx_inner` inside
+    a manual `aot_autograd`, which raises `InductorError (both a fallback and a decomp
+    for same op: aten.t.default)` on PyTorch 2.x and silently falls back to eager.
+    Here we register `laminar` from upstream and register `laminar-inductor` directly via
+    `torch._inductor.compile_fx` so Inductor compiles the full graph around Laminar's
+    opaque `torch.library.custom_op` kernels with zero eager fallback.
+    """
     lam = import_laminar(laminar_root)
-    compiler = lam.register_torch_backend("laminar", register_inductor_hybrid=True)
-    _STATE["registered"] = True
+    compiler = lam.register_torch_backend("laminar", register_inductor_hybrid=False)
+
+    if not _STATE["registered"]:
+        import torch._dynamo as dynamo
+        from torch._inductor import compile_fx
+
+        existing = set(dynamo.list_backends(exclude_tags=()))
+        if "laminar-inductor" not in existing:
+            dynamo.register_backend(compiler_fn=compile_fx, name="laminar-inductor")
+        _STATE["registered"] = True
+
     return {
         "compiler": compiler,
         "info": laminar_runtime_info(laminar_root),
