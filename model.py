@@ -30,6 +30,7 @@ from laminar_backend import (
     laminar_fa2_enabled,
     laminar_rms_norm,
     laminar_rmsnorm_enabled,
+    laminar_varlen_causal_attn,
 )
 from ops import (
     MXFP8Linear,
@@ -224,10 +225,13 @@ class CausalSelfAttention(nn.Module):
             q = F.rms_norm(q, (self.head_dim,))
             k = F.rms_norm(k, (self.head_dim,))
 
-        # 2. Causal self-attention: FlashAttention varlen (doc-masked), Laminar TC FA2, or PyTorch SDPA
+        # 2. Causal self-attention: Laminar TC FA2 (varlen/padded), FlashAttention varlen, or PyTorch SDPA
         drop_p = self.dropout if self.training else 0.0
         if cu_seqlens is not None and x.is_cuda:
-            y = flash_varlen_attn(q, k, v, cu_seqlens, max_seqlen=T, dropout_p=drop_p)
+            if laminar_fa2_enabled():
+                y = laminar_varlen_causal_attn(q, k, v, cu_seqlens, max_seqlen=T, dropout_p=drop_p)
+            else:
+                y = flash_varlen_attn(q, k, v, cu_seqlens, max_seqlen=T, dropout_p=drop_p)
         elif laminar_fa2_enabled() and x.is_cuda:
             y = laminar_fa2_causal_attn(q, k, v, dropout_p=drop_p)
         else:

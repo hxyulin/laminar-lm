@@ -160,7 +160,10 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
     rms_bwd_err = (g_lam.float() - g_ref.float()).abs().max().item()
     print(f"  RMSNorm (32Kx768 BF16)    : fwd_err={rms_fwd_err:.2e} bwd_err={rms_bwd_err:.2e}")
 
-    # 1c. FA2 Causal GQA (B=4, S=2048, 12H/4KV, D=64 BF16 Fwd+Bwd)
+    # 1c. FA2 Causal GQA — Padded & Varlen (B=4, S=2048, 12H/4KV, D=64 BF16 Fwd+Bwd)
+    from laminar_backend import laminar_varlen_causal_attn
+    from ops import flash_varlen_attn
+
     q = torch.randn(4, 2048, 12, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
     k = torch.randn(4, 2048, 4, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
     v = torch.randn(4, 2048, 4, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -171,9 +174,34 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
     dq_r, dk_r, dv_r = torch.autograd.grad(o_ref, (q, k, v), do)
     o_lam = laminar_fa2_causal_attn(q, k, v)
     dq_l, dk_l, dv_l = torch.autograd.grad(o_lam, (q, k, v), do)
+    ms_sdpa = bench_ms(
+        lambda: torch.autograd.grad(
+            F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=True, enable_gqa=True
+            ).transpose(1, 2),
+            (q, k, v),
+            do,
+        )
+    )
+    ms_lam_fa2 = bench_ms(lambda: torch.autograd.grad(laminar_fa2_causal_attn(q, k, v), (q, k, v), do))
     print(
-        f"  FA2 GQA (4x2Kx12/4x64)    : fwd_err={(o_lam - o_ref).abs().max().item():.2e} "
-        f"dq={(dq_l - dq_r).abs().max().item():.2e} dk={(dk_l - dk_r).abs().max().item():.2e} dv={(dv_l - dv_r).abs().max().item():.2e}\n"
+        f"  FA2 Padded (4x2Kx12/4x64) : fwd={((o_lam - o_ref).abs().max().item()):.2e} "
+        f"dq={((dq_l - dq_r).abs().max().item()):.2e} dk={((dk_l - dk_r).abs().max().item()):.2e} dv={((dv_l - dv_r).abs().max().item()):.2e} "
+        f"| SDPA={ms_sdpa:.3f}ms vs Laminar={ms_lam_fa2:.3f}ms ({ms_sdpa/ms_lam_fa2:.2f}x)"
+    )
+
+    # 1d. Varlen FA2 Causal GQA (packed multi-doc cu_seqlens)
+    cu = torch.tensor([0, 512, 1280, 2048, 3072, 4096, 4608, 6144, 8192], device=device, dtype=torch.int32)
+    o_vref = flash_varlen_attn(q, k, v, cu, max_seqlen=2048)
+    dq_vr, dk_vr, dv_vr = torch.autograd.grad(o_vref, (q, k, v), do)
+    o_vlam = laminar_varlen_causal_attn(q, k, v, cu, max_seqlen=2048)
+    dq_vl, dk_vl, dv_vl = torch.autograd.grad(o_vlam, (q, k, v), do)
+    ms_fa_varlen = bench_ms(lambda: torch.autograd.grad(flash_varlen_attn(q, k, v, cu, max_seqlen=2048), (q, k, v), do))
+    ms_lam_varlen = bench_ms(lambda: torch.autograd.grad(laminar_varlen_causal_attn(q, k, v, cu, max_seqlen=2048), (q, k, v), do))
+    print(
+        f"  FA2 Varlen (8 docs, 8192) : fwd={((o_vlam - o_vref).abs().max().item()):.2e} "
+        f"dq={((dq_vl - dq_vr).abs().max().item()):.2e} dk={((dk_vl - dk_vr).abs().max().item()):.2e} dv={((dv_vl - dv_vr).abs().max().item()):.2e} "
+        f"| FA2={ms_fa_varlen:.3f}ms vs Laminar={ms_lam_varlen:.3f}ms ({ms_fa_varlen/ms_lam_varlen:.2f}x)\n"
     )
 
     # --- Part 2: End-to-End GPT Training Step MFU ---
@@ -192,7 +220,9 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
     modes = [
         ("inductor (baseline)", "inductor", False, False, False),
         ("laminar-inductor (CE+RMS+FA2)", "laminar-inductor", True, True, True),
+        ("laminar-inductor (FA2 only)", "laminar-inductor", False, True, False),
         ("laminar-inductor (CE only)", "laminar-inductor", True, False, False),
+        ("laminar-inductor (RMS only)", "laminar-inductor", False, False, True),
         ("laminar (aot_autograd)", "laminar", True, True, True),
     ]
     for label, backend, use_ce, use_fa2, use_rms in modes:
