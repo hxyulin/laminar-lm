@@ -106,6 +106,11 @@ class TrainConfig:
     # Precision, kernels & runtime
     seed: int = 42
     compile: bool = True
+    backend: str = "inductor"          # "inductor", "laminar-inductor", "laminar", or "eager"
+    laminar_root: str = ""             # Optional path to hxyulin/laminar checkout
+    laminar_ce: bool = False           # Use Laminar 2-pass online Cross-Entropy kernel
+    laminar_fa2: bool = False          # Use Laminar Tensor Core FA2 Fwd+Bwd (non-varlen causal)
+    laminar_rmsnorm: bool = False      # Use Laminar register-cached RMSNorm Fwd+Bwd
     use_fp8: bool = True               # Blackwell 1x32 MXFP8 (auto-disabled if unsupported)
     use_fused_ce: bool = True          # Chunked in-place Triton CE (avoids 4.3 GB logits spike)
     log_every: int = 10
@@ -327,18 +332,38 @@ def train(cfg: TrainConfig) -> None:
     print(f"=== Run: {cfg.run_name} ===")
     print(f"Device      : {device}" + (f" ({torch.cuda.get_device_name(0)})" if use_cuda else ""))
     print(f"Model       : {cfg.n_layer}L / {cfg.n_embd}d / {cfg.n_head}H | seq_len={cfg.seq_len} | vocab={VOCAB_SIZE}")
-    print(f"Precision   : {'MXFP8 (1x32 E8M0)' if fp8_active else 'BF16'} | fused_ce={cfg.use_fused_ce}")
+    print(f"Precision   : {'MXFP8 (1x32 E8M0)' if fp8_active else 'BF16'} | fused_ce={cfg.use_fused_ce} | backend={cfg.backend}")
     print(f"Params      : {total_params / 1e6:.2f}M total / {active_params / 1e6:.2f}M active ({non_emb_params / 1e6:.2f}M active non-emb) | {flops_per_token/1e6:.1f} MFLOP/tok")
     print(f"Batch       : micro={cfg.micro_batch_size} x accum={grad_accum_steps} = {cfg.total_batch_tokens:,} tok/step")
+
+    # Configure Laminar PyTorch backend & custom CUDA ops when requested
+    use_laminar_backend = cfg.backend in ("laminar", "laminar-inductor")
+    want_lam_ce = cfg.laminar_ce or use_laminar_backend
+    want_lam_fa2 = cfg.laminar_fa2 or use_laminar_backend
+    want_lam_rms = cfg.laminar_rmsnorm or use_laminar_backend
+    if use_laminar_backend or want_lam_ce or want_lam_fa2 or want_lam_rms:
+        from laminar_backend import configure_laminar_ops, register_laminar_torch_backend
+
+        reg = register_laminar_torch_backend(cfg.laminar_root or None)
+        configure_laminar_ops(
+            use_ce=want_lam_ce,
+            use_fa2=want_lam_fa2,
+            use_rmsnorm=want_lam_rms,
+            laminar_root=cfg.laminar_root or None,
+        )
+        print(
+            f"Laminar     : lib={reg['info']['runtime_lib']} | "
+            f"ce={want_lam_ce} fa2={want_lam_fa2} rmsnorm={want_lam_rms}"
+        )
 
     run = init_wandb(cfg, model_cfg, total_params, non_emb_params)
 
     try:
         # 3. Optimizer & optional torch.compile
         optimizer = build_optimizer(raw_model, cfg, device)
-        if cfg.compile and use_cuda:
+        if cfg.compile and cfg.backend != "eager" and use_cuda:
             torch._dynamo.config.cache_size_limit = 64
-            model = torch.compile(raw_model)
+            model = torch.compile(raw_model, backend=cfg.backend)
         else:
             model = raw_model
 
@@ -538,6 +563,17 @@ def parse_args() -> TrainConfig:
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-compile", action="store_true")
+    p.add_argument(
+        "--backend",
+        type=str,
+        default="inductor",
+        choices=["inductor", "laminar-inductor", "laminar", "eager"],
+        help="torch.compile backend (laminar / laminar-inductor use hxyulin/laminar CUDA kernels)",
+    )
+    p.add_argument("--laminar-root", type=str, default="", help="Path to hxyulin/laminar checkout")
+    p.add_argument("--laminar-ce", action="store_true", help="Enable Laminar 2-pass online Cross-Entropy")
+    p.add_argument("--laminar-fa2", action="store_true", help="Enable Laminar TC FA2 Fwd+Bwd (non-varlen)")
+    p.add_argument("--laminar-rmsnorm", action="store_true", help="Enable Laminar RMSNorm Fwd+Bwd")
     p.add_argument("--no-rope", action="store_true")
     p.add_argument("--rope-base", type=float, default=100000.0)
     p.add_argument("--norm-type", type=str, default="rmsnorm", choices=["rmsnorm", "layernorm"])
@@ -601,7 +637,12 @@ def parse_args() -> TrainConfig:
         weight_decay=a.weight_decay,
         log_every=a.log_every,
         seed=a.seed,
-        compile=not a.no_compile,
+        compile=(not a.no_compile) and (a.backend != "eager"),
+        backend="eager" if a.no_compile else a.backend,
+        laminar_root=a.laminar_root,
+        laminar_ce=a.laminar_ce,
+        laminar_fa2=a.laminar_fa2,
+        laminar_rmsnorm=a.laminar_rmsnorm,
         use_rope=not a.no_rope,
         rope_base=a.rope_base,
         norm_type=a.norm_type,

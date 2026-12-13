@@ -25,6 +25,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from deltanet import GatedDeltaNetLayer
+from laminar_backend import (
+    laminar_fa2_causal_attn,
+    laminar_fa2_enabled,
+    laminar_rms_norm,
+    laminar_rmsnorm_enabled,
+)
 from ops import (
     MXFP8Linear,
     build_doc_mask_inputs,
@@ -95,7 +101,7 @@ def _make_linear(in_features: int, out_features: int, cfg: GPTConfig) -> nn.Line
 
 
 class RMSNorm(nn.Module):
-    """Parameterless RMSNorm using PyTorch's fused F.rms_norm kernel."""
+    """Parameterless RMSNorm using Laminar CUDA kernel (when enabled) or PyTorch F.rms_norm."""
 
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -103,6 +109,8 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if laminar_rmsnorm_enabled():
+            return laminar_rms_norm(x, self.dim, eps=self.eps)
         return F.rms_norm(x, (self.dim,), eps=self.eps)
 
 
@@ -216,10 +224,12 @@ class CausalSelfAttention(nn.Module):
             q = F.rms_norm(q, (self.head_dim,))
             k = F.rms_norm(k, (self.head_dim,))
 
-        # 2. Causal self-attention: FlashAttention varlen (doc-masked) or PyTorch SDPA
+        # 2. Causal self-attention: FlashAttention varlen (doc-masked), Laminar TC FA2, or PyTorch SDPA
         drop_p = self.dropout if self.training else 0.0
         if cu_seqlens is not None and x.is_cuda:
             y = flash_varlen_attn(q, k, v, cu_seqlens, max_seqlen=T, dropout_p=drop_p)
+        elif laminar_fa2_enabled() and x.is_cuda:
+            y = laminar_fa2_causal_attn(q, k, v, dropout_p=drop_p)
         else:
             y = F.scaled_dot_product_attention(
                 q.transpose(1, 2),

@@ -515,28 +515,34 @@ class _ChunkedFusedLinearCEFn(torch.autograd.Function):
             else:
                 logits_c = xc @ w_bf.t()
 
-            # 2. Exact fp32 cross-entropy + in-place dlogits_c overwrite in Triton SRAM
-            losses_c = torch.empty(c_n, device=x_2d.device, dtype=torch.float32)
-            _ce_fwd_bwd_inplace_kernel[(c_n,)](
-                logits_c,
-                tc,
-                losses_c,
-                V,
-                logits_c.stride(0),
-                grad_scale,
-                WRITE_GRAD=need_grad,
-                BLOCK_V=2048,
-                num_warps=8,
-            )
+            # 2. Exact fp32 cross-entropy + dlogits_c (Laminar 2-pass online CUDA or Triton in-place)
+            from laminar_backend import laminar_ce_chunk, laminar_ce_enabled
+
+            if laminar_ce_enabled():
+                losses_c, dlogits_c = laminar_ce_chunk(logits_c, tc, grad_scale, write_grad=need_grad)
+            else:
+                losses_c = torch.empty(c_n, device=x_2d.device, dtype=torch.float32)
+                _ce_fwd_bwd_inplace_kernel[(c_n,)](
+                    logits_c,
+                    tc,
+                    losses_c,
+                    V,
+                    logits_c.stride(0),
+                    grad_scale,
+                    WRITE_GRAD=need_grad,
+                    BLOCK_V=2048,
+                    num_warps=8,
+                )
+                dlogits_c = logits_c
             total_loss += losses_c.sum()
 
-            # 3. Accumulate dx_c and dw directly from in-place dlogits_c (zero logits saved!)
+            # 3. Accumulate dx_c and dw directly from dlogits_c (zero full logits saved!)
             if need_grad:
                 if fp8_ok and c_n % 128 == 0:
                     if ctx.needs_input_grad[1]:
-                        dy8, sdy, dyt8, sdyt = _triton_mxfp8_dual_quant(logits_c)
+                        dy8, sdy, dyt8, sdyt = _triton_mxfp8_dual_quant(dlogits_c)
                     else:
-                        dy8, sdy = _triton_mxfp8_quant(logits_c)
+                        dy8, sdy = _triton_mxfp8_quant(dlogits_c)
                     if dx is not None:
                         dx[start:end] = torch._scaled_mm(
                             dy8, wt8.t(), scale_a=sdy, scale_b=swt, out_dtype=torch.bfloat16, use_fast_accum=False,
@@ -547,9 +553,9 @@ class _ChunkedFusedLinearCEFn(torch.autograd.Function):
                         )
                 else:
                     if dx is not None:
-                        dx[start:end] = logits_c @ w_bf
+                        dx[start:end] = dlogits_c @ w_bf
                     if dw is not None:
-                        dw += logits_c.t() @ xc
+                        dw += dlogits_c.t() @ xc
 
         ctx.save_for_backward(dx, dw)
         ctx.x_dtype = x_2d.dtype
@@ -583,7 +589,10 @@ def fused_linear_cross_entropy(
     N = x_2d.shape[0]
     V = weight.shape[0]
 
-    if not (HAS_TRITON and x.is_cuda):
+    from laminar_backend import laminar_ce_chunk, laminar_ce_enabled
+
+    use_laminar_ce = laminar_ce_enabled()
+    if not ((HAS_TRITON or use_laminar_ce) and x.is_cuda):
         logits = F.linear(x_2d, weight)
         return F.cross_entropy(logits.float(), t_1d, reduction=reduction)
 
@@ -600,17 +609,21 @@ def fused_linear_cross_entropy(
             end = min(start + chunk_size, N)
             c_n = end - start
             logits_c = x_bf[start:end] @ w_bf.t()
-            _ce_fwd_bwd_inplace_kernel[(c_n,)](
-                logits_c,
-                t_i64[start:end],
-                losses[start:end],
-                V,
-                logits_c.stride(0),
-                0.0,
-                WRITE_GRAD=False,
-                BLOCK_V=2048,
-                num_warps=8,
-            )
+            if use_laminar_ce:
+                losses_c, _ = laminar_ce_chunk(logits_c, t_i64[start:end], 0.0, write_grad=False)
+                losses[start:end] = losses_c
+            else:
+                _ce_fwd_bwd_inplace_kernel[(c_n,)](
+                    logits_c,
+                    t_i64[start:end],
+                    losses[start:end],
+                    V,
+                    logits_c.stride(0),
+                    0.0,
+                    WRITE_GRAD=False,
+                    BLOCK_V=2048,
+                    num_warps=8,
+                )
         return losses
 
     raise ValueError(f"Unsupported reduction={reduction!r}; expected 'mean' or 'none'.")
