@@ -94,6 +94,8 @@ class TrainConfig:
     muon_lr: float = 0.02              # Peak LR for 2D Transformer weights in Muon
     muon_wd: float = 0.2               # Cautious weight decay for Muon groups
     muon_momentum: float = 0.95        # Target Muon momentum (warmed 0.85 -> 0.95)
+    muon_hyperball: bool = False       # Beam-2 MuonH: pin 2D weights to init Frobenius radius
+    embed_row_pin: bool = False        # Beam-2: pin embedding/lm_head rows to init L2 norm
     embed_lr: float = 0.008            # AdamW LR for tied wte / lm_head embeddings
     scalar_lr: float = 0.003           # AdamW LR for small gates (c_gate) & 1D params
     weight_decay: float = 0.1          # AdamW weight decay (pure AdamW mode)
@@ -135,6 +137,8 @@ def build_optimizer(model: GPT, cfg: TrainConfig, device: torch.device) -> torch
             scalar_lr=cfg.scalar_lr,
             betas=(0.8, cfg.beta2),
             use_compile=(cfg.compile and device.type == "cuda"),
+            hyperball=cfg.muon_hyperball,
+            embed_row_pin=cfg.embed_row_pin,
         )
 
     decay_params = []
@@ -565,6 +569,8 @@ def parse_args() -> TrainConfig:
     p.add_argument("--min-lr-ratio", type=float, default=0.1)
     p.add_argument("--muon-lr", type=float, default=0.02)
     p.add_argument("--muon-wd", type=float, default=0.2)
+    p.add_argument("--muon-hyperball", action="store_true", help="Beam-2 MuonH Frobenius norm-pinned 2D updates")
+    p.add_argument("--embed-row-pin", action="store_true", help="Beam-2 row-norm pinned embeddings/head")
     p.add_argument("--embed-lr", type=float, default=0.008)
     p.add_argument("--scalar-lr", type=float, default=0.003)
     p.add_argument("--weight-decay", type=float, default=0.1)
@@ -586,10 +592,10 @@ def parse_args() -> TrainConfig:
     p.add_argument("--rope-base", type=float, default=100000.0)
     p.add_argument("--norm-type", type=str, default="rmsnorm", choices=["rmsnorm", "layernorm"])
     p.add_argument("--no-qk-norm", action="store_true")
-    p.add_argument("--mlp-act", type=str, default="relu2", choices=["relu2", "gelu"])
+    p.add_argument("--mlp-act", type=str, default="relu2", choices=["relu2", "situglu", "gelu"])
     p.add_argument("--no-attn-gate", action="store_true")
     p.add_argument("--no-doc-mask", action="store_true")
-    p.add_argument("--resid-type", type=str, default="standard", choices=["standard", "attnres", "mhc"])
+    p.add_argument("--resid-type", type=str, default="standard", choices=["standard", "attnres", "mhc", "hyperball"])
     p.add_argument("--attnres-blocks", type=int, default=4)
     p.add_argument("--mhc-streams", type=int, default=4)
     p.add_argument("--mtp", action="store_true")
@@ -640,6 +646,8 @@ def parse_args() -> TrainConfig:
         min_lr_ratio=a.min_lr_ratio,
         muon_lr=a.muon_lr,
         muon_wd=a.muon_wd,
+        muon_hyperball=a.muon_hyperball,
+        embed_row_pin=a.embed_row_pin,
         embed_lr=a.embed_lr,
         scalar_lr=a.scalar_lr,
         weight_decay=a.weight_decay,

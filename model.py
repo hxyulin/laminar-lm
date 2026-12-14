@@ -63,11 +63,11 @@ class GPTConfig:
     rope_base: float = 100000.0  # High RoPE base (100k) for clean long-context extrapolation
     norm_type: str = "rmsnorm"   # "rmsnorm" (parameterless F.rms_norm) or "layernorm"
     use_qk_norm: bool = True     # RMSNorm on Q and K after RoPE (stabilizes attention logits)
-    mlp_act: str = "relu2"       # "relu2" (ReLU^2) or "gelu"
+    mlp_act: str = "relu2"       # "relu2" (ReLU^2), "situglu" (Beam 2 SiTU-GLU), or "gelu"
     use_attn_gate: bool = True   # Per-head sigmoid attention gate (2 * sigmoid(gate), zero-init)
     use_doc_mask: bool = True    # Strict intra-document causal masking (FlashAttention varlen)
     bos_token_id: int = 32752    # <|bos|> token ID for document boundaries
-    resid_type: str = "standard" # "standard", "attnres" (Block AttnRes), or "mhc" (Sinkhorn 4-stream)
+    resid_type: str = "standard" # "standard", "attnres", "mhc" (Sinkhorn), or "hyperball" (Beam 2 4-stream L2-pinned)
     attnres_blocks: int = 4      # Number of depth blocks for Block AttnRes (12L / 4 = 3L/block)
     mhc_streams: int = 4         # Number of parallel residual streams for DeepSeek mHC
     mhc_sinkhorn_iters: int = 5  # Sinkhorn-Knopp iterations for doubly-stochastic H_res
@@ -259,19 +259,29 @@ class CausalSelfAttention(nn.Module):
 
 
 class MLP(nn.Module):
-    """Position-wise 2-layer feed-forward network (expand 4x -> ReLU^2 or GELU -> project back)."""
+    """Position-wise feed-forward network (ReLU^2, Beam-2 SiTU-GLU, or GELU)."""
 
     def __init__(self, cfg: GPTConfig):
         super().__init__()
-        hidden = cfg.mlp_ratio * cfg.n_embd
         self.act = cfg.mlp_act
-        self.c_fc = _make_linear(cfg.n_embd, hidden, cfg)
-        self.c_proj = _make_linear(hidden, cfg.n_embd, cfg)
+        if cfg.mlp_act == "situglu":
+            # Parameter-matched & 128-aligned gated width: 3 * D * hidden ≈ 2 * D * (4*D)
+            hidden = ((int(cfg.mlp_ratio * cfg.n_embd * 2 / 3) + 127) // 128) * 128
+            self.c_fc = _make_linear(cfg.n_embd, 2 * hidden, cfg)
+            self.c_proj = _make_linear(hidden, cfg.n_embd, cfg)
+        else:
+            hidden = cfg.mlp_ratio * cfg.n_embd
+            self.c_fc = _make_linear(cfg.n_embd, hidden, cfg)
+            self.c_proj = _make_linear(hidden, cfg.n_embd, cfg)
         self.dropout = nn.Dropout(cfg.dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.act == "relu2":
             x = fused_relu2_mlp(x, self.c_fc, self.c_proj)
+        elif self.act == "situglu":
+            gate, up = self.c_fc(x).chunk(2, dim=-1)
+            # Beam-2 SiTU-GLU: SiLU(gate) * (alpha * tanh(up / alpha)), alpha=20.0
+            x = self.c_proj(F.silu(gate) * (20.0 * torch.tanh(up * 0.05)))
         else:
             x = self.c_proj(F.gelu(self.c_fc(x), approximate="tanh"))
         x = self.dropout(x)
@@ -505,6 +515,50 @@ class MHCSublayerWrapper(nn.Module):
         return mixed + h_post.unsqueeze(-1) * y.unsqueeze(-2)
 
 
+class HyperballResidualWrapper(nn.Module):
+    """
+    Beam-2 L2 norm-pinned spherical residual (nGPT / mHC x nGPT, zero Sinkhorn iterations).
+
+    - When n_streams == 1: fast single-stream spherical update
+      x' = RMSNorm(x + step * RMSNorm(y)) with zero extra memory/einsum overhead.
+    - When n_streams > 1: maintains n parallel unit-RMS streams (B, T, n, D), rotates
+      streams via exact Cayley-orthogonal Q = (I - A)(I + A)^{-1}, steps along RMSNorm(y),
+      and retracts each stream onto the unit-RMS sphere.
+    """
+
+    def __init__(self, dim: int, n_streams: int = 4, init_step: float = 0.15):
+        super().__init__()
+        self.dim = dim
+        self.n = n_streams
+        self.w_step = nn.Parameter(torch.full((n_streams,), init_step))
+        if n_streams > 1:
+            self.w_pre = nn.Parameter(torch.zeros(n_streams))
+            self.skew_raw = nn.Parameter(torch.zeros(n_streams, n_streams))
+            self.register_buffer("eye_n", torch.eye(n_streams, dtype=torch.float32), persistent=False)
+        else:
+            self.w_pre = None
+            self.skew_raw = None
+
+    def pre_mix(self, x_streams: torch.Tensor) -> torch.Tensor:
+        if self.n == 1:
+            return x_streams
+        h_pre = F.softmax(self.w_pre.float(), dim=-1).to(x_streams.dtype)
+        return torch.einsum("n,btnd->btd", h_pre, x_streams)
+
+    def post_mix(self, x_streams: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        y_hat = F.rms_norm(y, (self.dim,))
+        if self.n == 1:
+            step = self.w_step.to(x_streams.dtype).view(1, 1, 1)
+            return F.rms_norm(x_streams + step * y_hat, (self.dim,))
+        # Exact n x n Cayley orthogonal rotation in FP32 (guaranteed ||Q||_2 = 1)
+        s = self.skew_raw.float()
+        A = 0.5 * (s - s.t())
+        Q = torch.linalg.solve(self.eye_n + A, self.eye_n - A).to(x_streams.dtype)
+        rot = torch.einsum("nm,btmd->btnd", Q, x_streams)
+        step = self.w_step.to(x_streams.dtype).view(1, 1, self.n, 1)
+        return F.rms_norm(rot + step * y_hat.unsqueeze(-2), (self.dim,))
+
+
 class Block(nn.Module):
     """One Pre-Norm Transformer block: Attention/DeltaNet mixer + MLP/MoE sub-layer with residual skips."""
 
@@ -525,6 +579,9 @@ class Block(nn.Module):
         elif cfg.resid_type == "mhc":
             self.mhc_1 = MHCSublayerWrapper(cfg.n_embd, cfg.mhc_streams, cfg.mhc_sinkhorn_iters)
             self.mhc_2 = MHCSublayerWrapper(cfg.n_embd, cfg.mhc_streams, cfg.mhc_sinkhorn_iters)
+        elif cfg.resid_type == "hyperball":
+            self.hb_1 = HyperballResidualWrapper(cfg.n_embd, cfg.mhc_streams)
+            self.hb_2 = HyperballResidualWrapper(cfg.n_embd, cfg.mhc_streams)
 
     def forward(
         self,
@@ -541,6 +598,15 @@ class Block(nn.Module):
             x_in, h_res, h_post = self.mhc_2.pre_mix(x)
             y = self.mlp(self.ln_2(x_in))
             x = self.mhc_2.post_mix(x, y, h_res, h_post)
+            return x
+        if self.resid_type == "hyperball":
+            x_in = self.hb_1.pre_mix(x)
+            y = self.attn(self.ln_1(x_in), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+            x = self.hb_1.post_mix(x, y)
+
+            x_in = self.hb_2.pre_mix(x)
+            y = self.mlp(self.ln_2(x_in))
+            x = self.hb_2.post_mix(x, y)
             return x
 
         x = x + self.attn(self.ln_1(x), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
@@ -777,6 +843,19 @@ class GPT(nn.Module):
             for block in self.blocks:
                 x_streams = block(x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
             x = x_streams.mean(dim=-2)
+        elif self.cfg.resid_type == "hyperball":
+            # Beam-2 L2 norm-pinned spherical residual (1-stream nGPT fast path or n-stream Cayley)
+            x_norm = F.rms_norm(x, (self.cfg.n_embd,))
+            if self.cfg.mhc_streams == 1:
+                x_s = x_norm
+                for block in self.blocks:
+                    x_s = block(x_s, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+                x = x_s
+            else:
+                x_streams = x_norm.unsqueeze(-2).expand(-1, -1, self.cfg.mhc_streams, -1).contiguous()
+                for block in self.blocks:
+                    x_streams = block(x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+                x = x_streams.mean(dim=-2)
         else:
             ema_start = len(self.blocks) - len(self.jepa_ema_blocks) if (self.training and self.jepa_ema_blocks is not None) else -1
             ctx_tap = (self.cfg.jepa_ctx_layer - 1) if (self.training and self.jepa_pred is not None and 1 <= self.cfg.jepa_ctx_layer < len(self.blocks)) else -1
