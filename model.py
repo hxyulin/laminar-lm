@@ -71,6 +71,8 @@ class GPTConfig:
     attnres_blocks: int = 4      # Number of depth blocks for Block AttnRes (12L / 4 = 3L/block)
     mhc_streams: int = 4         # Number of parallel residual streams for DeepSeek mHC
     mhc_sinkhorn_iters: int = 5  # Sinkhorn-Knopp iterations for doubly-stochastic H_res
+    use_branch_scale: bool = False  # Learnable per-sublayer residual scalars (pairs with MuonH uniform spheres)
+    use_logit_scale: bool = False   # Learnable final logit temperature scalar (pairs with embed_row_pin)
     use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
     mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
     use_jepa: bool = False       # Hybrid AR + LLM-JEPA latent span predictor (training only)
@@ -582,6 +584,13 @@ class Block(nn.Module):
         elif cfg.resid_type == "hyperball":
             self.hb_1 = HyperballResidualWrapper(cfg.n_embd, cfg.mhc_streams)
             self.hb_2 = HyperballResidualWrapper(cfg.n_embd, cfg.mhc_streams)
+        if cfg.use_branch_scale:
+            init_alpha = 1.0 / math.sqrt(2.0 * cfg.n_layer)
+            self.alpha_attn = nn.Parameter(torch.tensor(init_alpha, dtype=torch.float32))
+            self.alpha_mlp = nn.Parameter(torch.tensor(init_alpha, dtype=torch.float32))
+        else:
+            self.alpha_attn = None
+            self.alpha_mlp = None
 
     def forward(
         self,
@@ -609,6 +618,10 @@ class Block(nn.Module):
             x = self.hb_2.post_mix(x, y)
             return x
 
+        if self.alpha_attn is not None:
+            x = x + self.alpha_attn.to(x.dtype) * self.attn(self.ln_1(x), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+            x = x + self.alpha_mlp.to(x.dtype) * self.mlp(self.ln_2(x))
+            return x
         x = x + self.attn(self.ln_1(x), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
         x = x + self.mlp(self.ln_2(x))
         return x
@@ -638,6 +651,7 @@ class GPT(nn.Module):
         )
         self.attnres_final = BlockAttnResMixer(cfg.n_embd) if cfg.resid_type == "attnres" else None
         self.ln_f = _make_norm(cfg.n_embd, cfg)
+        self.logit_scale = nn.Parameter(torch.tensor(4.0, dtype=torch.float32)) if cfg.use_logit_scale else None
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
 
         # Optional DeepSeek-V3 Multi-Token Prediction (MTP) depth-1 auxiliary head (training only)
@@ -868,20 +882,21 @@ class GPT(nn.Module):
 
         # 3. Final normalization + vocabulary head / fused cross-entropy
         x = self.ln_f(x)
+        x_logits = (x * self.logit_scale.to(x.dtype)) if self.logit_scale is not None else x
         if targets is None:
-            logits = self.lm_head(x)
+            logits = self.lm_head(x_logits)
             return (logits, x) if return_hidden else logits
 
         if self.cfg.use_fused_ce:
             loss = fused_linear_cross_entropy(
-                x,
+                x_logits,
                 self.lm_head.weight,
                 targets,
                 reduction=reduction,
                 use_fp8=self.cfg.use_fp8 and self.training,
             )
         else:
-            logits = self.lm_head(x)
+            logits = self.lm_head(x_logits)
             loss = F.cross_entropy(
                 logits.float().view(-1, logits.size(-1)),
                 targets.view(-1),

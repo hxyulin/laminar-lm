@@ -139,9 +139,15 @@ def _muonh_step_impl(
     final_scale = step_size * (v_norm / v_norm_new.clamp_min(1e-10))
     g_f = (g * final_scale.to(g.dtype)).float()
 
-    # Exact Hyperball step: scale orthogonal update to match init_radius R0, step, retract to ||W||_F = R0
-    g_unit = g_f / g_f.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
-    w_new = stacked_params.float() - (lr_t * init_radius) * g_unit
+    # Exact Riemannian Hyperball step on sphere ||W||_F = R:
+    # 1. Project orthogonalized update onto tangent space of sphere (g_tan _|_ W)
+    # 2. Scale unit tangent vector to angular step lr_t * R and retract to ||W||_F = R
+    w_f = stacked_params.float()
+    r2 = (init_radius * init_radius).clamp_min(1e-12)
+    dot = (g_f * w_f).sum(dim=(-2, -1), keepdim=True)
+    g_tan = g_f - (dot / r2) * w_f
+    g_unit = g_tan / g_tan.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+    w_new = w_f - (lr_t * init_radius) * g_unit
     w_retract = w_new * (init_radius / w_new.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8))
     stacked_params.copy_(w_retract.to(stacked_params.dtype))
 
@@ -239,7 +245,13 @@ class MuonAdamW(torch.optim.Optimizer):
             s_shape = (num_mats, mat_shape[0], 1) if mat_shape[0] >= mat_shape[1] else (num_mats, 1, mat_shape[1])
             state["second_momentum_buffer"] = torch.zeros(s_shape, dtype=dtype, device=device)
         if hyperball and "init_radius" not in state:
-            state["init_radius"] = stacked_params.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
+            # Uniform spectral/fan-in Hyperball radius: RMS(W) = scale / sqrt(d_in) <=> ||W||_F = scale * sqrt(d_out)
+            h_scale = float(group.get("hyperball_scale", 1.0))
+            if h_scale > 0.0:
+                target_r = h_scale * (float(mat_shape[0]) ** 0.5)
+                state["init_radius"] = torch.full((num_mats, 1, 1), target_r, dtype=torch.float32, device=device)
+            else:
+                state["init_radius"] = stacked_params.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
 
         red_dim = -1 if mat_shape[0] >= mat_shape[1] else -2
 
@@ -291,6 +303,40 @@ class MuonAdamW(torch.optim.Optimizer):
                 self._step_muon(group)
 
 
+@torch.no_grad()
+def init_hyperball_weights(
+    model: torch.nn.Module,
+    *,
+    hyperball: bool = False,
+    hyperball_scale: float = 1.0,
+    embed_row_pin: bool = False,
+    embed_row_radius: float = 1.0,
+) -> None:
+    """Project initial 2D Muon weights onto ||W||_F = scale * sqrt(d_out) and/or embed rows onto r0."""
+    seen = set()
+    for name, p in model.named_parameters():
+        if not p.requires_grad or p.data_ptr() in seen:
+            continue
+        seen.add(p.data_ptr())
+        if embed_row_pin and ("wte" in name or "wpe" in name or "lm_head" in name) and p.ndim >= 2:
+            cur = p.float().norm(dim=-1, keepdim=True).clamp_min(1e-8)
+            p.mul_((embed_row_radius / cur).to(p.dtype))
+        elif (
+            hyperball
+            and hyperball_scale > 0.0
+            and p.ndim in (2, 3)
+            and min(p.shape[-2], p.shape[-1]) >= 64
+            and "wte" not in name
+            and "wpe" not in name
+            and "lm_head" not in name
+            and ".c_gate" not in name
+            and ".router" not in name
+        ):
+            target_r = hyperball_scale * (float(p.shape[-2]) ** 0.5)
+            cur = p.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+            p.mul_((target_r / cur).to(p.dtype))
+
+
 def build_muon_adamw(
     model: torch.nn.Module,
     muon_lr: float = 0.02,
@@ -301,6 +347,7 @@ def build_muon_adamw(
     betas: tuple[float, float] = (0.8, 0.95),
     use_compile: bool = True,
     hyperball: bool = False,
+    hyperball_scale: float = 1.0,
     embed_row_pin: bool = False,
 ) -> MuonAdamW:
     """Partition model parameters cleanly into shape-batched NorMuon/MuonH vs AdamW groups."""
@@ -362,6 +409,7 @@ def build_muon_adamw(
                 weight_decay=eff_wd,
                 base_wd=eff_wd,
                 hyperball=hyperball,
+                hyperball_scale=hyperball_scale,
             )
         )
     return MuonAdamW(param_groups, use_compile=use_compile)

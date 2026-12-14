@@ -26,7 +26,7 @@ from data.mix_config import DEFAULT_SEQ_LEN, STAGE1_WEIGHTS, STAGE2_WEIGHTS, VOC
 from data.tokenizer import MultiDomainTokenizer
 from eval.bpb_suite import evaluate_bpb_suite, format_bpb_report
 from ops import get_flash_attn, has_mxfp8_support, mxfp8_weight_cache
-from optim import build_muon_adamw
+from optim import build_muon_adamw, init_hyperball_weights
 from model import GPT, GPTConfig, MoEMLP
 
 SAMPLE_PROMPTS = [
@@ -57,6 +57,8 @@ class TrainConfig:
     resid_type: str = "standard"
     attnres_blocks: int = 4
     mhc_streams: int = 4
+    use_branch_scale: bool = False
+    use_logit_scale: bool = False
     use_mtp: bool = False
     mtp_weight: float = 0.3
     use_jepa: bool = False
@@ -94,8 +96,9 @@ class TrainConfig:
     muon_lr: float = 0.02              # Peak LR for 2D Transformer weights in Muon
     muon_wd: float = 0.2               # Cautious weight decay for Muon groups
     muon_momentum: float = 0.95        # Target Muon momentum (warmed 0.85 -> 0.95)
-    muon_hyperball: bool = False       # Beam-2 MuonH: pin 2D weights to init Frobenius radius
-    embed_row_pin: bool = False        # Beam-2: pin embedding/lm_head rows to init L2 norm
+    muon_hyperball: bool = False       # Beam-2 MuonH: pin 2D weights to uniform ||W||_F = scale * sqrt(d_out)
+    muon_hyperball_scale: float = 1.0  # Hyperball radius scale c (RMS(W) = c / sqrt(d_in))
+    embed_row_pin: bool = False        # Beam-2: pin embedding/lm_head rows to unit L2 norm (auto enables logit_scale)
     embed_lr: float = 0.008            # AdamW LR for tied wte / lm_head embeddings
     scalar_lr: float = 0.003           # AdamW LR for small gates (c_gate) & 1D params
     weight_decay: float = 0.1          # AdamW weight decay (pure AdamW mode)
@@ -138,6 +141,7 @@ def build_optimizer(model: GPT, cfg: TrainConfig, device: torch.device) -> torch
             betas=(0.8, cfg.beta2),
             use_compile=(cfg.compile and device.type == "cuda"),
             hyperball=cfg.muon_hyperball,
+            hyperball_scale=cfg.muon_hyperball_scale,
             embed_row_pin=cfg.embed_row_pin,
         )
 
@@ -291,6 +295,8 @@ def train(cfg: TrainConfig) -> None:
         resid_type=cfg.resid_type,
         attnres_blocks=cfg.attnres_blocks,
         mhc_streams=cfg.mhc_streams,
+        use_branch_scale=cfg.use_branch_scale,
+        use_logit_scale=(cfg.use_logit_scale or cfg.embed_row_pin),
         use_mtp=cfg.use_mtp,
         mtp_weight=cfg.mtp_weight,
         use_jepa=cfg.use_jepa,
@@ -315,6 +321,14 @@ def train(cfg: TrainConfig) -> None:
         use_fused_ce=cfg.use_fused_ce,
     )
     raw_model = GPT(model_cfg).to(device)
+    if cfg.muon_hyperball or cfg.embed_row_pin:
+        init_hyperball_weights(
+            raw_model,
+            hyperball=cfg.muon_hyperball,
+            hyperball_scale=cfg.muon_hyperball_scale,
+            embed_row_pin=cfg.embed_row_pin,
+            embed_row_radius=1.0,
+        )
     total_params = raw_model.num_parameters(non_embedding=False)
     active_params = raw_model.active_parameters(non_embedding=False)
     non_emb_params = raw_model.active_parameters(non_embedding=True)
@@ -570,7 +584,10 @@ def parse_args() -> TrainConfig:
     p.add_argument("--muon-lr", type=float, default=0.02)
     p.add_argument("--muon-wd", type=float, default=0.2)
     p.add_argument("--muon-hyperball", action="store_true", help="Beam-2 MuonH Frobenius norm-pinned 2D updates")
-    p.add_argument("--embed-row-pin", action="store_true", help="Beam-2 row-norm pinned embeddings/head")
+    p.add_argument("--muon-hyperball-scale", type=float, default=1.0, help="MuonH radius scale c (RMS=c/sqrt(d_in))")
+    p.add_argument("--embed-row-pin", action="store_true", help="Beam-2 row-norm pinned embeddings/head (+ logit_scale)")
+    p.add_argument("--branch-scale", action="store_true", help="Learnable per-sublayer residual branch scalars")
+    p.add_argument("--logit-scale", action="store_true", help="Learnable final logit temperature scalar")
     p.add_argument("--embed-lr", type=float, default=0.008)
     p.add_argument("--scalar-lr", type=float, default=0.003)
     p.add_argument("--weight-decay", type=float, default=0.1)
@@ -647,7 +664,10 @@ def parse_args() -> TrainConfig:
         muon_lr=a.muon_lr,
         muon_wd=a.muon_wd,
         muon_hyperball=a.muon_hyperball,
+        muon_hyperball_scale=a.muon_hyperball_scale,
         embed_row_pin=a.embed_row_pin,
+        use_branch_scale=a.branch_scale,
+        use_logit_scale=a.logit_scale,
         embed_lr=a.embed_lr,
         scalar_lr=a.scalar_lr,
         weight_decay=a.weight_decay,
