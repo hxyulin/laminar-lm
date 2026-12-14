@@ -108,7 +108,7 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
         register_laminar_torch_backend,
     )
     from model import GPT, GPTConfig
-    from ops import get_flash_attn, has_mxfp8_support, mxfp8_weight_cache
+    from ops import fp8_mode, get_flash_attn, mxfp8_weight_cache
 
     # Pre-warm FlashAttention before torch.compile so varlen attention runs with 0 graph breaks
     get_flash_attn()
@@ -242,8 +242,9 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
         n_layer, n_embd, n_head, n_kv_head, mb = 12, 768, 12, 4, (args.micro_batch_size if args.micro_batch_size > 0 else 16)
 
     seq_len = args.seq_len
-    use_fp8 = (not args.no_fp8) and has_mxfp8_support(device)
-    print(f"--- [2] End-to-End GPT ({args.preset}: {n_layer}L/{n_embd}d/{n_head}H/{n_kv_head}KV, mb={mb}, S={seq_len}, fp8={use_fp8}, doc_mask={not args.no_doc_mask}) ---")
+    fp8_kind = fp8_mode(device) if not args.no_fp8 else "none"
+    use_fp8 = fp8_kind != "none"
+    print(f"--- [2] End-to-End GPT ({args.preset}: {n_layer}L/{n_embd}d/{n_head}H/{n_kv_head}KV, mb={mb}, S={seq_len}, fp8={fp8_kind}, doc_mask={not args.no_doc_mask}) ---")
 
     idx = torch.randint(0, 32768, (mb, seq_len), device=device, dtype=torch.long)
     tgt = torch.randint(0, 32768, (mb, seq_len), device=device, dtype=torch.long)

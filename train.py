@@ -26,7 +26,7 @@ from data.loader import MixedTokenLoader
 from data.mix_config import DEFAULT_SEQ_LEN, STAGE1_WEIGHTS, STAGE2_WEIGHTS, VOCAB_SIZE
 from data.tokenizer import MultiDomainTokenizer
 from eval.bpb_suite import evaluate_bpb_suite, format_bpb_report
-from ops import get_flash_attn, has_mxfp8_support, mxfp8_weight_cache
+from ops import fp8_mode, get_flash_attn, mxfp8_weight_cache
 from optim import build_muon_adamw, init_hyperball_weights
 from model import GPT, GPTConfig, MoEMLP
 
@@ -118,13 +118,13 @@ class TrainConfig:
     laminar_ce: bool = False           # Use Laminar 2-pass online Cross-Entropy kernel
     laminar_fa2: bool = False          # Use Laminar Tensor Core FA2 Fwd+Bwd (non-varlen causal)
     laminar_rmsnorm: bool = False      # Use Laminar register-cached RMSNorm Fwd+Bwd
-    use_fp8: bool = True               # Blackwell 1x32 MXFP8 (auto-disabled if unsupported)
+    use_fp8: bool = True               # Blackwell MXFP8 or Ada/Hopper TensorWise FP8 (auto-disabled if unsupported)
     use_fused_ce: bool = True          # Chunked in-place Triton CE (avoids 4.3 GB logits spike)
     log_every: int = 10
     run_name: str = "gpt2_v0_baseline"
     out_dir: str = "runs"
     skip_eval: bool = False
-    gpu_peak_tflops: float = 419.0     # RTX 5090 BF16 Tensor Core peak (419 TFLOP/s)
+    gpu_peak_tflops: float = 0.0       # 0 = auto-detect BF16 TC peak (5090=419, 4090=165.2, H100=989)
     wandb: bool = True
     wandb_project: str = "autoresearch-v2"
     wandb_host: str = os.environ.get("WANDB_BASE_URL", "")
@@ -271,6 +271,27 @@ def generate_samples(model: GPT, device: torch.device, max_new_tokens: int = 80)
     return samples
 
 
+def detect_gpu_peak_tflops(device: torch.device) -> float:
+    """Return dense BF16 Tensor Core peak TFLOP/s (FP32 accum) for MFU reporting."""
+    if device.type != "cuda":
+        return 0.0
+    name = torch.cuda.get_device_name(device).upper()
+    if "5090" in name:
+        return 419.0
+    if "4090" in name:
+        return 165.2
+    if "H100" in name or "H200" in name:
+        return 989.0
+    if "B200" in name or "B100" in name:
+        return 2250.0
+    if "A100" in name:
+        return 312.0
+    if "L40" in name or "6000 ADA" in name:
+        return 362.0
+    cap = torch.cuda.get_device_capability(device)
+    return 419.0 if cap[0] >= 12 else 165.2
+
+
 def train(cfg: TrainConfig) -> None:
     torch.manual_seed(cfg.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -278,9 +299,12 @@ def train(cfg: TrainConfig) -> None:
     if use_cuda:
         torch.cuda.manual_seed_all(cfg.seed)
         torch.set_float32_matmul_precision("high")  # Enable TF32 for any fp32 matmuls
+    if cfg.gpu_peak_tflops <= 0.0:
+        cfg.gpu_peak_tflops = detect_gpu_peak_tflops(device) if use_cuda else 1.0
 
     # 1. Build model
-    fp8_active = bool(cfg.use_fp8 and use_cuda and has_mxfp8_support(device))
+    fp8_kind = fp8_mode(device) if (cfg.use_fp8 and use_cuda) else "none"
+    fp8_active = fp8_kind != "none"
     model_cfg = GPTConfig(
         vocab_size=VOCAB_SIZE,
         seq_len=cfg.seq_len,
@@ -353,10 +377,15 @@ def train(cfg: TrainConfig) -> None:
     )
     grad_accum_steps = cfg.total_batch_tokens // tokens_per_micro
 
+    prec_label = (
+        "MXFP8 (1x32 E8M0)"
+        if fp8_kind == "mxfp8"
+        else ("Ada FP8 (E4M3FN TensorWise)" if fp8_kind == "ada_fp8" else "BF16")
+    )
     print(f"=== Run: {cfg.run_name} ===")
-    print(f"Device      : {device}" + (f" ({torch.cuda.get_device_name(0)})" if use_cuda else ""))
+    print(f"Device      : {device}" + (f" ({torch.cuda.get_device_name(0)}, {cfg.gpu_peak_tflops:.1f} TF BF16)" if use_cuda else ""))
     print(f"Model       : {cfg.n_layer}L / {cfg.n_embd}d / {cfg.n_head}H | seq_len={cfg.seq_len} | vocab={VOCAB_SIZE}")
-    print(f"Precision   : {'MXFP8 (1x32 E8M0)' if fp8_active else 'BF16'} | fused_ce={cfg.use_fused_ce} | backend={cfg.backend}")
+    print(f"Precision   : {prec_label} | fused_ce={cfg.use_fused_ce} | backend={cfg.backend}")
     print(f"Params      : {total_params / 1e6:.2f}M total / {active_params / 1e6:.2f}M active ({non_emb_params / 1e6:.2f}M active non-emb) | {flops_per_token/1e6:.1f} MFLOP/tok")
     print(f"Batch       : micro={cfg.micro_batch_size} x accum={grad_accum_steps} = {cfg.total_batch_tokens:,} tok/step")
 
@@ -644,6 +673,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--moe-first-layer", type=int, default=2)
     p.add_argument("--moe-bias-lr", type=float, default=0.001)
     p.add_argument("--no-fp8", action="store_true")
+    p.add_argument("--gpu-peak-tflops", type=float, default=0.0)
     p.add_argument("--no-fused-ce", action="store_true")
     p.add_argument("--skip-eval", action="store_true")
     p.add_argument("--no-wandb", action="store_true")
@@ -719,6 +749,7 @@ def parse_args() -> TrainConfig:
         moe_first_layer=a.moe_first_layer,
         moe_bias_lr=a.moe_bias_lr,
         use_fp8=not a.no_fp8,
+        gpu_peak_tflops=a.gpu_peak_tflops,
         use_fused_ce=not a.no_fused_ce,
         skip_eval=a.skip_eval,
         wandb=not a.no_wandb,

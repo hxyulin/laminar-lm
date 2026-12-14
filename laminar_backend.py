@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -93,8 +94,25 @@ def _candidate_laminar_roots(explicit: str | None = None) -> list[Path]:
     return cands
 
 
+def _ensure_nvcc_on_path() -> None:
+    """Prepend known pixi/CUDA nvcc bin dirs to PATH if nvcc is not already discoverable."""
+    if shutil.which("nvcc") is not None:
+        return
+    home = Path.home()
+    candidates = [
+        home / "dev" / "inkling-engine" / ".pixi" / "envs" / "default" / "bin",
+        home / "siphon-engine" / ".pixi" / "envs" / "default" / "bin",
+        Path("/usr/local/cuda/bin"),
+    ]
+    for bindir in candidates:
+        if (bindir / "nvcc").is_file():
+            os.environ["PATH"] = f"{bindir}:{os.environ.get('PATH', '')}"
+            return
+
+
 def import_laminar(laminar_root: str | None = None):
     """Import `laminar`, adding `LAMINAR_ROOT/python` or local checkout paths if needed."""
+    _ensure_nvcc_on_path()
     try:
         import laminar  # type: ignore
 

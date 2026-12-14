@@ -27,16 +27,18 @@ import torch.nn.functional as F
 
 _WEIGHT_CACHE_ACTIVE: bool = False
 _WEIGHT_CACHE: dict[int, tuple[int, tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_ADA_WEIGHT_CACHE: dict[int, tuple[int, tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
 def clear_mxfp8_weight_cache() -> None:
-    """Release all cached quantized MXFP8 weights."""
+    """Release all cached quantized FP8 weights (Blackwell MXFP8 & Ada FP8)."""
     _WEIGHT_CACHE.clear()
+    _ADA_WEIGHT_CACHE.clear()
 
 
 @contextmanager
 def mxfp8_weight_cache(enabled: bool = True):
-    """Cache MXFP8 dual-quantized weights across gradient accumulation micro-batches."""
+    """Cache FP8 dual-quantized weights across gradient accumulation micro-batches."""
     global _WEIGHT_CACHE_ACTIVE
     if not enabled:
         yield
@@ -49,6 +51,7 @@ def mxfp8_weight_cache(enabled: bool = True):
         _WEIGHT_CACHE_ACTIVE = prev
         if not prev:
             _WEIGHT_CACHE.clear()
+            _ADA_WEIGHT_CACHE.clear()
 
 try:
     import triton
@@ -463,6 +466,249 @@ try:
         )
 
     # ------------------------------------------------------------------
+    # 1b. Ada/Hopper (sm_89 / sm_90) Dynamic TensorWise FP8 Triton Kernels
+    # ------------------------------------------------------------------
+
+    @triton.jit
+    def _ada_fp8_dual_64x64_kernel(
+        x_ptr,
+        scale_ptr,
+        q_ptr,
+        qt_ptr,
+        M,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_qm,
+        stride_qk,
+        stride_qtk,
+        stride_qtm,
+    ):
+        """Quantize X and X^T into E4M3FN using a scalar GPU scale in one HBM read."""
+        pid_m64 = tl.program_id(0)
+        pid_k64 = tl.program_id(1)
+        rm = pid_m64 * 64 + tl.arange(0, 64)
+        rk = pid_k64 * 64 + tl.arange(0, 64)
+        mask = (rm[:, None] < M) & (rk[None, :] < K)
+
+        inv_scale = 1.0 / tl.load(scale_ptr)
+        x = tl.load(x_ptr + rm[:, None] * stride_xm + rk[None, :] * stride_xk, mask=mask, other=0.0).to(tl.float32)
+        scaled_bf = tl.clamp(x * inv_scale, -448.0, 448.0).to(tl.bfloat16)
+        q = scaled_bf.to(tl.float32).to(tl.float8e4nv)
+        tl.store(q_ptr + rm[:, None] * stride_qm + rk[None, :] * stride_qk, q, mask=mask)
+
+        sct = tl.trans(scaled_bf)
+        qt = tl.clamp(sct.to(tl.float32), -448.0, 448.0).to(tl.float8e4nv)
+        mask_t = (rk[:, None] < K) & (rm[None, :] < M)
+        tl.store(qt_ptr + rk[:, None] * stride_qtk + rm[None, :] * stride_qtm, qt, mask=mask_t)
+
+    @triton.jit
+    def _ada_fp8_relu2_dual_64x64_kernel(
+        x_ptr,
+        scale_ptr,
+        q_ptr,
+        qt_ptr,
+        M,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_qm,
+        stride_qk,
+        stride_qtk,
+        stride_qtm,
+    ):
+        """Fused ReLU^2 + Ada E4M3FN dual-quant (X and X^T) in one HBM read."""
+        pid_m64 = tl.program_id(0)
+        pid_k64 = tl.program_id(1)
+        rm = pid_m64 * 64 + tl.arange(0, 64)
+        rk = pid_k64 * 64 + tl.arange(0, 64)
+        mask = (rm[:, None] < M) & (rk[None, :] < K)
+
+        inv_scale = 1.0 / tl.load(scale_ptr)
+        h = tl.load(x_ptr + rm[:, None] * stride_xm + rk[None, :] * stride_xk, mask=mask, other=0.0).to(tl.float32)
+        r = tl.maximum(h, 0.0)
+        a = r * r
+        scaled_bf = tl.clamp(a * inv_scale, -448.0, 448.0).to(tl.bfloat16)
+        q = scaled_bf.to(tl.float32).to(tl.float8e4nv)
+        tl.store(q_ptr + rm[:, None] * stride_qm + rk[None, :] * stride_qk, q, mask=mask)
+
+        sct = tl.trans(scaled_bf)
+        qt = tl.clamp(sct.to(tl.float32), -448.0, 448.0).to(tl.float8e4nv)
+        mask_t = (rk[:, None] < K) & (rm[None, :] < M)
+        tl.store(qt_ptr + rk[:, None] * stride_qtk + rm[None, :] * stride_qtm, qt, mask=mask_t)
+
+    @triton.jit
+    def _ada_fp8_relu2_bwd_amax_64x64_kernel(
+        dact_ptr,
+        h_ptr,
+        amax_i32_ptr,
+        M,
+        K,
+        stride_dm,
+        stride_dk,
+        stride_hm,
+        stride_hk,
+    ):
+        """Compute exact scalar amax(|d_act * 2 * relu(h)|) without materializing [M, K]."""
+        pid_m64 = tl.program_id(0)
+        pid_k64 = tl.program_id(1)
+        rm = pid_m64 * 64 + tl.arange(0, 64)
+        rk = pid_k64 * 64 + tl.arange(0, 64)
+        mask = (rm[:, None] < M) & (rk[None, :] < K)
+
+        dact = tl.load(dact_ptr + rm[:, None] * stride_dm + rk[None, :] * stride_dk, mask=mask, other=0.0).to(tl.float32)
+        h = tl.load(h_ptr + rm[:, None] * stride_hm + rk[None, :] * stride_hk, mask=mask, other=0.0).to(tl.float32)
+        dh = dact * (2.0 * tl.maximum(h, 0.0))
+        tile_amax = tl.max(tl.where(mask, tl.abs(dh), 0.0))
+        # Non-negative IEEE-754 float32 bit patterns are monotonically ordered as int32
+        tl.atomic_max(amax_i32_ptr, tile_amax.to(tl.int32, bitcast=True))
+
+    @triton.jit
+    def _ada_fp8_relu2_bwd_dual_64x64_kernel(
+        dact_ptr,
+        h_ptr,
+        scale_ptr,
+        q_ptr,
+        qt_ptr,
+        M,
+        K,
+        stride_dm,
+        stride_dk,
+        stride_hm,
+        stride_hk,
+        stride_qm,
+        stride_qk,
+        stride_qtk,
+        stride_qtm,
+    ):
+        """Fused ReLU^2 backward (d_act * 2 * relu(h)) + Ada E4M3FN dual-quant (dH and dH^T)."""
+        pid_m64 = tl.program_id(0)
+        pid_k64 = tl.program_id(1)
+        rm = pid_m64 * 64 + tl.arange(0, 64)
+        rk = pid_k64 * 64 + tl.arange(0, 64)
+        mask = (rm[:, None] < M) & (rk[None, :] < K)
+
+        inv_scale = 1.0 / tl.load(scale_ptr)
+        dact = tl.load(dact_ptr + rm[:, None] * stride_dm + rk[None, :] * stride_dk, mask=mask, other=0.0).to(tl.float32)
+        h = tl.load(h_ptr + rm[:, None] * stride_hm + rk[None, :] * stride_hk, mask=mask, other=0.0).to(tl.float32)
+        dh = dact * (2.0 * tl.maximum(h, 0.0))
+        scaled_bf = tl.clamp(dh * inv_scale, -448.0, 448.0).to(tl.bfloat16)
+        q = scaled_bf.to(tl.float32).to(tl.float8e4nv)
+        tl.store(q_ptr + rm[:, None] * stride_qm + rk[None, :] * stride_qk, q, mask=mask)
+
+        sct = tl.trans(scaled_bf)
+        qt = tl.clamp(sct.to(tl.float32), -448.0, 448.0).to(tl.float8e4nv)
+        mask_t = (rk[:, None] < K) & (rm[None, :] < M)
+        tl.store(qt_ptr + rk[:, None] * stride_qtk + rm[None, :] * stride_qtm, qt, mask=mask_t)
+
+    @torch.library.custom_op("autoresearch::ada_fp8_dual_quant", mutates_args=())
+    def _triton_ada_fp8_dual_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        M, K = x.shape
+        scale = (x.abs().amax().to(torch.float32).clamp(min=1e-12) * (1.0 / 448.0)).reshape(1)
+        q = torch.empty((M, K), device=x.device, dtype=torch.float8_e4m3fn)
+        qt = torch.empty((K, M), device=x.device, dtype=torch.float8_e4m3fn)
+        _ada_fp8_dual_64x64_kernel[((M + 63) // 64, (K + 63) // 64)](
+            x, scale, q, qt, M, K,
+            x.stride(0), x.stride(1), q.stride(0), q.stride(1), qt.stride(0), qt.stride(1),
+            num_warps=4,
+        )
+        return q, scale, qt
+
+    @_triton_ada_fp8_dual_quant.register_fake
+    def _(x: torch.Tensor):
+        M, K = x.shape
+        return (
+            torch.empty((M, K), device=x.device, dtype=torch.float8_e4m3fn),
+            torch.empty((1,), device=x.device, dtype=torch.float32),
+            torch.empty((K, M), device=x.device, dtype=torch.float8_e4m3fn),
+        )
+
+    @torch.library.custom_op("autoresearch::ada_fp8_dual_quant_weight", mutates_args=())
+    def _triton_ada_fp8_dual_quant_weight(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if _WEIGHT_CACHE_ACTIVE:
+            key = w.data_ptr()
+            cached = _ADA_WEIGHT_CACHE.get(key)
+            if cached is not None and cached[0] == w._version and cached[1] == tuple(w.shape):
+                return cached[2], cached[3], cached[4]
+        M, K = w.shape
+        scale = (w.abs().amax().to(torch.float32).clamp(min=1e-12) * (1.0 / 448.0)).reshape(1)
+        q = torch.empty((M, K), device=w.device, dtype=torch.float8_e4m3fn)
+        qt = torch.empty((K, M), device=w.device, dtype=torch.float8_e4m3fn)
+        _ada_fp8_dual_64x64_kernel[((M + 63) // 64, (K + 63) // 64)](
+            w, scale, q, qt, M, K,
+            w.stride(0), w.stride(1), q.stride(0), q.stride(1), qt.stride(0), qt.stride(1),
+            num_warps=4,
+        )
+        if _WEIGHT_CACHE_ACTIVE:
+            _ADA_WEIGHT_CACHE[w.data_ptr()] = (w._version, tuple(w.shape), q, scale, qt)
+        return q, scale, qt
+
+    @_triton_ada_fp8_dual_quant_weight.register_fake
+    def _(w: torch.Tensor):
+        M, K = w.shape
+        return (
+            torch.empty((M, K), device=w.device, dtype=torch.float8_e4m3fn),
+            torch.empty((1,), device=w.device, dtype=torch.float32),
+            torch.empty((K, M), device=w.device, dtype=torch.float8_e4m3fn),
+        )
+
+    @torch.library.custom_op("autoresearch::ada_fp8_relu2_dual_quant", mutates_args=())
+    def _triton_ada_fp8_relu2_dual_quant(h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        M, K = h.shape
+        # Exact amax(relu(h)^2) = max(h, 0).amax()^2 without materializing [M, K]
+        amax_pos = h.amax().to(torch.float32).clamp(min=0.0)
+        scale = ((amax_pos * amax_pos).clamp(min=1e-12) * (1.0 / 448.0)).reshape(1)
+        q = torch.empty((M, K), device=h.device, dtype=torch.float8_e4m3fn)
+        qt = torch.empty((K, M), device=h.device, dtype=torch.float8_e4m3fn)
+        _ada_fp8_relu2_dual_64x64_kernel[((M + 63) // 64, (K + 63) // 64)](
+            h, scale, q, qt, M, K,
+            h.stride(0), h.stride(1), q.stride(0), q.stride(1), qt.stride(0), qt.stride(1),
+            num_warps=4,
+        )
+        return q, scale, qt
+
+    @_triton_ada_fp8_relu2_dual_quant.register_fake
+    def _(h: torch.Tensor):
+        M, K = h.shape
+        return (
+            torch.empty((M, K), device=h.device, dtype=torch.float8_e4m3fn),
+            torch.empty((1,), device=h.device, dtype=torch.float32),
+            torch.empty((K, M), device=h.device, dtype=torch.float8_e4m3fn),
+        )
+
+    @torch.library.custom_op("autoresearch::ada_fp8_relu2_bwd_dual_quant", mutates_args=())
+    def _triton_ada_fp8_relu2_bwd_dual_quant(
+        d_act: torch.Tensor, h: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        M, K = d_act.shape
+        grid = ((M + 63) // 64, (K + 63) // 64)
+        amax_i32 = torch.zeros((1,), device=d_act.device, dtype=torch.int32)
+        _ada_fp8_relu2_bwd_amax_64x64_kernel[grid](
+            d_act, h, amax_i32, M, K,
+            d_act.stride(0), d_act.stride(1), h.stride(0), h.stride(1),
+            num_warps=4,
+        )
+        scale = (amax_i32.view(torch.float32).clamp(min=1e-12) * (1.0 / 448.0)).reshape(1)
+        q = torch.empty((M, K), device=d_act.device, dtype=torch.float8_e4m3fn)
+        qt = torch.empty((K, M), device=d_act.device, dtype=torch.float8_e4m3fn)
+        _ada_fp8_relu2_bwd_dual_64x64_kernel[grid](
+            d_act, h, scale, q, qt, M, K,
+            d_act.stride(0), d_act.stride(1), h.stride(0), h.stride(1),
+            q.stride(0), q.stride(1), qt.stride(0), qt.stride(1),
+            num_warps=4,
+        )
+        return q, scale, qt
+
+    @_triton_ada_fp8_relu2_bwd_dual_quant.register_fake
+    def _(d_act: torch.Tensor, h: torch.Tensor):
+        M, K = d_act.shape
+        return (
+            torch.empty((M, K), device=d_act.device, dtype=torch.float8_e4m3fn),
+            torch.empty((1,), device=d_act.device, dtype=torch.float32),
+            torch.empty((K, M), device=d_act.device, dtype=torch.float8_e4m3fn),
+        )
+
+    # ------------------------------------------------------------------
     # 2. In-Place Fused Triton Cross-Entropy (Exact FP32 Online Softmax)
     # ------------------------------------------------------------------
 
@@ -526,15 +772,42 @@ except Exception:
     HAS_TRITON = False
 
 
-def has_mxfp8_support(device: torch.device | str = "cuda") -> bool:
+_FP8_MODE_CACHE: dict[int, str] = {}
+_DEFAULT_FP8_MODE: str | None = None
+
+
+def fp8_mode(device: torch.device | str = "cuda") -> str:
+    """Return active hardware FP8 path: 'mxfp8' (Blackwell sm_100+), 'ada_fp8' (sm_89/sm_90), or 'none'."""
+    global _DEFAULT_FP8_MODE
     if not HAS_TRITON or not torch.cuda.is_available():
-        return False
-    major, _ = torch.cuda.get_device_capability(device)
-    return major >= 10  # Blackwell (sm_100 / sm_120)
+        return "none"
+    dev = torch.device(device) if isinstance(device, str) else device
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    cached = _FP8_MODE_CACHE.get(idx)
+    if cached is None:
+        major, minor = torch.cuda.get_device_capability(idx)
+        if major >= 10:
+            cached = "mxfp8"  # Blackwell (sm_100 / sm_120) 1x32 E8M0 blockwise
+        elif (major, minor) >= (8, 9):
+            cached = "ada_fp8"  # Ada / Hopper (sm_89 / sm_90) TensorWise E4M3FN
+        else:
+            cached = "none"
+        _FP8_MODE_CACHE[idx] = cached
+    if _DEFAULT_FP8_MODE is None:
+        _DEFAULT_FP8_MODE = cached
+    return cached
+
+
+def has_mxfp8_support(device: torch.device | str = "cuda") -> bool:
+    return fp8_mode(device) == "mxfp8"
+
+
+def has_fp8_support(device: torch.device | str = "cuda") -> bool:
+    return fp8_mode(device) != "none"
 
 
 # ----------------------------------------------------------------------
-# MXFP8Linear: Drop-in nn.Linear for Blackwell 1x32 E8M0 Tensor Cores
+# MXFP8Linear: Drop-in nn.Linear for Blackwell MXFP8 & Ada/Hopper FP8
 # ----------------------------------------------------------------------
 
 class _MXFP8LinearFn(torch.autograd.Function):
@@ -570,20 +843,61 @@ class _MXFP8LinearFn(torch.autograd.Function):
         return dx.view(ctx.x_shape).to(ctx.x_dtype), dw.to(ctx.w_dtype)
 
 
+class _AdaFP8LinearFn(torch.autograd.Function):
+    """Ada/Hopper (sm_89/sm_90) TensorWise E4M3FN Linear: fast-accum fwd (660 TF), FP32-accum bwd (330 TF)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w: torch.Tensor):
+        x_2d = x.reshape(-1, x.shape[-1])
+        if x_2d.dtype != torch.bfloat16:
+            x_2d = x_2d.to(torch.bfloat16)
+        x8, sx, xt8 = _triton_ada_fp8_dual_quant(x_2d)
+        w8, sw, wt8 = _triton_ada_fp8_dual_quant_weight(w)
+        y = torch._scaled_mm(
+            x8, w8.t(), scale_a=sx, scale_b=sw, out_dtype=torch.bfloat16, use_fast_accum=True,
+        )
+        ctx.save_for_backward(xt8, sx, wt8, sw)
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.w_dtype = w.dtype
+        return y.view(*x.shape[:-1], w.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        xt8, sx, wt8, sw = ctx.saved_tensors
+        dy_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        if dy_2d.dtype != torch.bfloat16:
+            dy_2d = dy_2d.to(torch.bfloat16)
+        dy8, sdy, dyt8 = _triton_ada_fp8_dual_quant(dy_2d)
+        dx = torch._scaled_mm(
+            dy8, wt8.t(), scale_a=sdy, scale_b=sw, out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        dw = torch._scaled_mm(
+            dyt8, xt8.t(), scale_a=sdy, scale_b=sx, out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        return dx.view(ctx.x_shape).to(ctx.x_dtype), dw.to(ctx.w_dtype)
+
+
 class MXFP8Linear(nn.Linear):
-    """Drop-in nn.Linear that uses Blackwell MXFP8 during CUDA training when shapes align."""
+    """Drop-in nn.Linear that uses Blackwell MXFP8 or Ada/Hopper FP8 during CUDA training."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if (
-            self.training
-            and HAS_TRITON
-            and x.is_cuda
-            and self.bias is None
-            and self.in_features % 128 == 0
-            and self.out_features % 128 == 0
-            and (x.numel() // x.shape[-1]) % 128 == 0
-        ):
-            return _MXFP8LinearFn.apply(x, self.weight)
+        if self.training and HAS_TRITON and x.is_cuda and self.bias is None:
+            mode = _DEFAULT_FP8_MODE or fp8_mode(x.device)
+            if (
+                mode == "mxfp8"
+                and self.in_features % 128 == 0
+                and self.out_features % 128 == 0
+                and (x.numel() // x.shape[-1]) % 128 == 0
+            ):
+                return _MXFP8LinearFn.apply(x, self.weight)
+            if (
+                mode == "ada_fp8"
+                and self.in_features % 16 == 0
+                and self.out_features % 16 == 0
+                and (x.numel() // x.shape[-1]) % 16 == 0
+            ):
+                return _AdaFP8LinearFn.apply(x, self.weight)
         return F.linear(x, self.weight, self.bias)
 
 
@@ -678,24 +992,104 @@ class _FusedReLU2MLPMXFP8Fn(torch.autograd.Function):
         return dx.view(ctx.x_shape).to(ctx.x_dtype), dw1.to(ctx.w1_dtype), dw2.to(ctx.w2_dtype)
 
 
+class _FusedReLU2AdaFP8LinearFn(torch.autograd.Function):
+    """Fused ReLU^2(h) @ W^T in Ada/Hopper TensorWise E4M3FN."""
+
+    @staticmethod
+    def forward(ctx, h: torch.Tensor, w: torch.Tensor):
+        h_2d = h.reshape(-1, h.shape[-1])
+        if h_2d.dtype != torch.bfloat16:
+            h_2d = h_2d.to(torch.bfloat16)
+        act8, sact, actt8 = _triton_ada_fp8_relu2_dual_quant(h_2d)
+        w8, sw, wt8 = _triton_ada_fp8_dual_quant_weight(w)
+        y = torch._scaled_mm(
+            act8, w8.t(), scale_a=sact, scale_b=sw, out_dtype=torch.bfloat16, use_fast_accum=True,
+        )
+        ctx.save_for_backward(h_2d, actt8, sact, wt8, sw)
+        ctx.h_shape = h.shape
+        ctx.h_dtype = h.dtype
+        ctx.w_dtype = w.dtype
+        return y.view(*h.shape[:-1], w.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        h_2d, actt8, sact, wt8, sw = ctx.saved_tensors
+        dy_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        if dy_2d.dtype != torch.bfloat16:
+            dy_2d = dy_2d.to(torch.bfloat16)
+        dy8, sdy, dyt8 = _triton_ada_fp8_dual_quant(dy_2d)
+        d_act = torch._scaled_mm(
+            dy8, wt8.t(), scale_a=sdy, scale_b=sw, out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        dw = torch._scaled_mm(
+            dyt8, actt8.t(), scale_a=sdy, scale_b=sact, out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        dh = d_act * (2.0 * F.relu(h_2d))
+        return dh.view(ctx.h_shape).to(ctx.h_dtype), dw.to(ctx.w_dtype)
+
+
+class _FusedReLU2MLPAdaFP8Fn(torch.autograd.Function):
+    """Full 2-layer ReLU^2 MLP (c_fc -> ReLU^2 -> c_proj) in Ada/Hopper TensorWise E4M3FN."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor):
+        x_2d = x.reshape(-1, x.shape[-1])
+        if x_2d.dtype != torch.bfloat16:
+            x_2d = x_2d.to(torch.bfloat16)
+        x8, sx, xt8 = _triton_ada_fp8_dual_quant(x_2d)
+        w1_8, sw1, w1t_8 = _triton_ada_fp8_dual_quant_weight(w1)
+        h = torch._scaled_mm(
+            x8, w1_8.t(), scale_a=sx, scale_b=sw1, out_dtype=torch.bfloat16, use_fast_accum=True,
+        )
+        a8, sa, at8 = _triton_ada_fp8_relu2_dual_quant(h)
+        w2_8, sw2, w2t_8 = _triton_ada_fp8_dual_quant_weight(w2)
+        y = torch._scaled_mm(
+            a8, w2_8.t(), scale_a=sa, scale_b=sw2, out_dtype=torch.bfloat16, use_fast_accum=True,
+        )
+        ctx.save_for_backward(h, xt8, sx, at8, sa, w1t_8, sw1, w2t_8, sw2)
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.w1_dtype = w1.dtype
+        ctx.w2_dtype = w2.dtype
+        return y.view(*x.shape[:-1], w2.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        h, xt8, sx, at8, sa, w1t_8, sw1, w2t_8, sw2 = ctx.saved_tensors
+        dy_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        if dy_2d.dtype != torch.bfloat16:
+            dy_2d = dy_2d.to(torch.bfloat16)
+        dy8, sdy, dyt8 = _triton_ada_fp8_dual_quant(dy_2d)
+        d_act = torch._scaled_mm(
+            dy8, w2t_8.t(), scale_a=sdy, scale_b=sw2, out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        dw2 = torch._scaled_mm(
+            dyt8, at8.t(), scale_a=sdy, scale_b=sa, out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        dh8, sdh, dht8 = _triton_ada_fp8_relu2_bwd_dual_quant(d_act, h)
+        dx = torch._scaled_mm(
+            dh8, w1t_8.t(), scale_a=sdh, scale_b=sw1, out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        dw1 = torch._scaled_mm(
+            dht8, xt8.t(), scale_a=sdh, scale_b=sx, out_dtype=torch.bfloat16, use_fast_accum=False,
+        )
+        return dx.view(ctx.x_shape).to(ctx.x_dtype), dw1.to(ctx.w1_dtype), dw2.to(ctx.w2_dtype)
+
+
 def fused_relu2_linear(h: torch.Tensor, proj: nn.Linear) -> torch.Tensor:
-    """Apply ReLU^2(h) followed by proj, using fused Triton MXFP8 when training on Blackwell."""
-    if (
-        proj.training
-        and isinstance(proj, MXFP8Linear)
-        and HAS_TRITON
-        and h.is_cuda
-        and proj.bias is None
-        and proj.in_features % 128 == 0
-        and proj.out_features % 128 == 0
-        and (h.numel() // h.shape[-1]) % 128 == 0
-    ):
-        return _FusedReLU2MXFP8LinearFn.apply(h, proj.weight)
+    """Apply ReLU^2(h) followed by proj, using fused Triton MXFP8 (Blackwell) or Ada FP8."""
+    if proj.training and isinstance(proj, MXFP8Linear) and HAS_TRITON and h.is_cuda and proj.bias is None:
+        mode = _DEFAULT_FP8_MODE or fp8_mode(h.device)
+        m_dim = h.numel() // h.shape[-1]
+        if mode == "mxfp8" and proj.in_features % 128 == 0 and proj.out_features % 128 == 0 and m_dim % 128 == 0:
+            return _FusedReLU2MXFP8LinearFn.apply(h, proj.weight)
+        if mode == "ada_fp8" and proj.in_features % 16 == 0 and proj.out_features % 16 == 0 and m_dim % 16 == 0:
+            return _FusedReLU2AdaFP8LinearFn.apply(h, proj.weight)
     return proj(F.relu(h).square())
 
 
 def fused_relu2_mlp(x: torch.Tensor, fc: nn.Linear, proj: nn.Linear) -> torch.Tensor:
-    """Apply full 2-layer ReLU^2 MLP (fc -> ReLU^2 -> proj) with fused fwd+bwd MXFP8 dual-quant."""
+    """Apply full 2-layer ReLU^2 MLP (fc -> ReLU^2 -> proj) with fused fwd+bwd FP8 dual-quant."""
     if (
         fc.training
         and proj.training
@@ -705,12 +1099,25 @@ def fused_relu2_mlp(x: torch.Tensor, fc: nn.Linear, proj: nn.Linear) -> torch.Te
         and x.is_cuda
         and fc.bias is None
         and proj.bias is None
-        and fc.in_features % 128 == 0
-        and fc.out_features % 128 == 0
-        and proj.out_features % 128 == 0
-        and (x.numel() // x.shape[-1]) % 128 == 0
     ):
-        return _FusedReLU2MLPMXFP8Fn.apply(x, fc.weight, proj.weight)
+        mode = _DEFAULT_FP8_MODE or fp8_mode(x.device)
+        m_dim = x.numel() // x.shape[-1]
+        if (
+            mode == "mxfp8"
+            and fc.in_features % 128 == 0
+            and fc.out_features % 128 == 0
+            and proj.out_features % 128 == 0
+            and m_dim % 128 == 0
+        ):
+            return _FusedReLU2MLPMXFP8Fn.apply(x, fc.weight, proj.weight)
+        if (
+            mode == "ada_fp8"
+            and fc.in_features % 16 == 0
+            and fc.out_features % 16 == 0
+            and proj.out_features % 16 == 0
+            and m_dim % 16 == 0
+        ):
+            return _FusedReLU2MLPAdaFP8Fn.apply(x, fc.weight, proj.weight)
     return fused_relu2_linear(fc(x), proj)
 
 
@@ -743,6 +1150,7 @@ class _ChunkedFusedLinearCEFn(torch.autograd.Function):
             use_fp8
             and HAS_TRITON
             and x_2d.is_cuda
+            and has_mxfp8_support(x_2d.device)
             and D % 128 == 0
             and V % 128 == 0
             and chunk_size % 128 == 0
