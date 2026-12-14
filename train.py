@@ -60,6 +60,8 @@ class TrainConfig:
     mhc_streams: int = 4
     use_branch_scale: bool = False
     use_logit_scale: bool = False
+    use_value_residual: bool = False
+    use_x0_skip: bool = False
     use_mtp: bool = False
     mtp_weight: float = 0.3
     use_jepa: bool = False
@@ -80,6 +82,7 @@ class TrainConfig:
     moe_expert_dim: int = 1024
     moe_shared_dim: int = 1024
     moe_first_layer: int = 2
+    moe_layers: str = ""
     moe_bias_lr: float = 0.001
 
     # Batching
@@ -121,6 +124,8 @@ class TrainConfig:
     use_fp8: bool = True               # Blackwell MXFP8 or Ada/Hopper TensorWise FP8 (auto-disabled if unsupported)
     use_fused_ce: bool = True          # Chunked in-place Triton CE (avoids 4.3 GB logits spike)
     log_every: int = 10
+    save_every_s: float = 0.0          # Periodic checkpoint interval in train seconds (0 = end only)
+    eval_every_s: float = 0.0          # Periodic mid-run BPB eval interval in train seconds (0 = end only)
     run_name: str = "gpt2_v0_baseline"
     out_dir: str = "runs"
     skip_eval: bool = False
@@ -327,6 +332,8 @@ def train(cfg: TrainConfig) -> None:
         mhc_streams=cfg.mhc_streams,
         use_branch_scale=cfg.use_branch_scale,
         use_logit_scale=(cfg.use_logit_scale or cfg.embed_row_pin),
+        use_value_residual=cfg.use_value_residual,
+        use_x0_skip=cfg.use_x0_skip,
         use_mtp=cfg.use_mtp,
         mtp_weight=cfg.mtp_weight,
         use_jepa=cfg.use_jepa,
@@ -347,6 +354,7 @@ def train(cfg: TrainConfig) -> None:
         moe_expert_dim=cfg.moe_expert_dim,
         moe_shared_dim=cfg.moe_shared_dim,
         moe_first_layer=cfg.moe_first_layer,
+        moe_layers=cfg.moe_layers,
         use_fp8=fp8_active,
         use_fused_ce=cfg.use_fused_ce,
     )
@@ -440,11 +448,15 @@ def train(cfg: TrainConfig) -> None:
         cooldown_start = 1.0 - cfg.cooldown_frac
 
         # 5. Training loop (time starts after first compiled warmup step so compile latency isn't counted)
+        save_dir = os.path.join(cfg.out_dir, cfg.run_name)
+        eval_bs = min(16, max(4, cfg.micro_batch_size))
         model.train()
         step = 0
         total_tokens = 0
         timed_tokens = 0
         train_elapsed_s = 0.0
+        last_save_s = 0.0
+        last_eval_s = 0.0
         ema_loss = None
 
         while True:
@@ -540,11 +552,55 @@ def train(cfg: TrainConfig) -> None:
                         step=step,
                     )
 
+            # Periodic checkpointing (outside train_elapsed_s so wall-clock training budget is preserved)
+            if cfg.save_every_s > 0.0 and (train_elapsed_s - last_save_s) >= cfg.save_every_s:
+                last_save_s = train_elapsed_s
+                cur_avg_tok_s = timed_tokens / max(train_elapsed_s, 1e-6)
+                mid_meta = {
+                    "steps": step,
+                    "total_tokens": total_tokens,
+                    "train_elapsed_s": round(train_elapsed_s, 2),
+                    "avg_tok_per_s": round(cur_avg_tok_s, 1),
+                    "final_train_loss": round(ema_loss or 0.0, 6),
+                    "total_params": total_params,
+                    "active_params": active_params,
+                    "non_emb_params": non_emb_params,
+                    "partial": True,
+                }
+                ckpt_latest = save_checkpoint(raw_model, cfg, save_dir, mid_meta)
+                print(f"[ckpt @ step {step:5d} | {train_elapsed_s/3600:.2f}h | {total_tokens/1e9:.2f}B tok] saved {ckpt_latest}", flush=True)
+
+            # Periodic mid-run validation BPB probe (outside train_elapsed_s)
+            if cfg.eval_every_s > 0.0 and (train_elapsed_s - last_eval_s) >= cfg.eval_every_s:
+                last_eval_s = train_elapsed_s
+                if use_cuda:
+                    torch.cuda.empty_cache()
+                mid_report = evaluate_bpb_suite(
+                    raw_model,
+                    batch_size=eval_bs,
+                    seq_len=cfg.seq_len,
+                    device=device,
+                    save_json=os.path.join(save_dir, f"eval_bpb_step{step:06d}.json"),
+                )
+                print(
+                    f"[mid-eval @ step {step:5d} | {total_tokens/1e9:.2f}B tok] "
+                    f"composite_bpb={mid_report['composite_bpb']:.6f} | "
+                    + " ".join(f"{k}={v:.4f}" for k, v in mid_report["domain_bpb"].items()),
+                    flush=True,
+                )
+                if run is not None:
+                    mid_metrics = {"val/composite_bpb": mid_report["composite_bpb"]}
+                    for dom, val in mid_report["domain_bpb"].items():
+                        mid_metrics[f"val/{dom}_bpb"] = val
+                    run.log(mid_metrics, step=step)
+                model.train()
+                if use_cuda:
+                    torch.cuda.empty_cache()
+
         avg_tok_s = timed_tokens / max(train_elapsed_s, 1e-6)
         print(f"\nTraining complete: {step} steps, {total_tokens/1e6:.2f}M tokens in {train_elapsed_s:.1f}s ({avg_tok_s/1e3:.1f}k tok/s)")
 
         # 6. Save checkpoint
-        save_dir = os.path.join(cfg.out_dir, cfg.run_name)
         meta = {
             "steps": step,
             "total_tokens": total_tokens,
@@ -560,9 +616,11 @@ def train(cfg: TrainConfig) -> None:
 
         # 7. Run 6-domain + position-bucketed long-context validation BPB suite
         if not cfg.skip_eval:
+            if use_cuda:
+                torch.cuda.empty_cache()
             report = evaluate_bpb_suite(
                 raw_model,
-                batch_size=16,
+                batch_size=eval_bs,
                 seq_len=cfg.seq_len,
                 device=device,
                 save_json=os.path.join(save_dir, "eval_bpb.json"),
@@ -624,10 +682,14 @@ def parse_args() -> TrainConfig:
     p.add_argument("--embed-row-pin", action="store_true", help="Beam-2 row-norm pinned embeddings/head (+ logit_scale)")
     p.add_argument("--branch-scale", action="store_true", help="Learnable per-sublayer residual branch scalars")
     p.add_argument("--logit-scale", action="store_true", help="Learnable final logit temperature scalar")
+    p.add_argument("--value-residual", action="store_true", help="ResFormer / Modded-NanoGPT v0 value residual across layers")
+    p.add_argument("--x0-skip", action="store_true", help="Learnable x0 input-embedding residual skip per layer")
     p.add_argument("--embed-lr", type=float, default=0.008)
     p.add_argument("--scalar-lr", type=float, default=0.003)
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--log-every", type=int, default=10)
+    p.add_argument("--save-every-s", type=float, default=0.0, help="Periodic checkpoint save interval in train seconds")
+    p.add_argument("--eval-every-s", type=float, default=0.0, help="Periodic mid-run BPB eval interval in train seconds")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-compile", action="store_true")
     p.add_argument(
@@ -671,6 +733,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--moe-expert-dim", type=int, default=1024)
     p.add_argument("--moe-shared-dim", type=int, default=1024)
     p.add_argument("--moe-first-layer", type=int, default=2)
+    p.add_argument("--moe-layers", type=str, default="", help="Optional comma-separated MoE layer indices (e.g. '0,1,11')")
     p.add_argument("--moe-bias-lr", type=float, default=0.001)
     p.add_argument("--no-fp8", action="store_true")
     p.add_argument("--gpu-peak-tflops", type=float, default=0.0)
@@ -706,10 +769,14 @@ def parse_args() -> TrainConfig:
         embed_row_pin=a.embed_row_pin,
         use_branch_scale=a.branch_scale,
         use_logit_scale=a.logit_scale,
+        use_value_residual=a.value_residual,
+        use_x0_skip=a.x0_skip,
         embed_lr=a.embed_lr,
         scalar_lr=a.scalar_lr,
         weight_decay=a.weight_decay,
         log_every=a.log_every,
+        save_every_s=a.save_every_s,
+        eval_every_s=a.eval_every_s,
         seed=a.seed,
         compile=(not a.no_compile) and (a.backend != "eager"),
         backend="eager" if a.no_compile else a.backend,
@@ -747,6 +814,7 @@ def parse_args() -> TrainConfig:
         moe_expert_dim=a.moe_expert_dim,
         moe_shared_dim=a.moe_shared_dim,
         moe_first_layer=a.moe_first_layer,
+        moe_layers=a.moe_layers,
         moe_bias_lr=a.moe_bias_lr,
         use_fp8=not a.no_fp8,
         gpu_peak_tflops=a.gpu_peak_tflops,

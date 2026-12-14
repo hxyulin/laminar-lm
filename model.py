@@ -73,6 +73,8 @@ class GPTConfig:
     mhc_sinkhorn_iters: int = 5  # Sinkhorn-Knopp iterations for doubly-stochastic H_res
     use_branch_scale: bool = False  # Learnable per-sublayer residual scalars (pairs with MuonH uniform spheres)
     use_logit_scale: bool = False   # Learnable final logit temperature scalar (pairs with embed_row_pin)
+    use_value_residual: bool = False  # ResFormer / Modded-NanoGPT v0 value residual across attention layers
+    use_x0_skip: bool = False         # Learnable x = lam_r * x + lam_0 * x0 skip from token embeddings
     use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
     mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
     use_jepa: bool = False       # Hybrid AR + LLM-JEPA latent span predictor (training only)
@@ -93,6 +95,7 @@ class GPTConfig:
     moe_expert_dim: int = 1024   # Hidden width per routed expert
     moe_shared_dim: int = 1024   # Always-active shared expert hidden width (0 = disabled)
     moe_first_layer: int = 2     # Keep first N layers dense for stable early representations
+    moe_layers: str = ""         # Optional explicit comma-separated MoE layer indices (e.g. "0,1,11" Sandwich)
     use_fp8: bool = False     # Use Blackwell 1x32 MXFP8 Linear kernels during CUDA training
     use_fused_ce: bool = True # Chunked in-place Triton CE (avoids 4.3 GB fp32 logits spike)
 
@@ -152,7 +155,7 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 class CausalSelfAttention(nn.Module):
     """Multi-head / Grouped-Query / Multi-Head Latent causal self-attention."""
 
-    def __init__(self, cfg: GPTConfig):
+    def __init__(self, cfg: GPTConfig, layer_idx: int = 0):
         super().__init__()
         assert cfg.n_embd % cfg.n_head == 0, "n_embd must be divisible by n_head"
         self.attn_type = cfg.attn_type
@@ -182,6 +185,12 @@ class CausalSelfAttention(nn.Module):
 
         # Optional Qwen3-Next per-head sigmoid gate (zero-init -> 2*sigmoid(0) = 1.0 identity)
         self.c_gate = nn.Linear(cfg.n_embd, cfg.n_head, bias=False) if cfg.use_attn_gate else None
+        # Optional ResFormer / Modded-NanoGPT per-KV-head value residual gate (sigmoid(0) = 0.5 mix with v0)
+        self.v_lambda_logit = (
+            nn.Parameter(torch.zeros(self.n_kv_head, dtype=torch.float32))
+            if (cfg.use_value_residual and layer_idx > 0)
+            else None
+        )
         # Output projection back into the residual stream
         self.c_proj = _make_linear(cfg.n_embd, cfg.n_embd, cfg)
         self.resid_drop = nn.Dropout(cfg.dropout)
@@ -192,7 +201,10 @@ class CausalSelfAttention(nn.Module):
         cos: torch.Tensor | None = None,
         sin: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        v0: torch.Tensor | None = None,
+        return_v: bool = False,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         B, T, C = x.shape
 
         if self.attn_type == "mla":
@@ -229,9 +241,25 @@ class CausalSelfAttention(nn.Module):
             q = F.rms_norm(q, (self.head_dim,))
             k = F.rms_norm(k, (self.head_dim,))
 
-        # 2. Causal self-attention: Laminar TC FA2 (varlen/padded), FlashAttention varlen, or PyTorch SDPA
+        # 1d. Optional Value Residual (mix current layer V with layer-0 V)
+        v_raw = v if return_v else None
+        if self.v_lambda_logit is not None and v0 is not None:
+            v_lam = torch.sigmoid(self.v_lambda_logit).to(v.dtype).view(1, 1, self.n_kv_head, 1)
+            v = (1.0 - v_lam) * v + v_lam * v0
+
+        # 2. Causal self-attention: custom 4D mask, Laminar TC FA2, FlashAttention varlen, or PyTorch SDPA
         drop_p = self.dropout if self.training else 0.0
-        if cu_seqlens is not None and x.is_cuda:
+        if attn_mask is not None:
+            y = F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                attn_mask=attn_mask,
+                dropout_p=drop_p,
+                is_causal=False,
+                enable_gqa=(self.n_kv_head != self.n_head),
+            ).transpose(1, 2)
+        elif cu_seqlens is not None and x.is_cuda:
             if laminar_fa2_enabled():
                 y = laminar_varlen_causal_attn(q, k, v, cu_seqlens, max_seqlen=T, dropout_p=drop_p)
             else:
@@ -257,6 +285,9 @@ class CausalSelfAttention(nn.Module):
         # 3. Reassemble all heads side-by-side: (B, T, C) and project out
         y = y.contiguous().view(B, T, C)
         y = self.resid_drop(self.c_proj(y))
+        if return_v:
+            assert v_raw is not None
+            return y, v_raw
         return y
 
 
@@ -572,9 +603,17 @@ class Block(nn.Module):
         if mixer_kind == "D":
             self.attn = GatedDeltaNetLayer(cfg.n_embd, cfg.n_head, use_fp8=cfg.use_fp8, bias=cfg.bias)
         else:
-            self.attn = CausalSelfAttention(cfg)
+            self.attn = CausalSelfAttention(cfg, layer_idx=layer_idx)
         self.ln_2 = _make_norm(cfg.n_embd, cfg)
-        self.mlp = MoEMLP(cfg) if (cfg.use_moe and layer_idx >= cfg.moe_first_layer) else MLP(cfg)
+        if cfg.use_moe:
+            if cfg.moe_layers.strip():
+                moe_set = {int(s.strip()) for s in cfg.moe_layers.split(",") if s.strip()}
+                use_moe_here = layer_idx in moe_set
+            else:
+                use_moe_here = layer_idx >= cfg.moe_first_layer
+        else:
+            use_moe_here = False
+        self.mlp = MoEMLP(cfg) if use_moe_here else MLP(cfg)
         if cfg.resid_type == "attnres":
             self.attnres_1 = BlockAttnResMixer(cfg.n_embd)
             self.attnres_2 = BlockAttnResMixer(cfg.n_embd)
@@ -591,6 +630,12 @@ class Block(nn.Module):
         else:
             self.alpha_attn = None
             self.alpha_mlp = None
+        if cfg.use_x0_skip and layer_idx > 0:
+            self.x0_lambda_r = nn.Parameter(torch.tensor(1.0, dtype=torch.float32))
+            self.x0_lambda_0 = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        else:
+            self.x0_lambda_r = None
+            self.x0_lambda_0 = None
 
     def forward(
         self,
@@ -598,7 +643,11 @@ class Block(nn.Module):
         cos: torch.Tensor | None = None,
         sin: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        x0: torch.Tensor | None = None,
+        v0: torch.Tensor | None = None,
+        return_v: bool = False,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.resid_type == "mhc":
             x_in, h_res, h_post = self.mhc_1.pre_mix(x)
             y = self.attn(self.ln_1(x_in), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
@@ -618,12 +667,42 @@ class Block(nn.Module):
             x = self.hb_2.post_mix(x, y)
             return x
 
+        if self.x0_lambda_r is not None and x0 is not None:
+            x = self.x0_lambda_r.to(x.dtype) * x + self.x0_lambda_0.to(x.dtype) * x0
+
+        v_out = None
+        if self.mixer_kind == "D":
+            attn_out = self.attn(self.ln_1(x), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+        elif return_v:
+            attn_out, v_out = self.attn(
+                self.ln_1(x),
+                cos=cos,
+                sin=sin,
+                cu_seqlens=cu_seqlens,
+                v0=v0,
+                return_v=True,
+                attn_mask=attn_mask,
+            )
+        else:
+            attn_out = self.attn(
+                self.ln_1(x),
+                cos=cos,
+                sin=sin,
+                cu_seqlens=cu_seqlens,
+                v0=v0,
+                return_v=False,
+                attn_mask=attn_mask,
+            )
+
         if self.alpha_attn is not None:
-            x = x + self.alpha_attn.to(x.dtype) * self.attn(self.ln_1(x), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+            x = x + self.alpha_attn.to(x.dtype) * attn_out
             x = x + self.alpha_mlp.to(x.dtype) * self.mlp(self.ln_2(x))
-            return x
-        x = x + self.attn(self.ln_1(x), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
-        x = x + self.mlp(self.ln_2(x))
+        else:
+            x = x + attn_out
+            x = x + self.mlp(self.ln_2(x))
+        if return_v:
+            assert v_out is not None
+            return x, v_out
         return x
 
 
@@ -795,6 +874,8 @@ class GPT(nn.Module):
         targets: torch.Tensor | None = None,
         reduction: str = "mean",
         return_hidden: bool = False,
+        attn_mask: torch.Tensor | None = None,
+        pos_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -820,7 +901,10 @@ class GPT(nn.Module):
             x = x.to(torch.get_autocast_dtype("cuda"))
 
         cu_seqlens = None
-        if self.cfg.use_doc_mask and idx.is_cuda:
+        if pos_ids is not None:
+            cos = self.rope_cos[pos_ids].to(dtype=x.dtype) if self.rope_cos is not None else None
+            sin = self.rope_sin[pos_ids].to(dtype=x.dtype) if self.rope_sin is not None else None
+        elif self.cfg.use_doc_mask and idx.is_cuda and attn_mask is None:
             cu_seqlens, doc_pos = build_doc_mask_inputs(idx, self.cfg.bos_token_id)
             cos = self.rope_cos[doc_pos].to(dtype=x.dtype) if self.rope_cos is not None else None
             sin = self.rope_sin[doc_pos].to(dtype=x.dtype) if self.rope_sin is not None else None
@@ -829,6 +913,8 @@ class GPT(nn.Module):
             sin = self.rope_sin[:T].unsqueeze(0).to(dtype=x.dtype) if self.rope_sin is not None else None
 
         # 2. Pass through all Transformer blocks
+        x0 = x if self.cfg.use_x0_skip else None
+        v0: torch.Tensor | None = None
         h_ema_in: torch.Tensor | None = None
         h_jepa_ctx: torch.Tensor | None = None
         if self.cfg.resid_type == "attnres":
@@ -876,7 +962,10 @@ class GPT(nn.Module):
             for i, block in enumerate(self.blocks):
                 if i == ema_start:
                     h_ema_in = x.detach()
-                x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+                if self.cfg.use_value_residual and i == 0 and block.mixer_kind != "D":
+                    x, v0 = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, return_v=True, attn_mask=attn_mask)
+                else:
+                    x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, v0=v0, attn_mask=attn_mask)
                 if i == ctx_tap:
                     h_jepa_ctx = x
 

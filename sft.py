@@ -243,6 +243,74 @@ def compute_prompt_response_jepa_loss(
     return (1.0 - F.cosine_similarity(pred.float(), z_t.float(), dim=-1)).mean()
 
 
+def compute_official_llm_jepa_loss(
+    model: GPT,
+    batch: List[Tuple[List[int], List[int], List[Tuple[int, int, int]]]],
+    pred_token_ids: Tuple[int, int],
+    pad_id: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """
+    Official rbalestr-lab/llm-jepa (--additive_mask) single-pass 4D-masked view loss:
+      - View 1 = [Prompt .. <|assistant|>, <|PRED_0|>, <|PRED_1|>]
+      - View 2 = [Assistant Response] (strictly isolated via block-diagonal causal mask + reset RoPE pos_ids)
+      - Full Transformer backbone acts as predictor: pred = h[view1_last_pred], tgt = stopgrad(h[view2_last])
+      - Loss = 1 - cosine_similarity(pred, tgt)
+    """
+    max_seq = model.cfg.seq_len
+    views: List[Tuple[List[int], List[int]]] = []
+    for x, _, spans in batch:
+        if not spans:
+            continue
+        p_pos, r_start, r_end = spans[0]
+        v1 = x[: p_pos + 1] + list(pred_token_ids)
+        v2 = x[r_start:r_end]
+        if len(v1) < 3 or len(v2) < 2:
+            continue
+        if len(v1) + len(v2) > max_seq:
+            keep_v1 = min(len(v1), max_seq // 2)
+            v1 = v1[: keep_v1 - len(pred_token_ids)] + list(pred_token_ids)
+            v2 = v2[: max_seq - len(v1)]
+        if len(v2) < 2:
+            continue
+        views.append((v1, v2))
+    if not views:
+        return None
+
+    B = len(views)
+    max_t = max(len(v1) + len(v2) for v1, v2 in views)
+    max_t = min(max_seq, ((max_t + 15) // 16) * 16)
+    seq_t = torch.full((B, max_t), pad_id, dtype=torch.long)
+    pos_t = torch.zeros((B, max_t), dtype=torch.long)
+    mask_t = torch.zeros((B, 1, max_t, max_t), dtype=torch.bool)
+    pred_pos: List[int] = []
+    tgt_pos: List[int] = []
+    eye = torch.eye(max_t, dtype=torch.bool)
+    tril = torch.tril(torch.ones((max_t, max_t), dtype=torch.bool))
+
+    for i, (v1, v2) in enumerate(views):
+        l1, l2 = len(v1), len(v2)
+        seq_t[i, :l1] = torch.tensor(v1, dtype=torch.long)
+        seq_t[i, l1 : l1 + l2] = torch.tensor(v2, dtype=torch.long)
+        pos_t[i, :l1] = torch.arange(l1, dtype=torch.long)
+        pos_t[i, l1 : l1 + l2] = torch.arange(l2, dtype=torch.long)
+        m = eye.clone()
+        m[:l1, :l1] = tril[:l1, :l1]
+        m[l1 : l1 + l2, l1 : l1 + l2] = tril[:l2, :l2]
+        mask_t[i, 0] = m
+        pred_pos.append(l1 - 1)
+        tgt_pos.append(l1 + l2 - 1)
+
+    seq_t = seq_t.to(device, non_blocking=True)
+    pos_t = pos_t.to(device, non_blocking=True)
+    mask_t = mask_t.to(device, non_blocking=True)
+    _, h = model(seq_t, return_hidden=True, attn_mask=mask_t, pos_ids=pos_t)
+    idx_b = torch.arange(B, device=device)
+    z_pred = h[idx_b, torch.tensor(pred_pos, device=device)]
+    z_tgt = h[idx_b, torch.tensor(tgt_pos, device=device)].detach()
+    return (1.0 - F.cosine_similarity(z_pred.float(), z_tgt.float(), dim=-1)).mean()
+
+
 def run_sft(
     ckpt_dir: str,
     time_budget_s: float = 180.0,
@@ -279,8 +347,10 @@ def run_sft(
 
     jepa_head: nn.Module | None = None
     reused_pretrained_jepa = False
+    official_llm_jepa = jepa_weight > 0.0 and jepa_loss == "llm_jepa"
+    pred_token_ids = (tok.special_ids["<|reserved_0|>"], tok.special_ids["<|reserved_1|>"])
     opt_params = [p for p in model.parameters() if p.requires_grad]
-    if jepa_weight > 0.0:
+    if jepa_weight > 0.0 and not official_llm_jepa:
         if model.jepa_pred is not None and not isinstance(model.jepa_pred, DiffJEPAPredictor):
             jepa_head = model.jepa_pred
             reused_pretrained_jepa = True
@@ -290,9 +360,13 @@ def run_sft(
 
     pre_val = evaluate_sft_val(model, val_ex, token_bytes, tok.pad_id, device)
     mode_tag = (
-        f"JEPA-SFT ({jepa_loss}, w={jepa_weight}, {'pretrained' if reused_pretrained_jepa else 'fresh'} head)"
-        if jepa_weight > 0.0
-        else "CE-only SFT"
+        f"Official LLM-JEPA SFT (4D-mask 2x[PRED], w={jepa_weight})"
+        if official_llm_jepa
+        else (
+            f"JEPA-SFT ({jepa_loss}, w={jepa_weight}, {'pretrained' if reused_pretrained_jepa else 'fresh'} head)"
+            if jepa_weight > 0.0
+            else "CE-only SFT"
+        )
     )
     print(
         f"[{mode_tag}] train_n={len(train_ex)} | "
@@ -358,31 +432,39 @@ def run_sft(
                     logits = model(x)
                     hidden = None
                 loss_ce = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y.view(-1), ignore_index=-100)
-                loss = loss_ce
-                if jepa_head is not None and hidden is not None:
-                    h_emb = getattr(model, "jepa_horizon_emb", None) if reused_pretrained_jepa else None
-                    l_jepa = compute_prompt_response_jepa_loss(
-                        hidden,
-                        turn_spans,
-                        jepa_head,
-                        loss_type=jepa_loss,
-                        temp=jepa_temp,
-                        horizon_emb=h_emb,
-                    )
+                if official_llm_jepa:
+                    # Free CE activation graph before running the isolated 4D-masked view pass (identical grads, 2x less VRAM)
+                    (loss_ce / grad_accum).backward()
+                    l_jepa = compute_official_llm_jepa_loss(model, batch, pred_token_ids, tok.pad_id, device)
                     if l_jepa is not None:
-                        loss = loss + jepa_weight * l_jepa
+                        ((jepa_weight * l_jepa) / grad_accum).backward()
                         jepa_sum += l_jepa.detach().item() / grad_accum
-                (loss / grad_accum).backward()
+                else:
+                    loss = loss_ce
+                    if jepa_head is not None and hidden is not None:
+                        h_emb = getattr(model, "jepa_horizon_emb", None) if reused_pretrained_jepa else None
+                        l_jepa = compute_prompt_response_jepa_loss(
+                            hidden,
+                            turn_spans,
+                            jepa_head,
+                            loss_type=jepa_loss,
+                            temp=jepa_temp,
+                            horizon_emb=h_emb,
+                        )
+                        if l_jepa is not None:
+                            loss = loss + jepa_weight * l_jepa
+                            jepa_sum += l_jepa.detach().item() / grad_accum
+                    (loss / grad_accum).backward()
             ce_sum += loss_ce.detach().item() / grad_accum
 
         torch.nn.utils.clip_grad_norm_(opt_params, 1.0)
         opt.step()
         step += 1
-        if jepa_head is not None:
+        if jepa_head is not None or official_llm_jepa:
             jepa_loss_accum += jepa_sum
             jepa_loss_steps += 1
         if step == 1 or step % 25 == 0:
-            extra = f" | jepa {jepa_sum:.4f}" if jepa_head is not None else ""
+            extra = f" | jepa {jepa_sum:.4f}" if (jepa_head is not None or official_llm_jepa) else ""
             print(f"sft step {step:4d} | ce {ce_sum:.4f}{extra} | lr {cur_lr:.2e} | {elapsed:5.1f}s")
 
         if eval_every > 0 and step % eval_every == 0 and (max_steps == 0 or step < max_steps):
@@ -474,7 +556,7 @@ def main():
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--max-len", type=int, default=1024)
     p.add_argument("--jepa-weight", type=float, default=0.0, help="Prompt->Response LLM-JEPA SFT regularization weight")
-    p.add_argument("--jepa-loss", type=str, default="cosine", choices=["cosine", "infonce"])
+    p.add_argument("--jepa-loss", type=str, default="cosine", choices=["cosine", "infonce", "llm_jepa"])
     p.add_argument("--jepa-temp", type=float, default=0.1)
     p.add_argument("--eval-every", type=int, default=0, help="If >0, evaluate val BPB every K steps")
     p.add_argument("--seed", type=int, default=42)
