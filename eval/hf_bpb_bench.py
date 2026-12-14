@@ -185,6 +185,7 @@ def evaluate_hf_domain_bpb(
     batch_size: int = 8,
     eval_tokens: int = VAL_EVAL_TOKENS_PER_DOMAIN,
     device: torch.device = torch.device("cuda"),
+    polite_sleep_ms: float = 0.0,
 ) -> Tuple[float, int, int]:
     docs = _decode_val_docs_from_bin(domain, our_tok, eval_tokens=eval_tokens)
     chunks, score_mask, total_bytes = _pack_docs_for_hf(docs, hf_tok, seq_len=seq_len)
@@ -192,6 +193,7 @@ def evaluate_hf_domain_bpb(
     total_nats = 0.0
     total_scored_tokens = int(score_mask.sum().item())
     n_chunks = chunks.size(0)
+    sleep_s = max(0.0, float(polite_sleep_ms) / 1000.0)
 
     for start in range(0, n_chunks, batch_size):
         end = min(start + batch_size, n_chunks)
@@ -208,6 +210,9 @@ def evaluate_hf_domain_bpb(
             reduction="none",
         ).view_as(y)
         total_nats += (loss_bt * mask).sum().item()
+        if sleep_s > 0.0:
+            torch.cuda.synchronize(device)
+            time.sleep(sleep_s)
 
     bpb = total_nats / (math.log(2.0) * max(total_bytes, 1))
     return bpb, total_bytes, total_scored_tokens
@@ -507,8 +512,12 @@ def run_benchmark(
     skip_tier2: bool = False,
     out_json: str | None = None,
     device_str: str = "cuda",
+    vram_fraction: float = 0.0,
+    polite_sleep_ms: float = 0.0,
 ) -> dict:
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda" and 0.0 < vram_fraction < 1.0:
+        torch.cuda.set_per_process_memory_fraction(vram_fraction, device)
     t0 = time.time()
     print(f"\n=== HF Benchmark: {model_id}" + (f" @{revision}" if revision else "") + f" ({dtype}) ===", flush=True)
 
@@ -552,6 +561,7 @@ def run_benchmark(
                 batch_size=bpb_batch_size,
                 eval_tokens=eval_tokens,
                 device=device,
+                polite_sleep_ms=polite_sleep_ms,
             )
             domain_bpb[d] = round(bpb, 6)
             domain_stats[d] = {
@@ -615,6 +625,8 @@ def main() -> None:
     p.add_argument("--skip-tier2", action="store_true")
     p.add_argument("--out-json", type=str, default=None)
     p.add_argument("--device", type=str, default="cuda")
+    p.add_argument("--vram-fraction", type=float, default=0.0, help="Optional hard CUDA VRAM cap (e.g. 0.50 for shared GPU)")
+    p.add_argument("--polite-sleep-ms", type=float, default=0.0, help="Optional sleep ms between BPB batches on shared GPUs")
     a = p.parse_args()
     run_benchmark(
         model_id=a.model,
@@ -627,6 +639,8 @@ def main() -> None:
         skip_tier2=a.skip_tier2,
         out_json=a.out_json,
         device_str=a.device,
+        vram_fraction=a.vram_fraction,
+        polite_sleep_ms=a.polite_sleep_ms,
     )
 
 
