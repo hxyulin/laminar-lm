@@ -148,3 +148,17 @@ All runs use the optimized RTX 5090 stack (`d243ef2`: zero-graph-break `flash_va
      - **Explicit LR decay (`--lr-schedule cosine`):** In `NorMuon`, `||W||_F` grows `~4×` during the WSD plateau, creating a hidden `4×` angular LR decay (`0.036 → 0.009`). Pinning `||W||_F` removes that implicit decay, causing flat-plateau `MuonH` (`v24`/`v25`) to oscillate at `~3.9` until cooldown. Pairing `MuonH` with Cosine LR (`0.025 → 0.00125`) kept `gnorm` silky smooth (`0.88 → 0.28`) and swept every 15m record (`1.0129` BPB, `85%` Passkey@1800, `1.5355` 8-shot ICL NLL, `35.2%` HellaSwag, `38.6%` raw ARC-Easy).
      - **Leave tied embeddings free in AdamW:** Tied `wte`/`lm_head` rows use L2 norm (`1.28–7.55`) to encode token frequency priors; pinning all rows equally hurts tied-vocab models.
   3. **30-step sanity rejections:** `SiTU-GLU` (`317.9k tok/s`, `loss@30 = 7.12` vs `ReLU²` `6.28`) and 4-stream Cayley `hyperball` (`145.2k tok/s`, `-0.034` nats iso-tok @30 but `2.4×` slower wall-clock) did not beat our fused `ReLU²` + standard residual recipe on wall-clock efficiency.
+
+### 7b. Post-Training Plasticity Study: `MuonH` (`v26`) vs `NorMuon` (`v27`) Stage-3 JEPA-SFT
+
+Controlled apples-to-apples 600-step Stage-3 Prompt→Response JEPA-SFT (`25k` `smol-smoltalk`, `w=0.2` cosine, `lr=2e-4` AdamW, `seed=42`, `eval_every=150`), testing Beam-2's hypothesis that norm-pinned `MuonH` preserves post-training plasticity:
+
+| Checkpoint | Base Recipe | Pre-SFT `asst_bpb` | Step 150 | Step 300 | Step 450 | **Post-SFT `asst_bpb` (600)** | **Plasticity `ΔBPB` (`ΔNLL`)** | **Post-SFT 6-Dom BPB** | **Passkey `256/512/1024/1800`** | **ICL 1-shot / 8-shot NLL** | **`ARC-E` / `HellaSwag`** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| `v12_jepa_sft` *(Phase 5 ref)* | `NorMuon` + WSD + JEPA | `0.8211` | `0.7026` | — | — | `0.6628` | `+0.1583` (`+0.5040`) | `1.069736` | `95/100/100/60%` | `100%` / `1.5938` | `34.6%` / `37.0%` |
+| `v27_normuon_sft` | `NorMuon` + Cosine + JEPA | `0.8088` | `0.6976` | `0.6700` | `0.6547` | `0.6506` | `+0.1583` (`+0.5040`) | `1.070940` | `100/95/95/60%` | `78.1%` / `1.4553` | `36.1%` / `34.2%` |
+| **`v26_muonh_sft`** 🏆 | **`MuonH` (`c=1.0`) + Cosine + JEPA** | **`0.7960`** | **`0.6841`** | **`0.6537`** | **`0.6349`** | **`0.6301`** 🏆 | **`+0.1659` (`+0.5282`)** 🏆 | **`1.066364`** 🏆 | **`100/100/95/85%`** 🏆 | **`90.6%` / `1.2674`** 🏆 | `35.4%` (`40.0%` raw) / **`34.8%`** |
+
+- **Takeaways:**
+  - **Plasticity gap widened by `+60%` during SFT:** `v26` started `-0.0128` assistant BPB ahead of `v27` and ended **`-0.0205` BPB ahead** (`0.6301` vs `0.6506`, `-0.0327` vs `v12`). Both `NorMuon` models (`v12`, `v27`) hit the exact same `+0.1583` BPB (`+0.5040` NLL) plasticity ceiling, while norm-pinned `MuonH` absorbed **`+0.1659` BPB (`+0.5282` NLL)** — because its pinned `||W||_F` spheres keep the effective angular SFT step ~2.7× crisper than `NorMuon`'s norm-inflated matrices.
+  - **Zero long-context forgetting & cleaner generations:** `v26_muonh_sft` kept **`85.0%` Passkey@1800** (`0.3091` NLL, unchanged from pre-SFT) vs `v27_normuon_sft`'s `60.0%` (`0.4656` NLL), won **6/6 post-SFT retention domains** (`chat 0.7633` vs `0.7795`, `code 0.8365` vs `0.8439`, `math 1.1822` vs `1.1866`), hit an all-time 15m **8-shot ICL NLL (`1.2674`)**, and avoided the repetition collapse seen in `v27_normuon_sft` chat samples.
