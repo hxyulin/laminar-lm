@@ -162,3 +162,26 @@ Controlled apples-to-apples 600-step Stage-3 Prompt→Response JEPA-SFT (`25k` `
 - **Takeaways:**
   - **Plasticity gap widened by `+60%` during SFT:** `v26` started `-0.0128` assistant BPB ahead of `v27` and ended **`-0.0205` BPB ahead** (`0.6301` vs `0.6506`, `-0.0327` vs `v12`). Both `NorMuon` models (`v12`, `v27`) hit the exact same `+0.1583` BPB (`+0.5040` NLL) plasticity ceiling, while norm-pinned `MuonH` absorbed **`+0.1659` BPB (`+0.5282` NLL)** — because its pinned `||W||_F` spheres keep the effective angular SFT step ~2.7× crisper than `NorMuon`'s norm-inflated matrices.
   - **Zero long-context forgetting & cleaner generations:** `v26_muonh_sft` kept **`85.0%` Passkey@1800** (`0.3091` NLL, unchanged from pre-SFT) vs `v27_normuon_sft`'s `60.0%` (`0.4656` NLL), won **6/6 post-SFT retention domains** (`chat 0.7633` vs `0.7795`, `code 0.8365` vs `0.8439`, `math 1.1822` vs `1.1866`), hit an all-time 15m **8-shot ICL NLL (`1.2674`)**, and avoided the repetition collapse seen in `v27_normuon_sft` chat samples.
+
+## Phase 8 — External Open-Weights Efficiency Ladder (Tokenizer-Agnostic Raw-Text BPB)
+
+Evaluated via `eval/hf_bpb_bench.py` on the **exact same 6-domain held-out UTF-8 validation slices** (`~14–19 MB` / domain decoded losslessly from `val_0000.bin`) and identical `Passkey`, `ICL`, `MCQ-24`, `ARC-Easy (570)`, and `HellaSwag (1k)` harnesses.
+
+### 8a. Tier-A (`<1B` Models) vs Autoresearch-Lab Checkpoints
+
+| Model | Params | Train Tokens | Est. FLOPs (`6ND`) | **`composite_bpb`** | `5-dom BPB` | `web` | `edu` | `longdoc` | `code` | `math` | `chat` | `Passkey@1800` | `8-shot ICL` | `ARC-E` (norm/raw) | `HellaSwag` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| `Pythia-410M @step512` *(iso-tok)* | `405M` | `1.07B` | `2.6e18` | `1.8969` | `1.9219` | `1.799` | `1.760` | `1.853` | `2.120` | `2.214` | `1.673` | `0%` | `0%` / `11.67` | `24.6%` / `27.9%` | `26.4%` |
+| `Pythia-160M @step512` *(iso-tok)* | `162M` | `1.07B` | `1.0e18` | `1.7846` | `1.8091` | `1.704` | `1.663` | `1.748` | `1.972` | `2.078` | `1.564` | `0%` | `0%` / `12.35` | `26.5%` / `30.0%` | `27.7%` |
+| `Pythia-160M @main` | `162M` | `300B` | `2.9e20` | `1.0856` | `1.1063` | `1.144` | `1.136` | `1.151` | `0.812` | `1.255` | `0.899` | `0%` | `0%` / `12.48` | `34.4%` / `37.2%` | `35.9%` |
+| **Our `v26` (`MuonH`+JEPA, 15m)** | **`101M`** | **`0.30B`** | **`1.8e17`** | **`1.0129`** | **`1.0295`** | `1.058` | `1.084` | `1.098` | `0.778` | `1.093` | `0.863` | **`85%`** | `3.1%` / `1.54` | `35.1%` / `38.6%` | `35.2%` |
+| **Our `v18` (JEPA, 1h)** | **`101M`** | **`1.05B`** | **`6.3e17`** | **`0.9373`** | **`0.9539`** | `0.999` | `1.025` | `1.029` | `0.679` | `0.984` | `0.788` | **`95%`** | `3.1%` / `1.79` | `38.4%` / — | `36.5%` |
+| **Our `v19` (JEPA, 90m)** | **`298M`** | **`0.61B`** | **`1.1e18`** | **`0.9153`** | **`0.9322`** | `0.974` | `1.000` | `1.004` | `0.667` | `0.967` | `0.764` | **`100%`** | `0.0%` / `1.75` | `40.5%` / — | `37.6%` |
+| `SmolLM2-135M` | `135M` | `2,000B` | `1.6e21` | `0.7781` | `0.7989` | `0.847` | `0.843` | `0.870` | `0.567` | `0.820` | `0.592` | `100%` | `46.9%` / `0.94` | `55.3%` / `56.5%` | `41.9%` |
+| `SmolLM2-360M` | `362M` | `4,000B` | `8.7e21` | `0.6947` | `0.7159` | `0.775` | `0.776` | `0.798` | `0.478` | `0.692` | `0.504` | `100%` | `75.0%` / `0.84` | `65.6%` / `67.0%` | `47.3%` |
+| `Qwen3-0.6B-Base` | `596M` | `36,000B` | `1.3e23` | `0.6744` | `0.7012` | `0.782` | `0.802` | `0.795` | `0.412` | `0.628` | `0.433` | `100%` | `93.8%` / `0.70` | `55.3%` / `56.3%` | `47.3%` |
+
+- **Takeaways:**
+  - **~1,000× token / ~1,600× FLOP advantage vs 2023 `Pythia`:** Our 15-minute `101M` `v26` (`0.30B` tok) beats `Pythia-160M @ 300B` tokens across all 6 domains (`1.0129` vs `1.0856` BPB) and on `ARC-Easy` (`35.1%` vs `34.4%`). At iso-tokens (`~1.05B`), `v18` leads `Pythia-160M @step512` by `-0.847` BPB (`0.9373` vs `1.7846`).
+  - **English/Edu vs STEM/ICL trade-off at `<1B` frontier:** `SmolLM2-360M` (`4T` tok, English/FineWeb-Edu-heavy) edges out `Qwen3-0.6B-Base` (`36T` tok, multilingual 151K vocab) on `web`/`edu`/`ARC-Easy` (`65.6%` vs `55.3%`), whereas `Qwen3-0.6B-Base` dominates `code` (`0.412`), `math` (`0.628`), `chat` (`0.433`), and `8-shot ICL` (`93.8%`).
+  - **Scaling headroom:** Our checkpoints sit right on the extrapolated low-FLOP frontier of `SmolLM2`, showing substantial headroom as we scale from `0.6B` tokens toward Chinchilla/multi-B token runs.
