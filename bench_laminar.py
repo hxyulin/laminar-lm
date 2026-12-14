@@ -108,7 +108,10 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
         register_laminar_torch_backend,
     )
     from model import GPT, GPTConfig
-    from ops import has_mxfp8_support
+    from ops import get_flash_attn, has_mxfp8_support, mxfp8_weight_cache
+
+    # Pre-warm FlashAttention before torch.compile so varlen attention runs with 0 graph breaks
+    get_flash_attn()
 
     device = torch.device("cuda")
     gpu_name = torch.cuda.get_device_name(0)
@@ -234,9 +237,9 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
 
     # --- Part 2: End-to-End GPT Training Step MFU ---
     if args.preset == "300m":
-        n_layer, n_embd, n_head, n_kv_head, mb = 24, 1024, 16, 4, 8
+        n_layer, n_embd, n_head, n_kv_head, mb = 24, 1024, 16, 4, (args.micro_batch_size if args.micro_batch_size > 0 else 8)
     else:
-        n_layer, n_embd, n_head, n_kv_head, mb = 12, 768, 12, 4, args.micro_batch_size
+        n_layer, n_embd, n_head, n_kv_head, mb = 12, 768, 12, 4, (args.micro_batch_size if args.micro_batch_size > 0 else 16)
 
     seq_len = args.seq_len
     use_fp8 = (not args.no_fp8) and has_mxfp8_support(device)
@@ -274,9 +277,11 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
 
         def step():
             raw.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
-                loss = model(idx, tgt, reduction="mean")
-            loss.backward()
+            with mxfp8_weight_cache(enabled=use_fp8 and args.grad_accum > 1):
+                for _ in range(args.grad_accum):
+                    with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                        loss = model(idx, tgt, reduction="mean")
+                    (loss / args.grad_accum).backward()
             return loss
 
         # Warmup (includes compile)
@@ -289,10 +294,12 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
         for _ in range(iters):
             step()
         torch.cuda.synchronize()
-        dt = (time.perf_counter() - t0) / iters
+        dt = (time.perf_counter() - t0) / (iters * args.grad_accum)
         tok_s = (mb * seq_len) / dt
         mfu = 100.0 * (flops_per_tok * tok_s) / (peak_tflops * 1e12)
-        print(f"  {label:32s} | {dt*1e3:6.2f} ms/mb | {tok_s/1e3:6.1f}k tok/s | MFU {mfu:5.1f}% | loss={loss_val:.4f}")
+        vram_gb = torch.cuda.max_memory_allocated() / 1e9
+        torch.cuda.reset_peak_memory_stats()
+        print(f"  {label:32s} | {dt*1e3:6.2f} ms/mb | {tok_s/1e3:6.1f}k tok/s | MFU {mfu:5.1f}% | VRAM {vram_gb:4.1f}GB | loss={loss_val:.4f}")
 
 
 def main() -> None:
@@ -301,7 +308,8 @@ def main() -> None:
     p.add_argument("--arch", type=str, default="sm_120a", choices=["sm_120a", "sm_89"])
     p.add_argument("--laminar-root", type=str, default="")
     p.add_argument("--preset", type=str, default="100m", choices=["100m", "300m"])
-    p.add_argument("--micro-batch-size", type=int, default=16)
+    p.add_argument("--micro-batch-size", type=int, default=0)
+    p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--seq-len", type=int, default=2048)
     p.add_argument("--iters", type=int, default=10)
     p.add_argument("--no-fp8", action="store_true")

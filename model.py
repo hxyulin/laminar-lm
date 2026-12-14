@@ -38,6 +38,8 @@ from ops import (
     flash_varlen_attn,
     fused_linear_cross_entropy,
     fused_relu2_linear,
+    fused_relu2_mlp,
+    get_flash_attn,
 )
 
 
@@ -140,8 +142,8 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     """Apply rotary positional embedding to (B, T, n_head, head_dim) tensor."""
     half = x.shape[-1] // 2
     x1, x2 = x[..., :half], x[..., half:]
-    c = cos.to(dtype=x.dtype)
-    s = sin.to(dtype=x.dtype)
+    c = cos if cos.dtype == x.dtype else cos.to(dtype=x.dtype)
+    s = sin if sin.dtype == x.dtype else sin.to(dtype=x.dtype)
     return torch.cat((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1)
 
 
@@ -268,11 +270,10 @@ class MLP(nn.Module):
         self.dropout = nn.Dropout(cfg.dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.c_fc(x)
         if self.act == "relu2":
-            x = fused_relu2_linear(x, self.c_proj)
+            x = fused_relu2_mlp(x, self.c_fc, self.c_proj)
         else:
-            x = self.c_proj(F.gelu(x, approximate="tanh"))
+            x = self.c_proj(F.gelu(self.c_fc(x), approximate="tanh"))
         x = self.dropout(x)
         return x
 
@@ -308,7 +309,7 @@ class MoEMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, C = x.shape
         x_flat = x.reshape(B * T, C)
-        y_shared = fused_relu2_linear(self.c_fc_s(x_flat), self.c_proj_s) if self.c_fc_s is not None else None
+        y_shared = fused_relu2_mlp(x_flat, self.c_fc_s, self.c_proj_s) if self.c_fc_s is not None else None
 
         probs = torch.sigmoid(self.router(x_flat).float())
         sel_scores = probs + self.expert_bias
@@ -733,15 +734,19 @@ class GPT(nn.Module):
             pos = torch.arange(0, T, dtype=torch.long, device=idx.device)
             x = x + self.wpe(pos)
         x = self.drop(x)
+        # Keep residual stream in autocast dtype (BF16 on CUDA) for 2x lower HBM traffic & VRAM
+        # while F.rms_norm, CE log-sum-exp, and master weights remain FP32.
+        if idx.is_cuda and torch.is_autocast_enabled("cuda"):
+            x = x.to(torch.get_autocast_dtype("cuda"))
 
         cu_seqlens = None
         if self.cfg.use_doc_mask and idx.is_cuda:
             cu_seqlens, doc_pos = build_doc_mask_inputs(idx, self.cfg.bos_token_id)
-            cos = self.rope_cos[doc_pos] if self.rope_cos is not None else None
-            sin = self.rope_sin[doc_pos] if self.rope_sin is not None else None
+            cos = self.rope_cos[doc_pos].to(dtype=x.dtype) if self.rope_cos is not None else None
+            sin = self.rope_sin[doc_pos].to(dtype=x.dtype) if self.rope_sin is not None else None
         else:
-            cos = self.rope_cos[:T].unsqueeze(0) if self.rope_cos is not None else None
-            sin = self.rope_sin[:T].unsqueeze(0) if self.rope_sin is not None else None
+            cos = self.rope_cos[:T].unsqueeze(0).to(dtype=x.dtype) if self.rope_cos is not None else None
+            sin = self.rope_sin[:T].unsqueeze(0).to(dtype=x.dtype) if self.rope_sin is not None else None
 
         # 2. Pass through all Transformer blocks
         h_ema_in: torch.Tensor | None = None
@@ -807,7 +812,7 @@ class GPT(nn.Module):
         # 3b. Optional DeepSeek-V3 Multi-Token Prediction (predict t+2 during training; zero eval cost)
         if self.training and self.mtp_block is not None and reduction == "mean" and T > 1:
             # Pair h_t with embed(y_t) to predict y_{t+1}; pad last col with -100 to keep (B, T) 128-aligned
-            next_emb = self.wte(targets.clamp(min=0))
+            next_emb = self.wte(targets.clamp(min=0)).to(dtype=x.dtype)
             mtp_in = self.mtp_proj(
                 torch.cat((F.rms_norm(x, (self.cfg.n_embd,)), F.rms_norm(next_emb, (self.cfg.n_embd,))), dim=-1)
             )

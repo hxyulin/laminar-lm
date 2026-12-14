@@ -25,7 +25,7 @@ from data.loader import MixedTokenLoader
 from data.mix_config import DEFAULT_SEQ_LEN, STAGE1_WEIGHTS, STAGE2_WEIGHTS, VOCAB_SIZE
 from data.tokenizer import MultiDomainTokenizer
 from eval.bpb_suite import evaluate_bpb_suite, format_bpb_report
-from ops import has_mxfp8_support
+from ops import get_flash_attn, has_mxfp8_support, mxfp8_weight_cache
 from optim import build_muon_adamw
 from model import GPT, GPTConfig, MoEMLP
 
@@ -365,6 +365,9 @@ def train(cfg: TrainConfig) -> None:
     try:
         # 3. Optimizer & optional torch.compile
         optimizer = build_optimizer(raw_model, cfg, device)
+        # Pre-warm FlashAttention handle outside Dynamo so varlen attention compiles with 0 graph breaks
+        if use_cuda and cfg.use_doc_mask and not want_lam_fa2:
+            get_flash_attn()
         if cfg.compile and cfg.backend != "eager" and use_cuda:
             torch._dynamo.config.cache_size_limit = 64
             model = torch.compile(raw_model, backend=cfg.backend)
@@ -423,16 +426,17 @@ def train(cfg: TrainConfig) -> None:
                 torch.cuda.synchronize()
             t0 = time.perf_counter()
 
-            # Gradient accumulation over micro-batches
+            # Gradient accumulation over micro-batches (cache MXFP8 weights across accum micro-batches)
             optimizer.zero_grad(set_to_none=True)
             loss_accum = torch.zeros((), device=device)
-            for _ in range(grad_accum_steps):
-                x, y, _ = next(data_iter)
-                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_cuda):
-                    loss = model(x, y, reduction="mean")
-                    scaled_loss = loss / grad_accum_steps
-                scaled_loss.backward()
-                loss_accum += loss.detach() / grad_accum_steps
+            with mxfp8_weight_cache(enabled=fp8_active and grad_accum_steps > 1):
+                for _ in range(grad_accum_steps):
+                    x, y, _ = next(data_iter)
+                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_cuda):
+                        loss = model(x, y, reduction="mean")
+                        scaled_loss = loss / grad_accum_steps
+                    scaled_loss.backward()
+                    loss_accum += loss.detach() / grad_accum_steps
 
             grad_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip).item()
             optimizer.step()
