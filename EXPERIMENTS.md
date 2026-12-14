@@ -185,3 +185,15 @@ Evaluated via `eval/hf_bpb_bench.py` on the **exact same 6-domain held-out UTF-8
   - **~1,000× token / ~1,600× FLOP advantage vs 2023 `Pythia`:** Our 15-minute `101M` `v26` (`0.30B` tok) beats `Pythia-160M @ 300B` tokens across all 6 domains (`1.0129` vs `1.0856` BPB) and on `ARC-Easy` (`35.1%` vs `34.4%`). At iso-tokens (`~1.05B`), `v18` leads `Pythia-160M @step512` by `-0.847` BPB (`0.9373` vs `1.7846`).
   - **English/Edu vs STEM/ICL trade-off at `<1B` frontier:** `SmolLM2-360M` (`4T` tok, English/FineWeb-Edu-heavy) edges out `Qwen3-0.6B-Base` (`36T` tok, multilingual 151K vocab) on `web`/`edu`/`ARC-Easy` (`65.6%` vs `55.3%`), whereas `Qwen3-0.6B-Base` dominates `code` (`0.412`), `math` (`0.628`), `chat` (`0.433`), and `8-shot ICL` (`93.8%`).
   - **Scaling headroom:** Our checkpoints sit right on the extrapolated low-FLOP frontier of `SmolLM2`, showing substantial headroom as we scale from `0.6B` tokens toward Chinchilla/multi-B token runs.
+
+### 8b. Tier-B (`1B–1.7B` Models, Shared-GPU RTX 4090)
+
+| Model | Params | Train Tokens | Est. FLOPs (`6ND`) | **`composite_bpb`** | `5-dom BPB` | `web` | `edu` | `longdoc` | `code` | `math` | `chat` | `Passkey@1800` | `8-shot ICL` | `ARC-E` (norm/raw) | `HellaSwag` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| `OLMo-2-0425-1B` | `1.48B` | `4,000B` | `3.6e22` | `0.6675` | `0.6913` | `0.730` | `0.730` | `0.744` | `0.497` | `0.718` | `0.453` | `100%` | `100%` / `1.108` | `71.1%` / `71.4%` | `55.7%` |
+| `Qwen3-1.7B-Base` | `1.72B` | `36,000B` | `3.7e23` | `0.6057` | `0.6316` | `0.712` | `0.731` | `0.723` | **`0.362`** | `0.542` | **`0.373`** | `100%` | `100%` / `0.415` | `67.4%` / `67.5%` | `52.3%` |
+| **`SmolLM2-1.7B`** 🏆 | `1.71B` | `11,000B` | `1.1e23` | **`0.5952`** | **`0.6148`** | **`0.691`** | **`0.682`** | **`0.707`** | `0.404` | **`0.516`** | `0.419` | `100%` | **`100%` / `0.256`** | **`73.0%`** / `73.2%` | **`56.3%`** |
+
+- **Takeaways:**
+  - **Vocab & data-mix efficiency at `1.7B`:** `SmolLM2-1.7B` (`11T` tok, `49K` English vocab → `94%` non-embedding params) beats `Qwen3-1.7B-Base` (`36T` tok, `151K` multilingual vocab → `82%` non-embedding params) on `composite_bpb` (`0.5952` vs `0.6057`), `web`/`edu`/`longdoc`/`math`, `ARC-Easy` (`73.0%` vs `67.4%`), and `HellaSwag` (`56.3%` vs `52.3%`) with `3.3×` fewer tokens, while `Qwen3-1.7B-Base` leads `code` (`0.362`) and `chat` (`0.373`).
+  - **Capacity beats extreme overtraining for world knowledge:** `OLMo-2-1B` (`1.48B`, `4T` tok) matches `Qwen3-0.6B-Base` (`0.60B`, `36T` tok) on `composite_bpb` (`0.668` vs `0.674`) while beating it by **`+15.8%` on `ARC-Easy` (`71.1%` vs `55.3%`)** and **`+8.4%` on `HellaSwag` (`55.7%` vs `47.3%`)** at `9×` fewer tokens.
