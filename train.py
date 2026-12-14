@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import time
 from dataclasses import asdict, dataclass
@@ -107,6 +108,7 @@ class TrainConfig:
     grad_clip: float = 1.0
     warmup_frac: float = 0.05          # 0% -> 5%: linear warmup
     cooldown_frac: float = 0.20        # 80% -> 100%: linear LR decay + Stage 2 data mix
+    lr_schedule: str = "wsd"           # "wsd" (warmup-stable-decay) or "cosine" (ideal for norm-pinned MuonH)
 
     # Precision, kernels & runtime
     seed: int = 42
@@ -170,10 +172,14 @@ def build_optimizer(model: GPT, cfg: TrainConfig, device: torch.device) -> torch
 
 
 def get_wsd_lr_mult(progress: float, cfg: TrainConfig) -> float:
-    """Warmup -> Stable -> Linear Decay (WSD) multiplier over progress in [0, 1]."""
+    """LR multiplier over progress in [0, 1] supporting WSD and Cosine schedules."""
     progress = max(0.0, min(1.0, progress))
     if cfg.warmup_frac > 0.0 and progress < cfg.warmup_frac:
         return progress / cfg.warmup_frac
+    if cfg.lr_schedule == "cosine":
+        t = (progress - cfg.warmup_frac) / max(1.0 - cfg.warmup_frac, 1e-6)
+        cos_decay = 0.5 * (1.0 + math.cos(math.pi * t))
+        return cfg.min_lr_ratio + (1.0 - cfg.min_lr_ratio) * cos_decay
     cooldown_start = 1.0 - cfg.cooldown_frac
     if cfg.cooldown_frac > 0.0 and progress > cooldown_start:
         t = (progress - cooldown_start) / cfg.cooldown_frac
@@ -581,6 +587,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--optimizer", type=str, default="muon", choices=["muon", "adamw"])
     p.add_argument("--lr", type=float, default=6e-4)
     p.add_argument("--min-lr-ratio", type=float, default=0.1)
+    p.add_argument("--lr-schedule", type=str, default="wsd", choices=["wsd", "cosine"])
     p.add_argument("--muon-lr", type=float, default=0.02)
     p.add_argument("--muon-wd", type=float, default=0.2)
     p.add_argument("--muon-hyperball", action="store_true", help="Beam-2 MuonH Frobenius norm-pinned 2D updates")
@@ -661,6 +668,7 @@ def parse_args() -> TrainConfig:
         optimizer=a.optimizer,
         lr=a.lr,
         min_lr_ratio=a.min_lr_ratio,
+        lr_schedule=a.lr_schedule,
         muon_lr=a.muon_lr,
         muon_wd=a.muon_wd,
         muon_hyperball=a.muon_hyperball,
