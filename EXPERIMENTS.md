@@ -197,3 +197,34 @@ Evaluated via `eval/hf_bpb_bench.py` on the **exact same 6-domain held-out UTF-8
 - **Takeaways:**
   - **Vocab & data-mix efficiency at `1.7B`:** `SmolLM2-1.7B` (`11T` tok, `49K` English vocab → `94%` non-embedding params) beats `Qwen3-1.7B-Base` (`36T` tok, `151K` multilingual vocab → `82%` non-embedding params) on `composite_bpb` (`0.5952` vs `0.6057`), `web`/`edu`/`longdoc`/`math`, `ARC-Easy` (`73.0%` vs `67.4%`), and `HellaSwag` (`56.3%` vs `52.3%`) with `3.3×` fewer tokens, while `Qwen3-1.7B-Base` leads `code` (`0.362`) and `chat` (`0.373`).
   - **Capacity beats extreme overtraining for world knowledge:** `OLMo-2-1B` (`1.48B`, `4T` tok) matches `Qwen3-0.6B-Base` (`0.60B`, `36T` tok) on `composite_bpb` (`0.668` vs `0.674`) while beating it by **`+15.8%` on `ARC-Easy` (`71.1%` vs `55.3%`)** and **`+8.4%` on `HellaSwag` (`55.7%` vs `47.3%`)** at `9×` fewer tokens.
+
+## Phase 9 — Sub-1.00 BPB Breakthrough (`v28`), Sandwich MoE-Frontend (`v30`), Official `LLM-JEPA` SFT (`v31`) & `460M` Scale-Up
+
+### 9a. 2-Hour Pre-Scale Ablation Sprint (`v28`–`v32b`, Talos RTX 5090, `$0`)
+
+| # | Run Name | Change / Scale | Steps / Tokens | tok/s | **`composite_bpb`** | `web` | `edu` | `longdoc` | `code` | `math` | `chat` | `pos_1024_2048` | Tier-2 Highlights |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 26 | `v26_muonh_cosine_lr025` *(ref)* | `101M`, `MuonH`+Cosine (`0.025`), `15m` | 1151 / 301.7M | 334.8k | `1.012860` | 1.0578 | 1.0839 | 1.0981 | 0.7780 | 1.0927 | 0.8630 | `1.0592` | Passkey@1800 `85%`, ICL8 `1.536`, ARC-E `35.1%`, HS `35.2%` |
+| **28** | **`v28_valres_x0_muonh`** 🏆 | **`v26` + Value Residual (`v0`) + `x0` Skip (`15m`)** | **1124 / 294.6M** | **326.9k** | **`0.995808`** 🏆 | **1.0458** | **1.0724** | **1.0823** | **0.7502** | **1.0704** | **0.8443** | **`1.0411`** 🏆 | **First sub-1.00 BPB in 15m (`-0.01705` BPB vs `v26`!)**; MCQ **`58.3%`**, ARC-E **`35.6%`**, **HellaSwag `36.1%`** 🏆, Passkey@1800 `65%` |
+| 29 | `v29_muonh_lr035_min002` | `v26` + hotter `MuonH` LR `0.035` + `min=0.02` (`15m`) | 1153 / 302.3M | 335.3k | `1.021765` | 1.0650 | 1.0912 | 1.1056 | 0.7894 | 1.1058 | 0.8715 | `1.0669` | Confirms `0.035` is too hot for `MuonH` (`+0.0089` worse than `0.025`, Passkey@1800 `45%`) |
+| 30 | `v30_sandwich_moe_jepa` | **`131.5M`/`103.2M` Sandwich MoE (`L0,1,11` MoE + Dense JEPA Trunk, `15m`)** | 998 / 261.6M | 290.1k | `1.020613` | 1.0666 | 1.0930 | 1.1042 | 0.7825 | 1.1029 | 0.8692 | `1.0651` | **`+45%` faster & `-0.0452` BPB better than full MoE `v13` (`1.0658`)**; beats `v27` on 15% fewer tokens; Passkey@1800 `60%`, HS `35.2%` |
+| **32a** | **`v32a_460m_vrx0_lr025`** | **`458M` (`24L/1280d`, `mb=8`, `524k`), `vr+x0`, `lr=0.025`, `20m`** | 215 / 112.7M | 93.1k (`78%` MFU) | **`1.328466`** | 1.3034 | 1.3187 | 1.3690 | 1.2576 | 1.5219 | 1.1661 | `1.3475` | **`-0.0666` BPB over `lr=0.018`**, smooth `gnorm` (`0.7→0.23`), 1s ICL already `78.1%` |
+| 32b | `v32b_460m_vrx0_lr018` | `458M` (`24L/1280d`, `mb=8`, `524k`), `vr+x0`, `lr=0.018`, `20m` | 214 / 112.2M | 93.0k (`78%` MFU) | `1.395018` | 1.3401 | 1.3542 | 1.4177 | 1.4121 | 1.6176 | 1.2204 | `1.3981` | Too conservative at `524k` batch; confirms `muon_lr=0.025` for `460M` flagship |
+
+- **Spontaneous Domain Specialization in `v30_sandwich_moe_jepa` (0 domain labels, uniform = `12.5%` across 8 experts):**
+  - **Input Frontend `L0`:** `code` routed **`45.3%` → `E2` + `31.7%` → `E1` (`77.0%` combined!)**, `longdoc` → **`E7` (`32.6%`)**, `math` → **`E5` (`25.1%`)**, `edu` → `E3/E7` (`18.6%`), `web` → `E4` (`17.9%`), `chat` → `E1` (`17.0%`).
+  - **Output Backend `L11`:** `code` routed **`42.3%` → `E7` + `35.6%` → `E2` (`77.9%` combined!)**, `math` → **`E3` (`34.1%`)**, `longdoc` → **`E2` (`27.6%`) + `E5` (`25.6%`)**.
+  - **Takeaway:** Unsupervised Sandwich MoE frontends/backends cleanly separate surface syntax (`code`, `math`, `longdoc`, `web/edu`) into dedicated experts while sharing a dense `MXFP8` JEPA middle trunk (`L2..L10`) at `89%` of dense throughput.
+
+- **`v31` Official `rbalestr-lab/llm-jepa` (`4D-mask 2×[PRED]`) vs Our JEPA-SFT Head-to-Head (`v26` base, `pre=0.7960`):**
+
+| Condition | Regime | Final `asst_bpb` | Best `asst_bpb` | Overfit Gap | Post-SFT 6-Dom BPB | Passkey@1800 | 1s/8s ICL | `MCQ-24` / `ARC-E` / `HS` |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| `low_v26_ce` | `500` ex, `150` steps | `0.9616` | `0.7455@25` | `+0.2161` | — | — | — | — |
+| `low_v26_infonce` (`w=0.25`) | `500` ex, `150` steps | `0.9482` | `0.7501@25` | `+0.1981` | — | — | — | — |
+| `low_v26_llmjepa_w02` *(Official)* | `500` ex, `150` steps | `0.9588` | `0.7485@25` | `+0.2104` | — | — | — | — |
+| **`low_v26_llmjepa_w10`** 🏆 *(Official)* | `500` ex, `150` steps | **`0.9330`** | `0.7573@25` | **`+0.1757`** (`-18.7%`) | — | — | — | — |
+| **`v26_muonh_sft`** 🏆 *(Ours, `w=0.2`)* | `25k` ex, `600` steps (`~110s`) | **`0.6301`** | **`0.6301@600`** | `0.0000` | **`1.0664`** | **`85%`** | **`90.6%` / `1.267`** | `50.0%` / `35.4%` / **`34.8%`** |
+| `full_v26_llmjepa_w02` *(Official, `w=0.2`)* | `25k` ex, `600` steps (`274s`) | `0.6304` | `0.6304@600` | `0.0000` | `1.0671` | **`85%`** | `84.4%` / `1.298` | **`58.3%`** / `35.3%` / `34.7%` |
+
+- **Takeaway:** Under extreme multi-epoch overfitting (`500` ex), Official `rbalestr-lab/llm-jepa` (`w=1.0`) is the strongest anti-overfitting regularizer (`0.9330` vs `0.9482` InfoNCE vs `0.9616` CE, `-18.7%` overfit). In full single-epoch SFT (`25k` ex), our zero-extra-pass Prompt→Response JEPA-SFT slightly beats Official `LLM-JEPA` (`0.6301` vs `0.6304`, better 6-dom retention & ICL) at **`2.5×` faster runtime** (`110s` vs `274s`).
