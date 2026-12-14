@@ -517,7 +517,8 @@ def run_benchmark(
 ) -> dict:
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
     if device.type == "cuda" and 0.0 < vram_fraction < 1.0:
-        torch.cuda.set_per_process_memory_fraction(vram_fraction, device)
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        torch.cuda.set_per_process_memory_fraction(vram_fraction, dev_idx)
     t0 = time.time()
     print(f"\n=== HF Benchmark: {model_id}" + (f" @{revision}" if revision else "") + f" ({dtype}) ===", flush=True)
 
