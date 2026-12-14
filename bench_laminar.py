@@ -135,14 +135,14 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
         torch.cuda.synchronize()
         return (time.perf_counter() - t0) * 1000.0 / iters
 
-    # 1a. Cross-Entropy (4096 x 32768 BF16 Fwd+Bwd — apples-to-apples)
+    # 1a. Cross-Entropy (4096 x 32768 BF16 Fwd+Bwd vs PyTorch, plus 8192 x 32768 vs Triton in-place CE)
     M, V = 4096, 32768
     logits = torch.randn(M, V, device=device, dtype=torch.bfloat16)
     targets = torch.randint(0, V, (M,), device=device, dtype=torch.long)
     ref_logits = logits.detach().float().requires_grad_(True)
     ref_loss = F.cross_entropy(ref_logits, targets, reduction="mean")
     ref_loss.backward()
-    lam_losses, lam_dlogits = laminar_ce_chunk(logits, targets, 1.0 / M, write_grad=True)
+    lam_losses, lam_dlogits = laminar_ce_chunk(logits.clone(), targets, 1.0 / M, write_grad=True, inplace=True)
     ce_loss_err = abs(lam_losses.mean().item() - ref_loss.item())
     ce_grad_err = (lam_dlogits.float() - ref_logits.grad).abs().max().item()
     logits_req = logits.detach().requires_grad_(True)
@@ -150,8 +150,30 @@ def run_cuda_bench(args: argparse.Namespace) -> None:
         logits_req.grad = None
         F.cross_entropy(logits_req, targets, reduction="mean").backward()
     ms_ce_pt = bench_ms(_pt_ce_fb)
-    ms_ce_lam = bench_ms(lambda: laminar_ce_chunk(logits, targets, 1.0 / M, write_grad=True))
-    print(f"  CE (4096x32K BF16 Fwd+Bwd): loss_err={ce_loss_err:.2e} grad_err={ce_grad_err:.2e} | PyTorch={ms_ce_pt:.3f}ms vs Laminar={ms_ce_lam:.3f}ms ({ms_ce_pt/ms_ce_lam:.2f}x)")
+    ce_buf = logits.clone()
+    ms_ce_lam_inp = bench_ms(lambda: laminar_ce_chunk(ce_buf, targets, 1.0 / M, write_grad=True, inplace=True))
+    ms_ce_lam_oop = bench_ms(lambda: laminar_ce_chunk(logits, targets, 1.0 / M, write_grad=True, inplace=False))
+    print(
+        f"  CE (4096x32K BF16 Fwd+Bwd): loss_err={ce_loss_err:.2e} grad_err={ce_grad_err:.2e} "
+        f"| PyTorch={ms_ce_pt:.3f}ms vs Laminar(inplace)={ms_ce_lam_inp:.3f}ms ({ms_ce_pt/ms_ce_lam_inp:.2f}x) "
+        f"[oop={ms_ce_lam_oop:.3f}ms]"
+    )
+
+    from ops import HAS_TRITON, _ce_fwd_bwd_inplace_kernel
+    if HAS_TRITON:
+        M8 = 8192
+        l8 = torch.randn(M8, V, device=device, dtype=torch.bfloat16)
+        t8 = torch.randint(0, V, (M8,), device=device, dtype=torch.long)
+        losses_tr = torch.empty(M8, device=device, dtype=torch.float32)
+        def _triton_ce():
+            _ce_fwd_bwd_inplace_kernel[(M8,)](
+                l8, t8, losses_tr, V, l8.stride(0), 1.0 / M8, WRITE_GRAD=True, BLOCK_V=2048, num_warps=8
+            )
+        ms_tr_ce = bench_ms(_triton_ce)
+        ms_lam_ce8 = bench_ms(lambda: laminar_ce_chunk(l8, t8, 1.0 / M8, write_grad=True, inplace=True))
+        print(
+            f"  CE (8192x32K In-Place)    : Triton={ms_tr_ce:.3f}ms vs Laminar(inplace)={ms_lam_ce8:.3f}ms ({ms_tr_ce/ms_lam_ce8:.2f}x)"
+        )
 
     # 1b. RMSNorm (32768 x 768 BF16 Fwd+Bwd)
     x_rms = torch.randn(32768, 768, device=device, dtype=torch.bfloat16, requires_grad=True)

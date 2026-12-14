@@ -149,10 +149,14 @@ def laminar_ce_chunk(
     targets_i64: torch.Tensor,
     grad_scale: float,
     write_grad: bool = True,
+    inplace: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """
     Run Laminar's 2-pass online Cross-Entropy kernel on a BF16 `(M, V)` logits chunk,
     sharing upstream `laminar.torch_backend._HUB` cubin cache & `CudaKernelRunner`.
+
+    When `inplace=True` (default), overwrites `logits_bf16` in-place with `d_logits`
+    (matching upstream `bc89040` and avoiding the `[M, V]` BF16 gradient allocation).
 
     Returns:
       losses:   `(M,)` float32 per-row NLL (0.0 on ignored/negative targets)
@@ -178,7 +182,7 @@ def laminar_ce_chunk(
 
     t_u32 = torch.where(targets_i64 < 0, -1, targets_i64).to(torch.int32).contiguous()
     losses = torch.empty((M,), device=logits_c.device, dtype=torch.float32)
-    d_logits = torch.empty_like(logits_c) if write_grad else logits_c
+    d_logits = logits_c if (inplace or not write_grad) else torch.empty_like(logits_c)
 
     c_args = [
         ctypes.c_uint64(int(logits_c.data_ptr())),
@@ -300,26 +304,14 @@ def laminar_varlen_causal_attn(
 
 
 def register_laminar_torch_backend(laminar_root: str | None = None) -> dict[str, Any]:
-    """Register autograd-safe `laminar` and Inductor-compiled `laminar-inductor` backends.
+    """Register upstream autograd-safe `laminar` and hybrid `laminar-inductor` backends.
 
-    Note: Upstream `laminar` 1ffe92c's `laminar-inductor` calls `compile_fx_inner` inside
-    a manual `aot_autograd`, which raises `InductorError (both a fallback and a decomp
-    for same op: aten.t.default)` on PyTorch 2.x and silently falls back to eager.
-    Here we register `laminar` from upstream and register `laminar-inductor` directly via
-    `torch._inductor.compile_fx` so Inductor compiles the full graph around Laminar's
-    opaque `torch.library.custom_op` kernels with zero eager fallback.
+    Requires `hxyulin/laminar >= bc89040` where `laminar-inductor` hands off directly to
+    `torch._inductor.compile_fx` after Laminar high-level op rewrites.
     """
     lam = import_laminar(laminar_root)
-    compiler = lam.register_torch_backend("laminar", register_inductor_hybrid=False)
-
-    if not _STATE["registered"]:
-        import torch._dynamo as dynamo
-        from torch._inductor import compile_fx
-
-        existing = set(dynamo.list_backends(exclude_tags=()))
-        if "laminar-inductor" not in existing:
-            dynamo.register_backend(compiler_fn=compile_fx, name="laminar-inductor")
-        _STATE["registered"] = True
+    compiler = lam.register_torch_backend("laminar", register_inductor_hybrid=True)
+    _STATE["registered"] = True
 
     return {
         "compiler": compiler,
