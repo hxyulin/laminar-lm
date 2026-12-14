@@ -124,3 +124,20 @@ Using our winning **`v16` VICReg + Multi-Horizon (`+32/+64/+128`, `w=0.6`, `reg=
 |---|---:|---:|---:|---:|
 | `v18_100m_jepa_vicreg_1h_sft` | `100.8M` (`12L/768d`, `3:1` GQA) | **`53.2 ms`** | `1,053` / **`5,511 tok/s`** | **`225.1` / `219.4 tok/s`** |
 | `v19_300m_jepa_vicreg_90m_sft` | `298.2M` (`24L/1024d`, `4:1` GQA) | **`132.2 ms`** | `1,664` / **`3,461 tok/s`** | **`100.9` / `96.1 tok/s`** |
+
+## Phase 7 — MFU Kernel Push (`d243ef2`) & Beam-2 Pretraining Recipe Ablations (`v20`–`v23`)
+
+All runs use the optimized RTX 5090 stack (`d243ef2`: zero-graph-break `flash_varlen_attn`, fused `ReLU²` MLP fwd+bwd MXFP8 dual-quant, BF16 residual stream, `use_fast_accum=True`, MXFP8 weight cache, `laminar-inductor` + Laminar in-place CE `bc89040`), `100.8M` infer params (`103.14M` train with `v16` VICReg JEPA `h=1,2,4`, `w=0.6`, `reg=0.05`), `900s` budget on Talos (`$0`).
+
+| # | Run Name | Recipe / Change | Steps / Tokens | tok/s (BF16-eq MFU) | **`composite_bpb`** | `web` | `edu` | `longdoc` | `code` | `math` | `chat` | `pos_1024_2048` | Notes / Diagnosis |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 16 | `v16_jepa_vicreg_w06` *(Phase 6 ref)* | Prior stack (`290k tok/s`) | 997 / 261.4M | 290.0k (58.5%) | `1.037014` | 1.0861 | 1.1101 | 1.1243 | 0.7966 | 1.1102 | 0.8886 | `1.0865` | Passkey `100/100/100/80%` |
+| **20** | **`v20_fast_jepa_v16`** 🏆 | **Fast stack (`d243ef2` + Laminar CE) + NorMuon (`lr=0.02`)** | **1172 / 307.2M** | **340.9k (68.5%)** | **`1.025003`** 🏆 | **1.0742** | **1.0990** | **1.1164** | **0.7853** | **1.0955** | **0.8705** | **`1.0788`** | **New 15m dense record (`-0.0120` BPB vs `v16`)**; Passkey `100/100/95/70%`, 8-shot ICL `3.1%`, MCQ `50%`, ARC-E `37.4%` raw / `33.3%` norm, HellaSwag `34.5%` |
+| 21 | `v21_muonh_jepa` | Beam-2 `MuonH` Frobenius Hyperball (`lr=0.03`, `wd=0`) | 1170 / 306.7M | 340.5k (68.4%) | `1.087153` | 1.1348 | 1.1560 | 1.1786 | 0.8545 | 1.1605 | 0.9322 | `1.1417` | Won at step 100 (`5.65` vs `5.74`), then `gnorm` climbed to `10.3`: pinning `c_proj` to tiny `0.02/√(2L)` init radius starved residual growth |
+| 22 | `v22_muonh_rowpin_jepa` | `MuonH` + tied `wte`/`lm_head` row-norm pin (`r0=0.544`) | 1172 / 307.2M | 341.1k (68.5%) | `1.193768` | 1.2411 | 1.2588 | 1.2801 | 0.9772 | 1.2654 | 1.0333 | `1.2404` | Pinning tied `lm_head` rows to `0.544` without a learnable logit scale capped max logit sharpness |
+| 23 | `v23_sphere1_muonh_jepa` | `v22` + 1-stream `nGPT` spherical residual (`mhc_streams=1`) | 1140 / 298.8M | 331.7k (66.7%) | `1.191381` | 1.2400 | 1.2568 | 1.2763 | 0.9717 | 1.2615 | 1.0358 | `1.2367` | Slightly beat `v22` (`-0.0024` BPB) at `332k tok/s`, but still bottlenecked by `embed_row_pin` logit ceiling |
+
+- **Phase-7 Key Findings:**
+  1. **Systems MFU directly converts to quality:** Jumping `58.5% → 68.5%` MFU (`+17.6%` tokens in 15m) dropped `composite_bpb` by **`-0.0120` BPB** (`1.037014 → 1.025003`) across every single domain with zero accuracy loss from BF16 residuals or `use_fast_accum=True`.
+  2. **Why naive Hyperball pinning failed past step 100 (actionable for future `MuonH`):** (a) Pinning `c_proj` to its tiny `0.02/√(2L)` residual-init Frobenius radius starves block output magnitude and drives `gnorm` to `10.3` — `MuonH` requires uniform `1/√d_in` radii paired with learnable residual/branch scales, and (b) pinning tied `wte`/`lm_head` rows to `0.544` caps softmax logit dynamic range unless paired with a learnable `logit_scale` temperature.
+  3. **30-step sanity rejections:** `SiTU-GLU` (`317.9k tok/s`, `loss@30 = 7.12` vs `ReLU²` `6.28`) and 4-stream Cayley `hyperball` (`145.2k tok/s`, `-0.034` nats iso-tok @30 but `2.4×` slower wall-clock) did not beat our fused `ReLU²` + standard residual recipe on wall-clock efficiency.
