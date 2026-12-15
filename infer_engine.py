@@ -400,6 +400,27 @@ class FastBlock(nn.Module):
 
         self.register_buffer("ones_d", torch.ones(self.n_embd, dtype=self.w_qkv.dtype))
 
+    @torch.no_grad()
+    def sync_from_block(self, src_block) -> None:
+        """In-place GPU weight sync (preserves tensor addresses for CUDA Graph safety)."""
+        dt = self.w_qkv.dtype
+        self.w_qkv.copy_(src_block.attn.c_attn.weight.detach().to(dt))
+        self.w_o.copy_(src_block.attn.c_proj.weight.detach().to(dt))
+        if self.w_gate is not None and src_block.attn.c_gate is not None:
+            self.w_gate.copy_(src_block.attn.c_gate.weight.detach().to(dt))
+        self.w_fc.copy_(src_block.mlp.c_fc.weight.detach().to(dt))
+        self.w_mlp_proj.copy_(src_block.mlp.c_proj.weight.detach().to(dt))
+        if self.v_lam is not None and getattr(src_block.attn, "v_lambda_logit", None) is not None:
+            v_lam = torch.sigmoid(src_block.attn.v_lambda_logit.detach().float()).view(1, self.n_kv_head, 1, 1)
+            self.v_lam.copy_(v_lam.to(dt))
+            self.v_one_minus_lam.copy_((1.0 - v_lam).to(dt))
+        if self.alpha_attn is not None and getattr(src_block, "alpha_attn", None) is not None:
+            self.alpha_attn.copy_(src_block.alpha_attn.detach().to(dt))
+            self.alpha_mlp.copy_(src_block.alpha_mlp.detach().to(dt))
+        if self.x0_lambda_r is not None and getattr(src_block, "x0_lambda_r", None) is not None:
+            self.x0_lambda_r.copy_(src_block.x0_lambda_r.detach().to(dt))
+            self.x0_lambda_0.copy_(src_block.x0_lambda_0.detach().to(dt))
+
     def _rms_norm(self, x: torch.Tensor) -> torch.Tensor:
         if self.use_laminar_rms and x.is_cuda and x.dtype == torch.bfloat16:
             return torch.ops.laminar.rms_norm_fwd(x, self.ones_d, 1e-6, False)
@@ -587,6 +608,18 @@ class FastDecodeModel(nn.Module):
         self.register_buffer("rope_cos", freqs.cos().to(self.wte.dtype).view(1, 1, self.seq_len, half))
         self.register_buffer("rope_sin", freqs.sin().to(self.wte.dtype).view(1, 1, self.seq_len, half))
 
+    @torch.no_grad()
+    def sync_from_gpt(self, src: GPT) -> None:
+        """In-place GPU weight sync from a live training GPT instance (CUDA-Graph safe)."""
+        dt = self.wte.dtype
+        self.wte.copy_(src.wte.weight.detach().to(dt))
+        if not self.cfg.tie_weights:
+            self.lm_head_w.copy_(src.lm_head.weight.detach().to(dt))
+        if self.logit_scale is not None and getattr(src, "logit_scale", None) is not None:
+            self.logit_scale.copy_(src.logit_scale.detach().to(dt))
+        for dst_blk, src_blk in zip(self.blocks, src.blocks):
+            dst_blk.sync_from_block(src_blk)
+
     def _final_rms(self, x: torch.Tensor) -> torch.Tensor:
         if self.use_laminar_rms and x.is_cuda and x.dtype == torch.bfloat16:
             return torch.ops.laminar.rms_norm_fwd(x, self.ones_d, 1e-6, False)
@@ -739,6 +772,12 @@ class LaminarInferenceEngine:
                 self.model.prefill(dummy, 4, slot1.k_cache, slot1.v_cache)
             torch.cuda.synchronize()
         self.load_ms = round((time.perf_counter() - t0) * 1e3, 1)
+
+    @torch.no_grad()
+    def sync_weights_from(self, src: GPT) -> None:
+        """Hot-sync policy weights from a live GPT into CUDA-Graph buffers & clear stale KV prefix blocks."""
+        self.model.sync_from_gpt(src)
+        self.prefix_cache.clear()
 
     def _get_slot(self, batch_size: int) -> _CapturedBatch:
         if batch_size in self._slots:
@@ -973,6 +1012,7 @@ class LaminarInferenceEngine:
             "decode_ms": round(dec_s * 1e3, 2),
             "agg_tok_per_s": round(total_gen / max(dec_s, 1e-6), 1),
             "per_stream_tok_per_s": round((total_gen / max(n_rollouts, 1)) / max(dec_s, 1e-6), 1),
+            "completion_ids": out_ids,
             "completions": [self.tok.decode(ids) for ids in out_ids],
         }
 
