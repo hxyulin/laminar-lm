@@ -843,7 +843,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--jepa-temp", type=float, default=0.1)
     p.add_argument("--jepa-reg-weight", type=float, default=0.0)
     p.add_argument("--jepa-ctx-layer", type=int, default=-1)
-    p.add_argument("--jepa-pool", type=str, default="mean", choices=["mean", "attn"])
+    p.add_argument("--jepa-pool", type=str, default="mean", choices=["mean", "attn", "salience", "bpe_idf"])
     p.add_argument("--jepa-ema-layers", type=int, default=0)
     p.add_argument("--jepa-ema-decay", type=float, default=0.996)
     p.add_argument("--jepa-diff-depth", type=int, default=3)

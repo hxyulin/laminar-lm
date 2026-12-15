@@ -110,7 +110,7 @@ class GPTConfig:
     jepa_temp: float = 0.1       # InfoNCE temperature when jepa_mode == "infonce"
     jepa_reg_weight: float = 0.0 # VICReg / LeJEPA variance+covariance anti-collapse regularizer weight
     jepa_ctx_layer: int = -1     # Context tap layer (-1 = final ln_f; 1..n_layer = tap after block k-1)
-    jepa_pool: str = "mean"      # Span pooling: "mean" (unweighted) or "attn" (learned query attention-pool)
+    jepa_pool: str = "mean"      # Span pooling: "mean", "attn", "salience" (target-only deviation), or "bpe_idf" (target-only rarity)
     jepa_ema_layers: int = 0     # Top-K blocks mirrored as no_grad EMA target encoder (0 = online stop-grad)
     jepa_ema_decay: float = 0.996  # EMA momentum for target encoder updates
     jepa_diff_depth: int = 3     # Depth of AdaLN-Zero Flow-Matching MLP head
@@ -1594,10 +1594,25 @@ class GPT(nn.Module):
                 bos_prefix = has_bos.cumsum(dim=1)
 
             if self.jepa_pool_q is not None:
-                # Idea 2: Learned attention-pooling focuses each span latent on high-information tokens
+                # Learned attention-pooling (works best with mid-layer --jepa-ctx-layer to avoid ln_f AR conflict)
                 w_ctx = F.softmax(self.jepa_pool_q(F.rms_norm(x_ctx_spans, (self.cfg.n_embd,))), dim=2)
                 span_end = (w_ctx * x_ctx_spans).sum(dim=2)
                 w_tgt = F.softmax(self.jepa_pool_q(F.rms_norm(x_tgt_spans, (self.cfg.n_embd,))).detach(), dim=2)
+                span_mean = (w_tgt * x_tgt_spans).sum(dim=2)
+            elif self.cfg.jepa_pool == "salience":
+                # v40 rescue (1a): keep causal span_end intact, weight target span by detached residual-deviation saliency
+                span_end = x_ctx_spans[:, :, -1, :]
+                mean_t = x_tgt_spans.mean(dim=2, keepdim=True)
+                dev = (x_tgt_spans - mean_t).float().norm(dim=-1, keepdim=True)
+                dev_z = (dev - dev.mean(dim=2, keepdim=True)) / dev.std(dim=2, keepdim=True).clamp_min(1e-4)
+                w_tgt = F.softmax(dev_z, dim=2).to(x_tgt_spans.dtype)
+                span_mean = (w_tgt * x_tgt_spans).sum(dim=2)
+            elif self.cfg.jepa_pool == "bpe_idf" and idx is not None:
+                # v40 rescue (1b): keep causal span_end intact, weight target span by deterministic BPE merge-rarity
+                span_end = x_ctx_spans[:, :, -1, :]
+                tok_spans = idx[:, :T_use].view(B, N, S).float()
+                raw_w = torch.log1p(tok_spans / 256.0).clamp_min(0.1).unsqueeze(-1)
+                w_tgt = (raw_w / raw_w.sum(dim=2, keepdim=True)).to(x_tgt_spans.dtype)
                 span_mean = (w_tgt * x_tgt_spans).sum(dim=2)
             else:
                 span_end = x_ctx_spans[:, :, -1, :]     # (B, N, D) causal end-of-span state
