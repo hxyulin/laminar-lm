@@ -891,12 +891,25 @@ class Block(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.resid_type == "mhc":
             x_in, h_res, h_post = self.mhc_1.pre_mix(x)
-            y = self.attn(self.ln_1(x_in), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+            v_out = None
+            if return_v and self.mixer_kind not in ("D", "K"):
+                y, v_out = self.attn(
+                    self.ln_1(x_in), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, return_v=True, attn_mask=attn_mask
+                )
+            else:
+                y = self.attn(self.ln_1(x_in), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask)
+            if self.alpha_attn is not None:
+                y = self.alpha_attn.to(y.dtype) * y
             x = self.mhc_1.post_mix(x, y, h_res, h_post)
 
             x_in, h_res, h_post = self.mhc_2.pre_mix(x)
             y = self.mlp(self.ln_2(x_in))
+            if self.alpha_mlp is not None:
+                y = self.alpha_mlp.to(y.dtype) * y
             x = self.mhc_2.post_mix(x, y, h_res, h_post)
+            if return_v:
+                assert v_out is not None
+                return x, v_out
             return x
         if self.resid_type == "hyperball":
             x_in = self.hb_1.pre_mix(x)
@@ -1424,11 +1437,22 @@ class GPT(nn.Module):
             partial: torch.Tensor | None = None
             for i, block in enumerate(self.blocks):
                 h = block.attnres_1(v_hist, k_hist, partial)
-                out_attn = block.attn(block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+                if self.cfg.use_value_residual and i == 0 and block.mixer_kind not in ("D", "K"):
+                    out_attn, v0 = block.attn(
+                        block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask
+                    )
+                else:
+                    out_attn = block.attn(
+                        block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask
+                    )
+                if block.alpha_attn is not None:
+                    out_attn = block.alpha_attn.to(out_attn.dtype) * out_attn
                 partial = out_attn if partial is None else (partial + out_attn)
 
                 h = block.attnres_2(v_hist, k_hist, partial)
                 out_mlp = block.mlp(block.ln_2(h))
+                if block.alpha_mlp is not None:
+                    out_mlp = block.alpha_mlp.to(out_mlp.dtype) * out_mlp
                 partial = partial + out_mlp
 
                 if (i + 1) % block_size == 0 or (i + 1) == self.cfg.n_layer:
@@ -1439,8 +1463,13 @@ class GPT(nn.Module):
         elif self.cfg.resid_type == "mhc":
             # DeepSeek mHC: expand into n parallel streams, collapse by mean before ln_f
             x_streams = x.unsqueeze(-2).expand(-1, -1, self.cfg.mhc_streams, -1).contiguous()
-            for block in self.blocks:
-                x_streams = block(x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+            for i, block in enumerate(self.blocks):
+                if self.cfg.use_value_residual and i == 0 and block.mixer_kind not in ("D", "K"):
+                    x_streams, v0 = block(
+                        x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask
+                    )
+                else:
+                    x_streams = block(x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask)
             x = x_streams.mean(dim=-2)
         elif self.cfg.resid_type == "hyperball":
             # Beam-2 L2 norm-pinned spherical residual (1-stream nGPT fast path or n-stream Cayley)
