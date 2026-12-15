@@ -192,19 +192,24 @@ def _parse_hermes_examples(raw_cache: str, max_examples: int = 4500) -> Tuple[Li
             if len(convs) < 3:
                 continue
             sys_val = convs[0].get("value", "")
-            m_tools = tools_re.search(sys_val)
-            if not m_tools:
-                continue
-            try:
-                raw_t = json.loads(m_tools.group(1))
-            except Exception:
+            raw_t = None
+            for cand in tools_re.findall(sys_val):
+                cand_s = cand.strip()
+                if not cand_s:
+                    continue
+                try:
+                    raw_t = json.loads(cand_s)
+                    break
+                except Exception:
+                    continue
+            if raw_t is None:
                 continue
             tools = _compact_tool_list(raw_t)
-            if not tools or len(tools) > 6:
+            if not tools or len(tools) > 8:
                 continue
             tool_names = [t["name"] for t in tools]
             sys_msg = _make_tool_system(tools)
-            if len(sys_msg) > 2200:
+            if len(sys_msg) > 3400:
                 continue
 
             messages: List[dict] = [{"role": "system", "content": sys_msg}]
@@ -239,7 +244,7 @@ def _parse_hermes_examples(raw_cache: str, max_examples: int = 4500) -> Tuple[Li
                         messages.append({"role": "assistant", "content": val})
 
             total_chars = sum(len(m["content"]) for m in messages)
-            if not ok or len(messages) < 3 or total_chars > 3600:
+            if not ok or len(messages) < 3 or total_chars > 4600:
                 continue
             sft_rows.append({"skill": "tool", "messages": messages, "meta": {"source": f"hermes:{fname}"}})
             if first_calls is not None and len(messages) >= 3 and messages[1]["role"] == "user":
@@ -832,13 +837,13 @@ def main():
     tool_grpo_all = h_grpo + g_grpo
     rng.shuffle(tool_sft)
     rng.shuffle(tool_grpo_all)
-    # Hold out 300 balanced tool items strictly for eval_tool.jsonl
+    # Hold out 300 balanced tool items strictly for eval_tool.jsonl (keyed by (sys, user) pair!)
     eval_tool_pos = [x for x in tool_grpo_all if x["gold_calls"]][:200]
     eval_tool_neg = [x for x in tool_grpo_all if not x["gold_calls"]][:100]
     eval_tool = eval_tool_pos + eval_tool_neg
-    eval_tool_prompts = {x["messages"][1]["content"] for x in eval_tool}
-    tool_sft = [x for x in tool_sft if x["messages"][1]["content"] not in eval_tool_prompts]
-    tool_grpo = [x for x in tool_grpo_all if x["messages"][1]["content"] not in eval_tool_prompts][:4000]
+    eval_tool_keys = {(x["messages"][0]["content"][:300], x["messages"][1]["content"]) for x in eval_tool}
+    tool_sft = [x for x in tool_sft if (x["messages"][0]["content"][:300], x["messages"][1]["content"]) not in eval_tool_keys]
+    tool_grpo = [x for x in tool_grpo_all if (x["messages"][0]["content"][:300], x["messages"][1]["content"]) not in eval_tool_keys][:4000]
     print(f"  tool SFT: {len(tool_sft)} | GRPO: {len(tool_grpo)} | eval: {len(eval_tool)}", flush=True)
 
     print("=== 3/4 Loading Concise <|think|> CoT (GSM8K + Programmatic) ===", flush=True)
