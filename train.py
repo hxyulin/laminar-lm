@@ -52,6 +52,7 @@ class TrainConfig:
     rope_base: float = 100000.0
     norm_type: str = "rmsnorm"
     use_qk_norm: bool = True
+    use_value_norm: bool = False
     mlp_act: str = "relu2"
     use_attn_gate: bool = True
     use_doc_mask: bool = True
@@ -88,6 +89,7 @@ class TrainConfig:
     jepa_temp: float = 0.1
     jepa_reg_weight: float = 0.0
     jepa_ctx_layer: int = -1
+    jepa_pool: str = "mean"
     jepa_ema_layers: int = 0
     jepa_ema_decay: float = 0.996
     jepa_diff_depth: int = 3
@@ -342,6 +344,7 @@ def train(cfg: TrainConfig) -> None:
         rope_base=cfg.rope_base,
         norm_type=cfg.norm_type,
         use_qk_norm=cfg.use_qk_norm,
+        use_value_norm=cfg.use_value_norm,
         mlp_act=cfg.mlp_act,
         use_attn_gate=cfg.use_attn_gate,
         use_doc_mask=cfg.use_doc_mask,
@@ -377,6 +380,7 @@ def train(cfg: TrainConfig) -> None:
         jepa_temp=cfg.jepa_temp,
         jepa_reg_weight=cfg.jepa_reg_weight,
         jepa_ctx_layer=cfg.jepa_ctx_layer,
+        jepa_pool=cfg.jepa_pool,
         jepa_ema_layers=cfg.jepa_ema_layers,
         jepa_ema_decay=cfg.jepa_ema_decay,
         jepa_diff_depth=cfg.jepa_diff_depth,
@@ -798,6 +802,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--rope-base", type=float, default=100000.0)
     p.add_argument("--norm-type", type=str, default="rmsnorm", choices=["rmsnorm", "layernorm"])
     p.add_argument("--no-qk-norm", action="store_true")
+    p.add_argument("--value-norm", action="store_true", help="Inkling-2-Mini parameterless RMSNorm on V per head")
     p.add_argument("--mlp-act", type=str, default="relu2", choices=["relu2", "situglu", "gelu"])
     p.add_argument("--no-attn-gate", action="store_true")
     p.add_argument("--no-doc-mask", action="store_true")
@@ -819,6 +824,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--jepa-temp", type=float, default=0.1)
     p.add_argument("--jepa-reg-weight", type=float, default=0.0)
     p.add_argument("--jepa-ctx-layer", type=int, default=-1)
+    p.add_argument("--jepa-pool", type=str, default="mean", choices=["mean", "attn"])
     p.add_argument("--jepa-ema-layers", type=int, default=0)
     p.add_argument("--jepa-ema-decay", type=float, default=0.996)
     p.add_argument("--jepa-diff-depth", type=int, default=3)
@@ -898,6 +904,7 @@ def parse_args() -> TrainConfig:
         rope_base=a.rope_base,
         norm_type=a.norm_type,
         use_qk_norm=not a.no_qk_norm,
+        use_value_norm=a.value_norm,
         mlp_act=a.mlp_act,
         use_attn_gate=not a.no_attn_gate,
         use_doc_mask=not a.no_doc_mask,
@@ -919,6 +926,7 @@ def parse_args() -> TrainConfig:
         jepa_temp=a.jepa_temp,
         jepa_reg_weight=a.jepa_reg_weight,
         jepa_ctx_layer=a.jepa_ctx_layer,
+        jepa_pool=a.jepa_pool,
         jepa_ema_layers=a.jepa_ema_layers,
         jepa_ema_decay=a.jepa_ema_decay,
         jepa_diff_depth=a.jepa_diff_depth,

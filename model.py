@@ -64,6 +64,7 @@ class GPTConfig:
     rope_base: float = 100000.0  # High RoPE base (100k) for clean long-context extrapolation
     norm_type: str = "rmsnorm"   # "rmsnorm" (parameterless F.rms_norm) or "layernorm"
     use_qk_norm: bool = True     # RMSNorm on Q and K after RoPE (stabilizes attention logits)
+    use_value_norm: bool = False # Inkling-2-Mini parameterless RMSNorm on V per head
     mlp_act: str = "relu2"       # "relu2" (ReLU^2), "situglu" (Beam 2 SiTU-GLU), or "gelu"
     use_attn_gate: bool = True   # Per-head sigmoid attention gate (2 * sigmoid(gate), zero-init)
     use_doc_mask: bool = True    # Strict intra-document causal masking (FlashAttention varlen)
@@ -104,6 +105,7 @@ class GPTConfig:
     jepa_temp: float = 0.1       # InfoNCE temperature when jepa_mode == "infonce"
     jepa_reg_weight: float = 0.0 # VICReg / LeJEPA variance+covariance anti-collapse regularizer weight
     jepa_ctx_layer: int = -1     # Context tap layer (-1 = final ln_f; 1..n_layer = tap after block k-1)
+    jepa_pool: str = "mean"      # Span pooling: "mean" (unweighted) or "attn" (learned query attention-pool)
     jepa_ema_layers: int = 0     # Top-K blocks mirrored as no_grad EMA target encoder (0 = online stop-grad)
     jepa_ema_decay: float = 0.996  # EMA momentum for target encoder updates
     jepa_diff_depth: int = 3     # Depth of AdaLN-Zero Flow-Matching MLP head
@@ -182,6 +184,7 @@ class CausalSelfAttention(nn.Module):
         self.head_dim = cfg.n_embd // cfg.n_head
         self.dropout = cfg.dropout
         self.use_qk_norm = cfg.use_qk_norm
+        self.use_value_norm = cfg.use_value_norm
         self.use_attn_gate = cfg.use_attn_gate
         # Sliding-Window Attention on non-global layers (Gemma-3 / Qwen3 3:1 hybrid)
         is_global = (cfg.swa_window <= 0) or ((layer_idx + 1) % max(cfg.swa_global_every, 1) == 0) or (layer_idx == cfg.n_layer - 1)
@@ -258,10 +261,12 @@ class CausalSelfAttention(nn.Module):
                 q = apply_rope(q, cos, sin)
                 k = apply_rope(k, cos, sin)
 
-        # 1c. Apply QK-Norm (RMSNorm per head) to stabilize attention logits
+        # 1c. Apply QK-Norm (and optional Inkling-2-Mini Value-Norm) per head
         if self.use_qk_norm:
             q = F.rms_norm(q, (self.head_dim,))
             k = F.rms_norm(k, (self.head_dim,))
+        if self.use_value_norm:
+            v = F.rms_norm(v, (self.head_dim,))
 
         # 1d. Optional Value Residual (mix current layer V with layer-0 V)
         v_raw = v if return_v else None
@@ -1089,6 +1094,7 @@ class GPT(nn.Module):
         # Optional Hybrid AR + LLM-JEPA / Diffusion-JEPA predictor (training only; 0 eval/inference cost)
         self._jepa_horizons = tuple(int(h) for h in cfg.jepa_horizons.split(",") if h.strip()) if cfg.use_jepa else ()
         self.jepa_horizon_emb = None
+        self.jepa_pool_q = nn.Linear(cfg.n_embd, 1, bias=False) if (cfg.use_jepa and cfg.jepa_pool == "attn") else None
         if cfg.use_jepa:
             if cfg.jepa_mode == "diffusion":
                 self.jepa_pred = DiffJEPAPredictor(
@@ -1465,8 +1471,15 @@ class GPT(nn.Module):
                 has_bos = idx[:, :T_use].view(B, N, S).eq(self.cfg.bos_token_id).any(dim=-1).int()
                 bos_prefix = has_bos.cumsum(dim=1)
 
-            span_end = x_ctx_spans[:, :, -1, :]         # (B, N, D) causal end-of-span state
-            span_mean = x_tgt_spans.mean(dim=2)         # (B, N, D) target span semantic mean
+            if self.jepa_pool_q is not None:
+                # Idea 2: Learned attention-pooling focuses each span latent on high-information tokens
+                w_ctx = F.softmax(self.jepa_pool_q(F.rms_norm(x_ctx_spans, (self.cfg.n_embd,))), dim=2)
+                span_end = (w_ctx * x_ctx_spans).sum(dim=2)
+                w_tgt = F.softmax(self.jepa_pool_q(F.rms_norm(x_tgt_spans, (self.cfg.n_embd,))).detach(), dim=2)
+                span_mean = (w_tgt * x_tgt_spans).sum(dim=2)
+            else:
+                span_end = x_ctx_spans[:, :, -1, :]     # (B, N, D) causal end-of-span state
+                span_mean = x_tgt_spans.mean(dim=2)     # (B, N, D) target span semantic mean
 
             jepa_losses = []
             for h_idx, h_step in enumerate(self._jepa_horizons):
