@@ -438,3 +438,13 @@ Dropped external `20.5 GB` donor PLE tables from core reproducible pretraining t
 | `kda_3to1` (`fla`) | `78.4k` / `1.7` | `75.0k` / `2.6` | `67.8k` / `2.6` | `61.5k` / `4.5` | `51.7k` / `8.5 GB` | `1.68×` *(beats Full GQA ≥32k, slower than SWA)* |
 | `mla_256` | `106.4k` / `1.5` | `86.3k` / `2.2` | `67.2k` / `2.2` | `48.5k` / `3.9` | `30.7k` / `7.2 GB` | `1.00×` |
 | `deltanet_3to1` *(py)* | `36.8k` / `2.1` | `16.3k` / `3.3` | `8.5k` / `3.3` | `4.2k` / `5.9` | `2.4k` / `11.2 GB` | `0.08×` *(needs FLA Triton kernel)* |
+
+### 15c. Block-2 Focused Ablations (`Iso-600`, `157.29M` tok vs `v34_iso600` `1.064525`)
+
+| Run | Ablation | Params (Tot / Act) | tok/s | **`composite_bpb`** | `Delta vs v34` | `web / edu / code / math` | `Passkey@1800` | `1s / 8s ICL` | `MCQ-24` | Takeaway |
+|---|---|---:|---:|---:|---:|---|---:|---|---:|---|
+| `v30d_sandwich_l011` | `1` MoE each side (`L0, 11`) | `122.0M / 103.2M` | `305.8k` | `1.064767` | `+0.00024` | `1.107 / 1.133 / 0.831 / 1.159` | `70.0%` (`0.545`) | `100%` / `6.2% (1.259)` | `45.8%` | Putting MoE at raw-embedding `L0` loses the MoE BPB gain |
+| **`v30e_sandwich_l211`** 🏆 | **`1` MoE each side, dense `L0–L1` (`L2, 11`)** | `122.0M / 103.2M` | **`305.5k`** | **`1.060813`** 🏆 | **`-0.00371`** 🏆 | **`1.103 / 1.130 / 0.826 / 1.154`** | `65.0%` | `96.9%` / `6.2% (1.478)` | `45.8%` | **Beats 3L `v30c` (`1.060944`) with 33% fewer MoE params & `+5%` faster!** New `code` record (`0.8258`)! |
+| **`v47b_engram_reg`** 🏆 | **`67M` Mini-Engram + `dropout=0.05, wd=0.01`** | `170.6M / 103.5M` | **`314.6k`** | **`1.059118`** 🏆 | **`-0.00541`** 🏆 | **`1.100 / 1.127 / 0.828 / 1.153`** | `65.0%` (`0.773`) | `100%` / `0.0% (1.435)` | **`50.0%`** | **New single-feature Iso-600 record!** Regularization improved both BPB (`-0.00031`) & MCQ (`45.8%→50%`) |
+| `v47c_engram_33m` | Half-size `33M` Mini-Engram (`131k` rows) | `137.1M / 103.5M` | `314.9k` | `1.060952` | `-0.00357` | `1.103 / 1.129 / 0.827 / 1.156` | `65.0%` | `100%` / **`9.4%` 🏆** | `45.8%` | Smooth log-scaling `0M (1.0645) → 33M (1.0610) → 67M (1.0591)`; record `9.4%` 8s ICL exact |
+| `v44c_superbpe40k_clean` | Indentation-safe `40k` SuperBPE (`[ ]{2,}` isolated) | `109.4M / 109.4M` | `324.3k` | `1.063882` | `-0.00064` | `1.104 / 1.128 / 0.842 / 1.157` | **`90.0%` (`0.302` 🏆)** | **`100%` / `6.2% (1.410)`** | `41.7%` | **All-time Iso-600 `Passkey@1800 = 90.0%` (`0.302` nll)** & `100%` 1s ICL; `v44b` (`1.0615`) wins BPB via `+8.1%` code compression |
