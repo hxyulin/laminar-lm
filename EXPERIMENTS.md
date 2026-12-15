@@ -474,3 +474,22 @@ Dropped external `20.5 GB` donor PLE tables from core reproducible pretraining t
 - **Two Major Scaling-Law Discoveries at `24L / 300M`:**
   1. **`v48` + `MTP` scales SUPER-LINEARLY with depth:** Total advantage widened from `-0.0177` BPB (`12L/101M`) to **`-0.01980` BPB (`24L/300M`)**, driven by `MTP t+2` jumping from `-0.0028` (`20%` tax) at `12L` to **`-0.0125` BPB (`10%` tax)** at `24L`!
   2. **`Block AttnRes` is a true depth-emergent win (`-0.0134` BPB swing from `12L → 24L`!):** Killed at `12L` (`+0.0073`), `8-Block AttnRes` **flipped decisively positive at `24L`** (`-0.00611` BPB across 6/6 domains, **`-0.010` on both `code` & `math`**, **`80%` Passkey@1800** vs `60%` control) with only `0.05M` extra params! Ready to stack with `v48` as **`v49`**!
+
+### 15f. Block-5 Long-Context (`32k`) Continual Mid-Training & Native `16k` Architecture Bake-Off
+
+#### Part A: `32k` Continual Context Extension (`--seq-len 32768 --rope-base 1000000 --grad-checkpoint --longctx-frac 0.5`)
+
+| Run | Base Ckpt | `32k` Steps / Tok (Time) | `2k` BPB | `pos_0_2k` | `pos_8k_16k` | **`pos_16k_32k`** | `4k` SK / MK / VT | `8k` SK / MK | `16k` SK / MK |
+|---|---|---:|---:|---:|---:|---:|---|---|---|
+| `v34_lc32k_ext` | `v34` (`101M` `3:1` SWA) | `250 / 32.8M` (`2.7m`, `200k tok/s`) | `1.0123` | `0.9716` | `0.9175` | **`0.9153`** 🏆 *(vs `0.993` pre)* | **`40% / 40% / 20%`** | `0% / 10%` | `0% / 0%` |
+| **`v33_lc32k_ext`** 🏆 | `v33_final` (`458M` Full GQA) | `180 / 23.6M` (`11.8m`, `33.2k tok/s`) | `0.8225` | `0.7972` | **`0.7824`** | **`0.8514`** 🏆 *(vs `2.359` pre!)* | **`100% / 90% / 90%`** 🏆 | **`60% / 30%`** | **`10% / 30%`** |
+
+#### Part B: Controlled `16k` Native Long-Context Architecture Bake-Off (`12L/768d`, `350` steps = `45.9M` tok, `longctx_frac=0.5`)
+
+| Run | Architecture (`seq_len=16384`) | tok/s | **`2k` composite BPB** | `Delta vs SWA ctrl` | `pos_0_2k` | **`pos_8k_16k`** | Takeaway |
+|---|---|---:|---:|---:|---:|---:|---|
+| `lc16k_full_gqa` | Full GQA (`swa=0`) | `145.5k` | `1.607806` | `+0.09363` | `1.6280` | `1.6665` | Crushed by `3:1` SWA on both BPB (`+0.094`) & speed (`1.51×` slower) |
+| `lc16k_attnres` | `4-block` AttnRes + `3:1` SWA (`12L`) | `194.1k` | `1.555373` | `+0.04120` | `1.5828` | `1.5786` | `4-block` AttnRes still needs `24L` depth; gnorm spiked to `8.13` under low-batch `16k` |
+| `lc16k_v34_swa3to1` | `3:1` SWA-512 control | **`219.6k`** | `1.514172` | `0.00000` | `1.5498` | `1.5427` | Fast `16k` baseline |
+| **`lc16k_v48_champ`** 🏆 | **`40k` SuperBPE + `L1` Reg Engram + `L2,11` MoE** | `137.2k` | **`1.437735`** 🏆 | **`-0.07644`** 🏆 | **`1.4053`** 🏆 | **`1.4197`** 🏆 | **Best long-range `8k–16k` BPB (`-0.1230` vs ctrl!!)** — `v48` gain scales massively at `16k`! |
+| **`lc16k_mhc2`** 🏆 | **`2-stream` DeepSeek `mHC` + `3:1` SWA** | `119.4k` | **`1.429686`** 🏆 | **`-0.08449`** 🏆 | `1.4821` | `1.4786` | **HUGE LONG-CTX EMERGENCE (`+0.0036 @ 2k → -0.0845 @ 16k`!!)** — Sinkhorn 2-stream manifold stabilizes high-variance `16k` training! |
