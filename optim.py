@@ -152,10 +152,78 @@ def _muonh_step_impl(
     stacked_params.copy_(w_retract.to(stacked_params.dtype))
 
 
+def _muonh_perhead_step_impl(
+    stacked_grads,
+    stacked_full_params,
+    momentum_buffer,
+    second_momentum_buffer,
+    init_radius,
+    momentum_t,
+    lr_t,
+    beta2_t,
+    ns_steps: int,
+    red_dim: int,
+    n_h_each: int,
+    split_dim: int,
+):
+    """Kimi K3 Per-Head Polar Express + NorMuon, with Matrix-Level MuonH Hyperball retraction.
+
+    Orthogonalizes each attention head independently (eliminating cross-head singular-value
+    interference), then retracts the reassembled full matrix W onto ||W||_F = R_full so
+    individual attention heads remain free to specialize their relative norms (e.g. 2x spread).
+    """
+    momentum = momentum_t.to(stacked_grads.dtype)
+    momentum_buffer.lerp_(stacked_grads, 1.0 - momentum)
+    g = stacked_grads.lerp_(momentum_buffer, momentum)
+
+    X = g.bfloat16()
+    X = X / (X.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-6)
+    if g.size(-2) > g.size(-1):
+        for a, b, c in POLAR_EXPRESS_COEFFS[:ns_steps]:
+            A = X.mT @ X
+            B = b * A + c * (A @ A)
+            X = a * X + X @ B
+    else:
+        for a, b, c in POLAR_EXPRESS_COEFFS[:ns_steps]:
+            A = X @ X.mT
+            B = b * A + c * (A @ A)
+            X = a * X + B @ X
+    g = X
+
+    beta2 = beta2_t.to(g.dtype)
+    v_mean = g.float().square().mean(dim=red_dim, keepdim=True)
+    red_dim_size = g.size(red_dim)
+    v_norm = (v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size).sqrt()
+    second_momentum_buffer.lerp_(v_mean.to(dtype=second_momentum_buffer.dtype), 1.0 - beta2)
+    step_size = second_momentum_buffer.clamp_min(1e-10).rsqrt()
+    v_norm_new = ((v_mean * red_dim_size) * step_size.float().square()).sum(dim=(-2, -1), keepdim=True).sqrt()
+    final_scale = step_size * (v_norm / v_norm_new.clamp_min(1e-10))
+    g_h = (g * final_scale.to(g.dtype)).float()
+
+    # Reassemble per-head updates back into full (num_layers, M, N) matrices before Hyperball retraction
+    n_layers = stacked_full_params.size(0)
+    M = stacked_full_params.size(1)
+    N = stacked_full_params.size(2)
+    if split_dim == 0:
+        g_f = g_h.view(n_layers, M, N)
+    else:
+        g_f = g_h.view(n_layers, n_h_each, M, N // n_h_each).transpose(1, 2).contiguous().view(n_layers, M, N)
+
+    w_f = stacked_full_params.float()
+    r2 = (init_radius * init_radius).clamp_min(1e-12)
+    dot = (g_f * w_f).sum(dim=(-2, -1), keepdim=True)
+    g_tan = g_f - (dot / r2) * w_f
+    g_unit = g_tan / g_tan.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+    w_new = w_f - (lr_t * init_radius) * g_unit
+    w_retract = w_new * (init_radius / w_new.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8))
+    stacked_full_params.copy_(w_retract.to(stacked_full_params.dtype))
+
+
 _adamw_step_fused = torch.compile(_adamw_step_impl, dynamic=False, fullgraph=True)
 _adamw_step_rowpin_fused = torch.compile(_adamw_step_rowpin_impl, dynamic=False, fullgraph=True)
 _muon_step_fused = torch.compile(_muon_step_impl, dynamic=False, fullgraph=True)
 _muonh_step_fused = torch.compile(_muonh_step_impl, dynamic=False, fullgraph=True)
+_muonh_perhead_step_fused = torch.compile(_muonh_perhead_step_impl, dynamic=False, fullgraph=True)
 
 
 class MuonAdamW(torch.optim.Optimizer):
@@ -240,7 +308,11 @@ class MuonAdamW(torch.optim.Optimizer):
             # Kimi K3 Per-Head Muon for row-stacked QKV (c_attn): slice into (head_dim, D) per head!
             n_h_each = p0.shape[0] // head_dim
             stacked_grads = torch.cat([q.grad.view(n_h_each, head_dim, q.shape[1]) for q in params], dim=0)
-            stacked_params = torch.cat([q.view(n_h_each, head_dim, q.shape[1]) for q in params], dim=0)
+            stacked_params = (
+                torch.stack(params)
+                if hyperball
+                else torch.cat([q.view(n_h_each, head_dim, q.shape[1]) for q in params], dim=0)
+            )
             mat_shape = (head_dim, p0.shape[1])
             num_mats = len(params) * n_h_each
         elif head_split_dim == 1:
@@ -249,12 +321,17 @@ class MuonAdamW(torch.optim.Optimizer):
             stacked_grads = torch.cat(
                 [q.grad.view(q.shape[0], n_h_each, head_dim).transpose(0, 1).contiguous() for q in params], dim=0
             )
-            stacked_params = torch.cat(
-                [q.view(q.shape[0], n_h_each, head_dim).transpose(0, 1).contiguous() for q in params], dim=0
+            stacked_params = (
+                torch.stack(params)
+                if hyperball
+                else torch.cat(
+                    [q.view(q.shape[0], n_h_each, head_dim).transpose(0, 1).contiguous() for q in params], dim=0
+                )
             )
             mat_shape = (p0.shape[0], head_dim)
             num_mats = len(params) * n_h_each
         else:
+            n_h_each = 1
             mat_shape = p0.shape[-2:]
             num_mats = (len(params) * p0.shape[0]) if is_3d else len(params)
             stacked_grads = torch.cat([q.grad for q in params], dim=0) if is_3d else torch.stack([q.grad for q in params])
@@ -266,17 +343,17 @@ class MuonAdamW(torch.optim.Optimizer):
             s_shape = (num_mats, mat_shape[0], 1) if mat_shape[0] >= mat_shape[1] else (num_mats, 1, mat_shape[1])
             state["second_momentum_buffer"] = torch.zeros(s_shape, dtype=dtype, device=device)
         if hyperball and "init_radius" not in state:
-            # Uniform spectral/fan-in Hyperball radius: RMS(W) = scale / sqrt(d_in_full)
-            # For row-sliced QKV (head_split_dim=0): d_out_h = head_dim, d_in = full -> R = scale * sqrt(head_dim)
-            # For col-sliced O-proj (head_split_dim=1): d_out = D, d_in_h = D/H, fan-in = full D -> R = scale * sqrt(D / H)
+            # Matrix-level Hyperball radius: ||W||_F = scale * sqrt(d_out) (keeps per-head norm freedom!)
             h_scale = float(group.get("hyperball_scale", 1.0))
+            if head_split_dim is not None:
+                n_r = len(params)
+                d_out_r = float(p0.shape[0])
+            else:
+                n_r = num_mats
+                d_out_r = float(mat_shape[0])
             if h_scale > 0.0:
-                if head_split_dim == 1:
-                    n_h_each = p0.shape[1] // head_dim
-                    target_r = h_scale * (float(mat_shape[0]) / float(n_h_each)) ** 0.5
-                else:
-                    target_r = h_scale * (float(mat_shape[0]) ** 0.5)
-                state["init_radius"] = torch.full((num_mats, 1, 1), target_r, dtype=torch.float32, device=device)
+                target_r = h_scale * (d_out_r ** 0.5)
+                state["init_radius"] = torch.full((n_r, 1, 1), target_r, dtype=torch.float32, device=device)
             else:
                 state["init_radius"] = stacked_params.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
 
@@ -284,6 +361,25 @@ class MuonAdamW(torch.optim.Optimizer):
 
         self._muon_momentum_t.fill_(group["momentum"])
         self._muon_beta2_t.fill_(group["beta2"])
+        if hyperball and head_split_dim is not None:
+            self._muon_lr_t.fill_(group["lr"])
+            step_fn = _muonh_perhead_step_fused if self._use_compile else _muonh_perhead_step_impl
+            step_fn(
+                stacked_grads,
+                stacked_params,
+                state["momentum_buffer"],
+                state["second_momentum_buffer"],
+                state["init_radius"],
+                self._muon_momentum_t,
+                self._muon_lr_t,
+                self._muon_beta2_t,
+                group["ns_steps"],
+                red_dim,
+                n_h_each,
+                int(head_split_dim),
+            )
+            torch._foreach_copy_(params, list(stacked_params.unbind(0)))
+            return
         if hyperball:
             # Relative angular step on hypersphere: lr is already normalized by init_radius R0
             self._muon_lr_t.fill_(group["lr"])
@@ -381,22 +477,10 @@ def init_hyperball_weights(
             and ".g_down" not in name
             and ".c_beta" not in name
         ):
-            if per_head_muon and p.ndim == 2 and ".attn.c_attn.weight" in name and p.shape[0] % head_dim == 0:
-                n_h = p.shape[0] // head_dim
-                w = p.view(n_h, head_dim, p.shape[1])
-                target_r = hyperball_scale * (float(head_dim) ** 0.5)
-                cur = w.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
-                w.mul_((target_r / cur).to(p.dtype))
-            elif per_head_muon and p.ndim == 2 and ".attn.c_proj.weight" in name and p.shape[1] % head_dim == 0:
-                n_h = p.shape[1] // head_dim
-                w = p.view(p.shape[0], n_h, head_dim)
-                target_r = hyperball_scale * (float(p.shape[0]) / float(n_h)) ** 0.5
-                cur = w.float().norm(dim=(0, 2), keepdim=True).clamp_min(1e-8)
-                w.mul_((target_r / cur).to(p.dtype))
-            else:
-                target_r = hyperball_scale * (float(p.shape[-2]) ** 0.5)
-                cur = p.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
-                p.mul_((target_r / cur).to(p.dtype))
+            # Always project full matrix onto ||W||_F = scale * sqrt(d_out) so attention heads keep norm freedom
+            target_r = hyperball_scale * (float(p.shape[-2]) ** 0.5)
+            cur = p.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+            p.mul_((target_r / cur).to(p.dtype))
 
 
 def build_muon_adamw(
