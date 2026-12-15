@@ -48,15 +48,15 @@ LONG_BUCKETS: List[Tuple[str, int, int]] = [
 ]
 
 
-def _load_haystack_tokens(min_tokens: int = 131072) -> List[int]:
+def _load_haystack_tokens(min_tokens: int = 131072, max_reg_id: int = 32752) -> List[int]:
     """Load real held-out longdoc prose tokens as natural distractor haystack."""
     for rel in ("longctx/val_0000.bin", "longdoc/val_0000.bin"):
         p = os.path.join(TOKENS_DIR, rel)
         if os.path.exists(p):
             arr = np.memmap(p, dtype=np.uint16, mode="r")
-            # Strip <|bos|> so single-document attention mask never resets inside the haystack
+            # Strip special tokens so single-document attention mask never resets inside the haystack
             clean = arr[: min(len(arr), min_tokens * 2)]
-            clean = clean[clean < 32752]
+            clean = clean[clean < max_reg_id]
             if len(clean) >= 4096:
                 return [int(t) for t in clean[:min_tokens]]
     raise FileNotFoundError(f"No held-out longdoc val shard found under {TOKENS_DIR}")
@@ -148,7 +148,7 @@ def eval_ruler_lite(
 ) -> Dict[str, dict]:
     """Run Single-Key NIAH, Multi-Key NIAH (4 keys), and 2-hop Variable Tracking across lengths."""
     rng = random.Random(seed)
-    hay = _load_haystack_tokens(min_tokens=max(lengths) + 4096)
+    hay = _load_haystack_tokens(min_tokens=max(lengths) + 4096, max_reg_id=tok.bos_id)
     depths = [0.1, 0.3, 0.5, 0.7, 0.9]
     results: Dict[str, dict] = {}
 

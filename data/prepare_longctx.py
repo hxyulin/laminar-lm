@@ -25,21 +25,22 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 from data.mix_config import TOKENS_DIR
+from data.tokenizer import MultiDomainTokenizer
 
-BOS_ID = 32752
 SOURCE_DOMAINS = ("longdoc", "code", "math", "edu", "web")
 
 
 def _extract_long_docs_from_shards(
     shard_paths: List[str],
     min_len: int,
+    bos_id: int = 32752,
     max_docs: int = 0,
 ) -> List[np.ndarray]:
     """Scan uint16 shards and return single-document arrays starting with <|bos|> of len >= min_len."""
     docs: List[np.ndarray] = []
     for sp in sorted(shard_paths):
         arr = np.memmap(sp, dtype=np.uint16, mode="r")
-        bos_pos = np.flatnonzero(arr == BOS_ID)
+        bos_pos = np.flatnonzero(arr == bos_id)
         if len(bos_pos) == 0:
             continue
         for i in range(len(bos_pos)):
@@ -63,6 +64,10 @@ def build_longctx_dataset(
     out_dir = os.path.join(tokens_dir, "longctx")
     os.makedirs(out_dir, exist_ok=True)
     rng = np.random.default_rng(seed)
+    bos_id = 32752
+    tok_dir = os.path.join(os.path.dirname(tokens_dir), "tokenizer")
+    if os.path.exists(os.path.join(tok_dir, "tokenizer.pkl")):
+        bos_id = MultiDomainTokenizer.from_directory(tok_dir).bos_id
 
     # 1. Extract genuine >= min_train_len single documents from existing TRAIN shards
     train_docs: List[np.ndarray] = []
@@ -73,7 +78,7 @@ def build_longctx_dataset(
         shards = sorted(glob.glob(os.path.join(d_dir, "train_*.bin")))
         if not shards:
             continue
-        found = _extract_long_docs_from_shards(shards, min_len=min_train_len)
+        found = _extract_long_docs_from_shards(shards, min_len=min_train_len, bos_id=bos_id)
         train_counts[dom] = len(found)
         train_tokens_by_dom[dom] = int(sum(len(d) for d in found))
         train_docs.extend(found)
@@ -117,7 +122,7 @@ def build_longctx_dataset(
         shards = [s for s in shards if "unpacked" not in os.path.basename(s)]
         if not shards:
             continue
-        found = _extract_long_docs_from_shards(shards, min_len=8192)
+        found = _extract_long_docs_from_shards(shards, min_len=8192, bos_id=bos_id)
         for d in found:
             val_docs_all.append((dom, d))
 

@@ -1501,22 +1501,44 @@ class GPT(nn.Module):
             v_hist = x.unsqueeze(0)
             k_hist = F.rms_norm(x, (self.cfg.n_embd,)).unsqueeze(0)
             partial: torch.Tensor | None = None
+            use_ckpt = bool(self.training and self.cfg.use_grad_checkpoint)
             for i, block in enumerate(self.blocks):
                 h = block.attnres_1(v_hist, k_hist, partial)
                 if self.cfg.use_value_residual and i == 0 and block.mixer_kind not in ("D", "K"):
-                    out_attn, v0 = block.attn(
-                        block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask
-                    )
+                    if use_ckpt:
+                        out_attn, v0 = grad_checkpoint(
+                            lambda _h, _c, _s, _cu, _am, _b=block: _b.attn(
+                                _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, return_v=True, attn_mask=_am
+                            ),
+                            h, cos, sin, cu_seqlens, attn_mask,
+                            use_reentrant=False,
+                        )
+                    else:
+                        out_attn, v0 = block.attn(
+                            block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask
+                        )
                 else:
-                    out_attn = block.attn(
-                        block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask
-                    )
+                    if use_ckpt:
+                        out_attn = grad_checkpoint(
+                            lambda _h, _c, _s, _cu, _v0, _am, _b=block: _b.attn(
+                                _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, v0=_v0, attn_mask=_am
+                            ),
+                            h, cos, sin, cu_seqlens, v0, attn_mask,
+                            use_reentrant=False,
+                        )
+                    else:
+                        out_attn = block.attn(
+                            block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask
+                        )
                 if block.alpha_attn is not None:
                     out_attn = block.alpha_attn.to(out_attn.dtype) * out_attn
                 partial = out_attn if partial is None else (partial + out_attn)
 
                 h = block.attnres_2(v_hist, k_hist, partial)
-                out_mlp = block.mlp(block.ln_2(h))
+                if use_ckpt:
+                    out_mlp = grad_checkpoint(lambda _h, _b=block: _b.mlp(_b.ln_2(_h)), h, use_reentrant=False)
+                else:
+                    out_mlp = block.mlp(block.ln_2(h))
                 if block.alpha_mlp is not None:
                     out_mlp = block.alpha_mlp.to(out_mlp.dtype) * out_mlp
                 partial = partial + out_mlp
@@ -1529,13 +1551,32 @@ class GPT(nn.Module):
         elif self.cfg.resid_type == "mhc":
             # DeepSeek mHC: expand into n parallel streams, collapse by mean before ln_f
             x_streams = x.unsqueeze(-2).expand(-1, -1, self.cfg.mhc_streams, -1).contiguous()
+            use_ckpt = bool(self.training and self.cfg.use_grad_checkpoint)
             for i, block in enumerate(self.blocks):
                 if self.cfg.use_value_residual and i == 0 and block.mixer_kind not in ("D", "K"):
-                    x_streams, v0 = block(
-                        x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask
-                    )
+                    if use_ckpt:
+                        x_streams, v0 = grad_checkpoint(
+                            lambda _xs, _c, _s, _cu, _am, _b=block: _b(
+                                _xs, cos=_c, sin=_s, cu_seqlens=_cu, return_v=True, attn_mask=_am
+                            ),
+                            x_streams, cos, sin, cu_seqlens, attn_mask,
+                            use_reentrant=False,
+                        )
+                    else:
+                        x_streams, v0 = block(
+                            x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask
+                        )
                 else:
-                    x_streams = block(x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask)
+                    if use_ckpt:
+                        x_streams = grad_checkpoint(
+                            lambda _xs, _c, _s, _cu, _v0, _am, _b=block: _b(
+                                _xs, cos=_c, sin=_s, cu_seqlens=_cu, v0=_v0, attn_mask=_am
+                            ),
+                            x_streams, cos, sin, cu_seqlens, v0, attn_mask,
+                            use_reentrant=False,
+                        )
+                    else:
+                        x_streams = block(x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask)
             x = x_streams.mean(dim=-2)
         elif self.cfg.resid_type == "hyperball":
             # Beam-2 L2 norm-pinned spherical residual (1-stream nGPT fast path or n-stream Cayley)
