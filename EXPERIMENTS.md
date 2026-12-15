@@ -263,3 +263,16 @@ Evaluated via `eval/hf_bpb_bench.py` on the **exact same 6-domain held-out UTF-8
 - **Takeaways:**
   - On **630× fewer training tokens** (`184×` fewer FLOPs), `v33_final` **beats `SmolLM2-135M` on `BoolQ` (`62.60%` vs `61.90%`)**, `v33_final_sft` **beats `SmolLM2-135M` on `MMLU-57` (`25.25%` vs `24.19%`)**, and `v33_final` stays within `~1.3%` on `PIQA` (`67.7%` vs `69.0%`), `HellaSwag` (`39.6%` vs `40.9%`), `WinoGrande` (`52.3%` vs `53.5%`), and `ARC-Challenge` (`27.7%` vs `29.1%`).
   - Nearly half of the `2.94%` average gap to `SmolLM2-135M` comes solely from `LAMBADA` (`33.1%` vs `44.5%`), which heavily rewards multi-trillion-token narrative memorization.
+
+### 9d. Laminar + Fused Triton GQA Flash-Decode + Prefix-Cached Inference Engine (`infer_engine.py`, RTX 5090 BF16)
+
+| Engine / Mode | Batch (`G`) | Prefix Cached | Prefill (`ms`) | Decode Speed (`tok/s`) | Per-Stream (`tok/s`) | Speedup vs Eager |
+|---|---:|---:|---:|---:|---:|---:|
+| Eager PyTorch (`chat_server.py`, no KV-cache) | `1` | `0` | `399.0` | `82.5` | `82.5` | `1.0×` |
+| Native Rust Candle Metal (`rust-infer`, Mac F16) | `1` | linear KV | `19.2` | `78.9` | `78.9` | — |
+| **`LaminarInferenceEngine` (`laminar-inductor` + CUDA Graph + Triton GQA Flash-Decode)** 🏆 | **`1` (cold)** | `0 / 172` | **`5.24`** | **`824.3`** | **`824.3`** | **`10.0×`** |
+| **`LaminarInferenceEngine` (Turn 2 prefix hit)** 🏆 | **`1` (warm)** | **`272 / 293`** | **`7.73`** | **`786.6`** | **`786.6`** | **`9.5×`** |
+| **`LaminarInferenceEngine` (GRPO rollouts)** 🏆 | **`16`** | **`160 / 172`** | **`6.88`** | **`7,875.9` agg** | **`492.2`** | **`95×` agg** |
+| **`LaminarInferenceEngine` (GRPO rollouts)** 🏆 | **`32`** | **`160 / 172`** | **`6.75`** | **`18,013.5` agg** | **`562.9`** | **`218×` agg** |
+
+- **Key Optimization:** Fusing in-place KV-cache commit + zero-expansion GQA Flash-Decode (`mutates_args=("k_cache", "v_cache")`, reading only `0..pos` on GPU without expanding 4 KV heads → 20 Q heads) inside `@torch.library.custom_op` eliminated both Math-SDPA's `5×` GQA blowup and Inductor's `16 GB` buffer-copy fallback on mutable KV caches, jumping `GRPO G=32` from `498 → 18,013.5 agg tok/s` (`4,022` rollout tokens in `0.223s`!).

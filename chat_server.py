@@ -275,8 +275,11 @@ async function sendMessage(textOverride) {
         } else if (ev.type === "done") {
           updateCtx(ev.ctx_pos, ev.ctx_max);
           statsEl.style.display = "block";
+          const pfx = (ev.prefix_cached_tok > 0)
+            ? ` | prefix hit ${ev.prefix_cached_tok}/${ev.prompt_tok} tok`
+            : "";
           statsEl.textContent =
-            `${ev.decode_tok} tok @ ${ev.tok_per_s} tok/s | prefill ${ev.prefill_tok} tok (${ev.prefill_ms}ms) | ctx ${ev.ctx_pos}/${ev.ctx_max}` +
+            `${ev.decode_tok} tok @ ${ev.tok_per_s} tok/s | prefill ${ev.prefill_tok} tok (${ev.prefill_ms}ms)${pfx} | ctx ${ev.ctx_pos}/${ev.ctx_max}` +
             (ev.ctx_reset ? " [ctx auto-reset]" : "");
         } else if (ev.type === "error") {
           bodyEl.textContent = "Error: " + ev.message;
@@ -578,10 +581,104 @@ class PyTorchBackend:
             }
 
 
+class LaminarBackend:
+    """High-throughput Laminar + Triton GQA Flash-Decode + CUDA Graph + Prefix-Cache backend."""
+
+    def __init__(self, ckpt: Path, device_str: str = "cuda"):
+        from infer_engine import LaminarInferenceEngine
+
+        self.engine = LaminarInferenceEngine(
+            ckpt_dir=str(ckpt),
+            device=device_str,
+            use_laminar=True,
+            use_cuda_graph=True,
+            use_compile=True,
+        )
+        self.lock = threading.Lock()
+        self.history_ids: list[int] = []
+        self.ctx_pos = 0
+        dev_name = (
+            self.engine.device.type.upper()
+            if self.engine.device.type != "cuda"
+            else __import__("torch").cuda.get_device_name(0)
+        )
+        self.info = {
+            "type": "ready",
+            "device": f"Laminar+CUDAGraph ({dev_name})",
+            "dtype": str(self.engine.dtype).replace("torch.", ""),
+            "n_layer": self.engine.cfg.n_layer,
+            "n_embd": self.engine.cfg.n_embd,
+            "n_head": self.engine.cfg.n_head,
+            "n_kv_head": self.engine.model.n_kv_head,
+            "seq_len": self.engine.cfg.seq_len,
+            "load_ms": self.engine.load_ms,
+            "ckpt_name": ckpt.name,
+            "prefix_cache": True,
+        }
+
+    def reset(self) -> dict:
+        with self.lock:
+            self.history_ids = []
+            self.ctx_pos = 0
+            return {
+                "type": "reset",
+                "ok": True,
+                "ctx_pos": 0,
+                "ctx_max": self.engine.cfg.seq_len,
+                "prefix_cache": self.engine.prefix_cache.stats(),
+            }
+
+    def stream_chat(self, payload: dict):
+        with self.lock:
+            tok = self.engine.tok
+            seq_len = self.engine.cfg.seq_len
+            msg = (payload.get("message") or "").strip()
+            sys_prompt = (payload.get("system") or "").strip()
+            temp = float(payload.get("temperature", 0.7))
+            top_k = int(payload.get("top_k", 40))
+            max_tok = int(payload.get("max_tokens", 384))
+
+            turn_ids: list[int] = []
+            if not self.history_ids:
+                turn_ids.append(tok.bos_id)
+                if sys_prompt:
+                    turn_ids.append(tok.system_id)
+                    turn_ids.extend(tok.encode(sys_prompt))
+                    turn_ids.append(tok.turn_end_id)
+            turn_ids.append(tok.user_id)
+            turn_ids.extend(tok.encode(msg))
+            turn_ids.append(tok.turn_end_id)
+            turn_ids.append(tok.assistant_id)
+
+            ctx_reset = False
+            if len(self.history_ids) + len(turn_ids) + 4 >= seq_len:
+                self.history_ids = [tok.bos_id]
+                if sys_prompt:
+                    self.history_ids.append(tok.system_id)
+                    self.history_ids.extend(tok.encode(sys_prompt))
+                    self.history_ids.append(tok.turn_end_id)
+                turn_ids = [tok.user_id] + tok.encode(msg) + [tok.turn_end_id, tok.assistant_id]
+                ctx_reset = True
+
+            prompt_ids = self.history_ids + turn_ids
+            for ev in self.engine.stream_generate(
+                prompt_ids,
+                max_new_tokens=max_tok,
+                temperature=temp,
+                top_k=top_k,
+            ):
+                if ev["type"] == "done":
+                    self.history_ids = ev.pop("full_ids", prompt_ids)
+                    self.ctx_pos = ev["ctx_pos"]
+                    ev["prefill_tok"] = ev.get("prefill_delta_tok", len(turn_ids))
+                    ev["ctx_reset"] = ctx_reset
+                yield ev
+
+
 def main():
     p = argparse.ArgumentParser(description="Local streaming Web Chat UI for Autoresearch Lab")
     p.add_argument("--ckpt", type=str, default="runs/v33_460m_vrx0_muonh_jepa_final_sft")
-    p.add_argument("--backend", type=str, default="auto", choices=["auto", "rust", "pytorch"])
+    p.add_argument("--backend", type=str, default="auto", choices=["auto", "laminar", "rust", "pytorch"])
     p.add_argument("--device", type=str, default="auto", help="PyTorch device (auto, cuda, mps, cpu)")
     p.add_argument("--binary", type=str, default="rust-infer/target/release/autoresearch-infer")
     p.add_argument("--host", type=str, default="127.0.0.1")
@@ -594,16 +691,32 @@ def main():
     binary = (root / args.binary) if not os.path.isabs(args.binary) else Path(args.binary)
     ckpt = (root / args.ckpt) if not os.path.isabs(args.ckpt) else Path(args.ckpt)
 
-    use_rust = args.backend == "rust" or (args.backend == "auto" and binary.exists())
-    if use_rust:
+    if args.backend == "laminar":
+        backend = LaminarBackend(ckpt=ckpt, device_str="cpu" if args.cpu else "cuda")
+    elif args.backend == "rust":
         if not binary.exists():
             raise FileNotFoundError(
                 f"Rust binary not found at {binary}. Build with: "
                 "cargo build --manifest-path rust-infer/Cargo.toml --release --features metal"
             )
         backend = RustInferBackend(binary=binary, ckpt=ckpt, dtype=args.dtype, cpu=args.cpu)
-    else:
+    elif args.backend == "pytorch":
         backend = PyTorchBackend(ckpt=ckpt, device_str="cpu" if args.cpu else args.device)
+    else:
+        # auto: prefer Laminar+CUDA-Graph on CUDA, native Rust Metal on macOS, else PyTorch
+        has_cuda = False
+        if not args.cpu:
+            try:
+                import torch
+                has_cuda = torch.cuda.is_available()
+            except Exception:
+                has_cuda = False
+        if has_cuda:
+            backend = LaminarBackend(ckpt=ckpt, device_str="cuda")
+        elif binary.exists():
+            backend = RustInferBackend(binary=binary, ckpt=ckpt, dtype=args.dtype, cpu=args.cpu)
+        else:
+            backend = PyTorchBackend(ckpt=ckpt, device_str="cpu" if args.cpu else args.device)
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(backend))
     print(f"[chat-server] Model ready: {backend.info}", flush=True)
