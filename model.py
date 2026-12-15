@@ -77,6 +77,11 @@ class GPTConfig:
     use_logit_scale: bool = False   # Learnable final logit temperature scalar (pairs with embed_row_pin)
     use_value_residual: bool = False  # ResFormer / Modded-NanoGPT v0 value residual across attention layers
     use_x0_skip: bool = False         # Learnable x = lam_r * x + lam_0 * x0 skip from token embeddings
+    swa_window: int = 0               # Sliding-window attention size (>0 enables hybrid SWA; e.g. 512)
+    swa_global_every: int = 4         # Keep every K-th layer global full-causal (4 = 3:1 SWA:Global)
+    recur_loops: int = 1              # Huginn-style Recurrent-Depth loops over middle core blocks (1 = off)
+    recur_prelude: int = 2            # Number of non-looped prelude blocks before recurrent core
+    recur_coda: int = 2               # Number of non-looped coda blocks after recurrent core
     use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
     mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
     use_dmtp: bool = False       # Parallel K-slot Masked/Diffusion MTP head (zero extra KV cache, 1-pass K-token draft)
@@ -171,6 +176,9 @@ class CausalSelfAttention(nn.Module):
         self.dropout = cfg.dropout
         self.use_qk_norm = cfg.use_qk_norm
         self.use_attn_gate = cfg.use_attn_gate
+        # Sliding-Window Attention on non-global layers (Gemma-3 / Qwen3 3:1 hybrid)
+        is_global = (cfg.swa_window <= 0) or ((layer_idx + 1) % max(cfg.swa_global_every, 1) == 0) or (layer_idx == cfg.n_layer - 1)
+        self.swa_window = 0 if is_global else cfg.swa_window
 
         if cfg.attn_type == "mla":
             assert 0 < cfg.mla_rope_dim < self.head_dim
@@ -267,12 +275,28 @@ class CausalSelfAttention(nn.Module):
                 enable_gqa=(self.n_kv_head != self.n_head),
             ).transpose(1, 2)
         elif cu_seqlens is not None and x.is_cuda:
-            if laminar_fa2_enabled():
+            if laminar_fa2_enabled() and self.swa_window <= 0:
                 y = laminar_varlen_causal_attn(q, k, v, cu_seqlens, max_seqlen=T, dropout_p=drop_p)
             else:
-                y = flash_varlen_attn(q, k, v, cu_seqlens, max_seqlen=T, dropout_p=drop_p)
-        elif laminar_fa2_enabled() and x.is_cuda:
+                y = flash_varlen_attn(
+                    q, k, v, cu_seqlens, max_seqlen=T, dropout_p=drop_p, window_size=(self.swa_window if self.swa_window > 0 else -1)
+                )
+        elif laminar_fa2_enabled() and x.is_cuda and self.swa_window <= 0:
             y = laminar_fa2_causal_attn(q, k, v, dropout_p=drop_p)
+        elif self.swa_window > 0:
+            # Causal sliding-window mask fallback (used during eval / non-varlen runs)
+            idx_t = torch.arange(T, device=x.device)
+            dist = idx_t[:, None] - idx_t[None, :]
+            swa_m = (dist >= 0) & (dist < self.swa_window)
+            y = F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                attn_mask=swa_m.view(1, 1, T, T),
+                dropout_p=drop_p,
+                is_causal=False,
+                enable_gqa=(self.n_kv_head != self.n_head),
+            ).transpose(1, 2)
         else:
             y = F.scaled_dot_product_attention(
                 q.transpose(1, 2),
@@ -926,6 +950,14 @@ class GPT(nn.Module):
         self.blocks = nn.ModuleList(
             [Block(cfg, mixer_kind=pat[i % len(pat)], layer_idx=i) for i in range(cfg.n_layer)]
         )
+        # Optional Huginn-style Recurrent-Depth Looped Core parameters (0 params when recur_loops == 1)
+        if cfg.recur_loops > 1:
+            assert cfg.recur_prelude + cfg.recur_coda < cfg.n_layer, "Need >=1 core block for recur_loops > 1"
+            self.recur_loop_emb = nn.Embedding(cfg.recur_loops, cfg.n_embd)
+            self.recur_adapter = nn.Linear(2 * cfg.n_embd, cfg.n_embd, bias=False)
+        else:
+            self.recur_loop_emb = None
+            self.recur_adapter = None
         self.attnres_final = BlockAttnResMixer(cfg.n_embd) if cfg.resid_type == "attnres" else None
         self.ln_f = _make_norm(cfg.n_embd, cfg)
         self.logit_scale = nn.Parameter(torch.tensor(4.0, dtype=torch.float32)) if cfg.use_logit_scale else None
@@ -1084,41 +1116,49 @@ class GPT(nn.Module):
 
     def forward(
         self,
-        idx: torch.Tensor,
+        idx: torch.Tensor | None,
         targets: torch.Tensor | None = None,
         reduction: str = "mean",
         return_hidden: bool = False,
         attn_mask: torch.Tensor | None = None,
         pos_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
-            idx:     (B, T) int64 input token IDs
-            targets: (B, T) int64 next-token targets (optional)
-            reduction: "mean" for training scalar loss, "none" for (B*T,) per-token nats
-                       (required by eval.bpb_suite.evaluate_bpb_suite).
+            idx:           (B, T) int64 input token IDs (optional if inputs_embeds is supplied)
+            targets:       (B, T) int64 next-token targets (optional)
+            inputs_embeds: (B, T, n_embd) continuous embeddings (for Vision Tower / Coconut latent thoughts)
+            reduction:     "mean" for training scalar loss, "none" for (B*T,) per-token nats
         Returns:
             loss if targets is provided, otherwise logits of shape (B, T, vocab_size).
         """
-        B, T = idx.shape
+        if inputs_embeds is not None:
+            B, T, _ = inputs_embeds.shape
+            dev = inputs_embeds.device
+            x = inputs_embeds
+        else:
+            assert idx is not None
+            B, T = idx.shape
+            dev = idx.device
+            x = self.wte(idx)
         assert T <= self.cfg.seq_len, f"Sequence length {T} exceeds model seq_len {self.cfg.seq_len}"
 
-        # 1. Embed tokens (+ learned positions only when not using RoPE)
-        x = self.wte(idx)
+        # 1. Positional embeddings (learned only when not using RoPE)
         if self.wpe is not None:
-            pos = torch.arange(0, T, dtype=torch.long, device=idx.device)
+            pos = torch.arange(0, T, dtype=torch.long, device=dev)
             x = x + self.wpe(pos)
         x = self.drop(x)
         # Keep residual stream in autocast dtype (BF16 on CUDA) for 2x lower HBM traffic & VRAM
         # while F.rms_norm, CE log-sum-exp, and master weights remain FP32.
-        if idx.is_cuda and torch.is_autocast_enabled("cuda"):
+        if dev.type == "cuda" and torch.is_autocast_enabled("cuda"):
             x = x.to(torch.get_autocast_dtype("cuda"))
 
         cu_seqlens = None
         if pos_ids is not None:
             cos = self.rope_cos[pos_ids].to(dtype=x.dtype) if self.rope_cos is not None else None
             sin = self.rope_sin[pos_ids].to(dtype=x.dtype) if self.rope_sin is not None else None
-        elif self.cfg.use_doc_mask and idx.is_cuda and attn_mask is None:
+        elif self.cfg.use_doc_mask and idx is not None and dev.type == "cuda" and attn_mask is None:
             cu_seqlens, doc_pos = build_doc_mask_inputs(idx, self.cfg.bos_token_id)
             cos = self.rope_cos[doc_pos].to(dtype=x.dtype) if self.rope_cos is not None else None
             sin = self.rope_sin[doc_pos].to(dtype=x.dtype) if self.rope_sin is not None else None
@@ -1170,6 +1210,27 @@ class GPT(nn.Module):
                 for block in self.blocks:
                     x_streams = block(x_streams, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
                 x = x_streams.mean(dim=-2)
+        elif self.cfg.recur_loops > 1 and self.recur_adapter is not None:
+            # Huginn-style Recurrent-Depth Transformer: Prelude -> Core x R -> Coda
+            p_end = self.cfg.recur_prelude
+            c_start = len(self.blocks) - self.cfg.recur_coda
+            for i in range(p_end):
+                blk = self.blocks[i]
+                if self.cfg.use_value_residual and i == 0 and blk.mixer_kind != "D":
+                    x, v0 = blk(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, return_v=True, attn_mask=attn_mask)
+                else:
+                    x = blk(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, v0=v0, attn_mask=attn_mask)
+            x_pre = x
+            for r in range(self.cfg.recur_loops):
+                if r > 0:
+                    x = self.recur_adapter(
+                        torch.cat((F.rms_norm(x, (self.cfg.n_embd,)), F.rms_norm(x_pre, (self.cfg.n_embd,))), dim=-1)
+                    )
+                x = x + self.recur_loop_emb.weight[r].to(x.dtype)
+                for i in range(p_end, c_start):
+                    x = self.blocks[i](x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, v0=v0, attn_mask=attn_mask)
+            for i in range(c_start, len(self.blocks)):
+                x = self.blocks[i](x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, v0=v0, attn_mask=attn_mask)
         else:
             ema_start = len(self.blocks) - len(self.jepa_ema_blocks) if (self.training and self.jepa_ema_blocks is not None) else -1
             ctx_tap = (self.cfg.jepa_ctx_layer - 1) if (self.training and self.jepa_pred is not None and 1 <= self.cfg.jepa_ctx_layer < len(self.blocks)) else -1

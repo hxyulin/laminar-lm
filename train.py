@@ -62,6 +62,11 @@ class TrainConfig:
     use_logit_scale: bool = False
     use_value_residual: bool = False
     use_x0_skip: bool = False
+    swa_window: int = 0
+    swa_global_every: int = 4
+    recur_loops: int = 1
+    recur_prelude: int = 2
+    recur_coda: int = 2
     use_mtp: bool = False
     mtp_weight: float = 0.3
     use_dmtp: bool = False
@@ -341,6 +346,11 @@ def train(cfg: TrainConfig) -> None:
         use_logit_scale=(cfg.use_logit_scale or cfg.embed_row_pin),
         use_value_residual=cfg.use_value_residual,
         use_x0_skip=cfg.use_x0_skip,
+        swa_window=cfg.swa_window,
+        swa_global_every=cfg.swa_global_every,
+        recur_loops=cfg.recur_loops,
+        recur_prelude=cfg.recur_prelude,
+        recur_coda=cfg.recur_coda,
         use_mtp=cfg.use_mtp,
         mtp_weight=cfg.mtp_weight,
         use_dmtp=cfg.use_dmtp,
@@ -742,6 +752,11 @@ def parse_args() -> TrainConfig:
     p.add_argument("--logit-scale", action="store_true", help="Learnable final logit temperature scalar")
     p.add_argument("--value-residual", action="store_true", help="ResFormer / Modded-NanoGPT v0 value residual across layers")
     p.add_argument("--x0-skip", action="store_true", help="Learnable x0 input-embedding residual skip per layer")
+    p.add_argument("--swa-window", type=int, default=0, help="Hybrid Sliding-Window Attention window size (e.g. 512)")
+    p.add_argument("--swa-global-every", type=int, default=4, help="Keep every K-th layer global full-causal (4 = 3:1)")
+    p.add_argument("--recur-loops", type=int, default=1, help="Huginn-style recurrent-depth core loops (e.g. 2)")
+    p.add_argument("--recur-prelude", type=int, default=2)
+    p.add_argument("--recur-coda", type=int, default=2)
     p.add_argument("--embed-lr", type=float, default=0.008)
     p.add_argument("--scalar-lr", type=float, default=0.003)
     p.add_argument("--weight-decay", type=float, default=0.1)
@@ -837,6 +852,11 @@ def parse_args() -> TrainConfig:
         use_logit_scale=a.logit_scale,
         use_value_residual=a.value_residual,
         use_x0_skip=a.x0_skip,
+        swa_window=a.swa_window,
+        swa_global_every=a.swa_global_every,
+        recur_loops=a.recur_loops,
+        recur_prelude=a.recur_prelude,
+        recur_coda=a.recur_coda,
         embed_lr=a.embed_lr,
         scalar_lr=a.scalar_lr,
         weight_decay=a.weight_decay,

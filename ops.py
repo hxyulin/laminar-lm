@@ -1364,20 +1364,18 @@ def flash_varlen_attn(
     cu_seqlens: torch.Tensor,
     max_seqlen: int,
     dropout_p: float = 0.0,
+    window_size: int = -1,
 ) -> torch.Tensor:
     """
-    Run FlashAttention varlen causal self-attention with strict intra-document isolation.
-    Zero-graph-break under `torch.compile` when `get_flash_attn()` is pre-warmed.
-    Args:
-        q, k, v: (B, T, n_head, head_dim) bfloat16/float16 CUDA tensors
-    Returns:
-        y: (B, T, n_head, head_dim)
+    Run FlashAttention varlen causal self-attention with strict intra-document isolation
+    and optional sliding window (`window_size > 0` -> `(window_size - 1, 0)`).
     """
     B, T, H, D = q.shape
     fa = _FLASH_ATTN if _FLASH_ATTN is not None else get_flash_attn()
     q_f = q.reshape(B * T, H, D).to(torch.bfloat16)
     k_f = k.reshape(B * T, k.shape[2], D).to(torch.bfloat16)
     v_f = v.reshape(B * T, v.shape[2], D).to(torch.bfloat16)
+    win = (window_size - 1, 0) if window_size > 0 else (-1, -1)
     out = fa.flash_attn_varlen_func(
         q_f,
         k_f,
@@ -1388,5 +1386,6 @@ def flash_varlen_attn(
         max_seqlen,
         dropout_p=dropout_p,
         causal=True,
+        window_size=win,
     )
     return out.view(B, T, H, D).to(q.dtype)
