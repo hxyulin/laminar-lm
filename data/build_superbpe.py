@@ -295,19 +295,23 @@ def retokenize_cache(
             ratio = src_len / max(len(out_arr), 1)
             print(f"  [val/{dom:8s}] {src_len:,} BPE -> {len(out_arr):,} SuperBPE ({(1 - 1/ratio)*100:+.1f}% fewer tokens!)", flush=True)
 
-        # 2. Re-tokenize val_longdoc_unpacked.bin if present (longdoc position buckets!)
-        unp_src = os.path.join(s_dir, "val_longdoc_unpacked.bin")
-        if os.path.exists(unp_src):
-            u_arr = np.memmap(unp_src, dtype=np.uint16, mode="r").reshape(-1, 2049)
-            docs = [src_tok.enc.decode([int(t) for t in row if int(t) < 32752]) for row in u_arr]
-            enc_docs = sup_tok.enc.encode_ordinary_batch(docs, num_threads=8)
+        # 2. Build unpacked longdoc position-bucket file from full longdoc val docs (>= 2049 SuperBPE tokens)
+        if dom == "longdoc" and os.path.exists(val_src):
             rows_out = []
             for d_ids in enc_docs:
                 seq = [sup_tok.bos_id] + d_ids
                 if len(seq) >= 2049:
                     rows_out.append(seq[:2049])
+                if len(rows_out) >= 256:
+                    break
             if rows_out:
                 np.array(rows_out, dtype=np.uint16).tofile(os.path.join(d_dir, "val_longdoc_unpacked.bin"))
+                vm_path = os.path.join(d_dir, "val_meta.json")
+                vm = json.load(open(vm_path))
+                vm["longdoc_unpacked_file"] = "val_longdoc_unpacked.bin"
+                vm["longdoc_unpacked_seqs"] = len(rows_out)
+                json.dump(vm, open(vm_path, "w"), indent=2)
+                print(f"  [val/longdoc ] unpacked position-bucket seqs: {len(rows_out)}", flush=True)
 
         # 3. Re-tokenize train shards (enough for Iso-600 / 15m experiments!)
         if dom in PRETRAIN_DOMAINS:

@@ -373,3 +373,18 @@ To separate true architectural gains from unfused kernel overhead, all pretrain 
   - **Genuine "Aha Moment" emerged at `458M`:** On GSM8K's James-sprints problem (`3 × 3 × 60 = 540`), the model first computed `60 × 3 = 180`, wrote `"But wait..."`, caught the missing `× 3`, and self-corrected to **`540`**! Ready for R1 Stage-2 Verifiable DAPO-GRPO (`max_new_tokens=448`) to ground verbose traces and curb prose drift.
 - **R1 Stage-2 Verifiable DAPO-GRPO (`runs/v33_r1_grpo`, `100` active `0 < corr < 16` steps, `G=16`, `max_tok=448`, `kl_beta=0.02`, `10m` @ `11.3k tok/s`):**
   - Tightened traces (`mean_tok 230.4 → 200.9`), lifted `think_valid 95.0% → 99.2%`, held **`SVAMP 30.0%`** and **`self_check_rate 50.8%`**, `GSM8K 5.0%` (`overall 17.5%`). Confirms at `458M / 3.17B` tok, base pretraining quality is the binding ceiling for multi-step GSM8K reasoning.
+
+---
+
+## Phase 13: Pure-Reproducible Pretraining Efficiency & Tokenizer Screening (`Iso-600`, `157.29M` tok, `$0`)
+
+Dropped external `20.5 GB` donor PLE tables from core reproducible pretraining to maximize pure architecture, optimizer, JEPA, and tokenizer efficiency on fixed `600`-step Iso-Token probes vs `v34_iso600` (`1.064525` BPB, `338.0k tok/s`, `Passkey@1800 65%`, `MCQ-24 58.3%`):
+
+| Run | Change | tok/s | **`composite_bpb`** | `Delta vs v34` | `Passkey 256/512/1024/1800` | `8-shot ICL` | `MCQ-24` | Diagnosis / Next Step |
+|---|---|---:|---:|---:|---|---|---:|---|
+| `v34_iso600` *(ctrl)* | `3:1 SWA-512 + MuonH + VR+x0 + JEPA` | `338.0k` | **`1.064525`** | `0.00000` | `100/100/100/65%` | — | **`58.3%`** | Control baseline |
+| `v40_jepa_attnpool_iso600` | Learned attn-pool JEPA (`--jepa-pool attn`) | `336.3k` | `1.069249` | `+0.00472` | `100/100/90/60%` | **`6.2%` (`1.348`)** | `33.3%` | Strong 8-shot ICL signal, but context-side pooling hit `100%` of `ln_f` states & shared query cheated onto filler → rescue via target-only `salience` / `bpe_idf` |
+| `v41_jepa_ema4_iso600` | EMA-4 target (`τ=0.996`) + `reg=0.15` | `311.0k` | `1.066400` | `+0.00188` | `100/100/95/60%` (`0.566` nll) | `0.0%` (`1.581`) | `37.5%` | `250`-step EMA lag too slow for 600 steps + `reg=0.15` too heavy; rescue with faster `τ` / `reg=0.05` or >3k-step runs |
+| `v42_vnorm_iso600` | Inkling `--value-norm` (`RMSNorm(V)`) | **`343.9k`** | `1.066043` | `+0.00152` | `100/100/95/65%` | `3.1%` (`1.488`) | `50.0%` | Redundant with `MuonH + VR + AttnGate`; strips V magnitude |
+| `v43_swa5to1_iso600` | `5:1` SWA-512 (`2/12` global layers) | `338.4k` | **`1.064603`** | **`+0.00008`** | `100/95/70/40%` | `0.0%` (`1.648`) | `54.2%` | Ties `3:1` on BPB, but `2/12` global layers crosses retrieval cliff (`Passkey@1800 65%→40%`) — **`3:1` SWA confirmed as sweet spot** |
+| `v44_superbpe_iso600` | `32k SuperBPE` (`+4.4–8.5%` bytes/tok, iso-FLOP) | `337.5k` | *ckpt saved, eval pending* | — | — | — | — | Finished all 600 steps (`465.2s`, `ema 3.3283`); post-eval hit missing `longdoc_unpacked_file` key in SuperBPE `val_meta.json` (fixed) |
