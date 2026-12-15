@@ -136,12 +136,13 @@ def main() -> None:
     assert all("qwen4_ple_adapter" in k for k in missing), f"Unexpected missing keys: {missing}"
     assert model.qwen4_ple_adapter is not None
 
-    # Measure pre-graft BPB (at alpha_ple=0.0, exact baseline!)
+    # Measure pre-graft BPB
     model.eval()
     pre_bpb = evaluate_bpb_suite(model, batch_size=8, eval_tokens_per_domain=524_288, device=dev)
     db0 = pre_bpb["domain_bpb"]
+    a0 = float(model.qwen4_ple_adapter.alpha_ple.item())
     print(
-        f"[Graft] Pre-graft (alpha=0.0) composite_bpb={pre_bpb['composite_bpb']:.6f} | "
+        f"[Graft] Start (alpha={a0:.4f}) composite_bpb={pre_bpb['composite_bpb']:.6f} | "
         f"web={db0['web']:.4f} edu={db0['edu']:.4f} code={db0['code']:.4f} math={db0['math']:.4f}",
         flush=True,
     )
@@ -155,71 +156,74 @@ def main() -> None:
     )
     data_iter = iter(loader)
 
-    # ---------------- Stage A: 100% Frozen Backbone, Train ONLY Qwen4 PLE Adapter ----------------
-    for name, prm in model.named_parameters():
-        prm.requires_grad_("qwen4_ple_adapter" in name)
     adapter_params = [p for n, p in model.qwen4_ple_adapter.named_parameters() if n != "alpha_ple"]
     alpha_params = [model.qwen4_ple_adapter.alpha_ple]
-    n_train = sum(p.numel() for p in adapter_params + alpha_params)
-    print(
-        f"=== Stage A: Frozen Backbone + Qwen4 20.5B PLE Adapter ({n_train/1e6:.2f}M trainable, "
-        f"{args.stage_a_steps} steps x {args.micro_batch_size*args.grad_accum*m_cfg.seq_len/1e3:.1f}k tok) ===",
-        flush=True,
-    )
-    opt_a = torch.optim.AdamW(
-        [
-            {"params": adapter_params, "lr": args.adapter_lr, "base_lr": args.adapter_lr, "weight_decay": 0.01},
-            {"params": alpha_params, "lr": args.alpha_lr, "base_lr": args.alpha_lr, "weight_decay": 0.0},
-        ],
-        betas=(0.9, 0.95),
-        fused=(dev.type == "cuda"),
-    )
+    stage_a_bpb = pre_bpb
 
-    t0 = time.time()
-    model.train()
-    for step in range(1, args.stage_a_steps + 1):
-        prog = step / args.stage_a_steps
-        lr_mult = min(1.0, step / 20.0) * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
-        for pg in opt_a.param_groups:
-            pg["lr"] = pg["base_lr"] * lr_mult
+    # ---------------- Stage A: 100% Frozen Backbone, Train ONLY Qwen4 PLE Adapter ----------------
+    if args.stage_a_steps > 0:
+        for name, prm in model.named_parameters():
+            prm.requires_grad_("qwen4_ple_adapter" in name)
+        n_train = sum(p.numel() for p in adapter_params + alpha_params)
+        print(
+            f"=== Stage A: Frozen Backbone + Qwen4 20.5B PLE Adapter ({n_train/1e6:.2f}M trainable, "
+            f"{args.stage_a_steps} steps x {args.micro_batch_size*args.grad_accum*m_cfg.seq_len/1e3:.1f}k tok) ===",
+            flush=True,
+        )
+        opt_a = torch.optim.AdamW(
+            [
+                {"params": adapter_params, "lr": args.adapter_lr, "base_lr": args.adapter_lr, "weight_decay": 0.01},
+                {"params": alpha_params, "lr": args.alpha_lr, "base_lr": args.alpha_lr, "weight_decay": 0.0},
+            ],
+            betas=(0.9, 0.95),
+            fused=(dev.type == "cuda"),
+        )
 
-        opt_a.zero_grad(set_to_none=True)
-        loss_acc = 0.0
-        for _ in range(args.grad_accum):
-            x, y, _ = next(data_iter)
-            with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
-                loss = model(x, y, reduction="mean")
-            (loss / args.grad_accum).backward()
-            loss_acc += float(loss.item()) / args.grad_accum
-        torch.nn.utils.clip_grad_norm_(adapter_params + alpha_params, 1.0)
-        opt_a.step()
+        t0 = time.time()
+        model.train()
+        for step in range(1, args.stage_a_steps + 1):
+            prog = step / args.stage_a_steps
+            lr_mult = min(1.0, step / 20.0) * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+            for pg in opt_a.param_groups:
+                pg["lr"] = pg["base_lr"] * lr_mult
 
-        if step == 1 or step % 25 == 0 or step == args.stage_a_steps:
-            a_val = float(model.qwen4_ple_adapter.alpha_ple.item())
-            tok_m = step * args.micro_batch_size * args.grad_accum * m_cfg.seq_len / 1e6
-            print(
-                f"  [Stage A {step:4d}/{args.stage_a_steps}] loss={loss_acc:.4f} | "
-                f"alpha_ple={a_val:.4f} | {tok_m:.1f}M tok ({time.time()-t0:.1f}s)",
-                flush=True,
-            )
+            opt_a.zero_grad(set_to_none=True)
+            loss_acc = 0.0
+            for _ in range(args.grad_accum):
+                x, y, _ = next(data_iter)
+                with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+                    loss = model(x, y, reduction="mean")
+                (loss / args.grad_accum).backward()
+                loss_acc += float(loss.item()) / args.grad_accum
+            torch.nn.utils.clip_grad_norm_(adapter_params + alpha_params, 1.0)
+            opt_a.step()
 
-    model.eval()
-    stage_a_bpb = evaluate_bpb_suite(model, batch_size=8, eval_tokens_per_domain=524_288, device=dev)
-    dba = stage_a_bpb["domain_bpb"]
-    print(
-        f"[Graft] Post-Stage-A (frozen backbone) composite_bpb={stage_a_bpb['composite_bpb']:.6f} "
-        f"(delta={stage_a_bpb['composite_bpb'] - pre_bpb['composite_bpb']:+.6f}) | "
-        f"web={dba['web']:.4f} edu={dba['edu']:.4f} code={dba['code']:.4f} math={dba['math']:.4f}",
-        flush=True,
-    )
-    dir_a = os.path.join(args.out_dir, "stageA_frozen")
-    save_checkpoint(
-        model,
-        {"graft": vars(args), "stage": "A"},
-        dir_a,
-        {"pre_bpb": pre_bpb, "stage_a_bpb": stage_a_bpb, "alpha_ple": float(model.qwen4_ple_adapter.alpha_ple.item())},
-    )
-    print(f"Saved Stage A checkpoint to {dir_a}", flush=True)
+            if step == 1 or step % 25 == 0 or step == args.stage_a_steps:
+                a_val = float(model.qwen4_ple_adapter.alpha_ple.item())
+                tok_m = step * args.micro_batch_size * args.grad_accum * m_cfg.seq_len / 1e6
+                print(
+                    f"  [Stage A {step:4d}/{args.stage_a_steps}] loss={loss_acc:.4f} | "
+                    f"alpha_ple={a_val:.4f} | {tok_m:.1f}M tok ({time.time()-t0:.1f}s)",
+                    flush=True,
+                )
+
+        model.eval()
+        stage_a_bpb = evaluate_bpb_suite(model, batch_size=8, eval_tokens_per_domain=524_288, device=dev)
+        dba = stage_a_bpb["domain_bpb"]
+        print(
+            f"[Graft] Post-Stage-A (frozen backbone) composite_bpb={stage_a_bpb['composite_bpb']:.6f} "
+            f"(delta={stage_a_bpb['composite_bpb'] - pre_bpb['composite_bpb']:+.6f}) | "
+            f"web={dba['web']:.4f} edu={dba['edu']:.4f} code={dba['code']:.4f} math={dba['math']:.4f}",
+            flush=True,
+        )
+        dir_a = os.path.join(args.out_dir, "stageA_frozen")
+        save_checkpoint(
+            model,
+            {"graft": vars(args), "stage": "A"},
+            dir_a,
+            {"pre_bpb": pre_bpb, "stage_a_bpb": stage_a_bpb, "alpha_ple": float(model.qwen4_ple_adapter.alpha_ple.item())},
+        )
+        print(f"Saved Stage A checkpoint to {dir_a}", flush=True)
 
     # ---------------- Stage B: Gentle 50/50 Knowledge + Agent-SFT Co-Adaptation ----------------
     if args.stage_b_steps > 0:
