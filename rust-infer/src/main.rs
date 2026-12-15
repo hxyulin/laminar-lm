@@ -8,8 +8,9 @@ use clap::Parser;
 use model::{CheckpointConfig, GptModel};
 use rand::distributions::WeightedIndex;
 use rand::prelude::*;
+use serde::Deserialize;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 use tokenizer::MultiDomainBpe;
@@ -60,6 +61,25 @@ struct Args {
     /// Optional system prompt when --chat is enabled
     #[arg(long, default_value = "")]
     system: String,
+
+    /// Run a persistent NDJSON streaming server on stdin/stdout (for web UI backends)
+    #[arg(long, default_value_t = false)]
+    serve_stdio: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServeReq {
+    cmd: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    system: String,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
 }
 
 fn pick_device(force_cpu: bool) -> Result<Device> {
@@ -263,6 +283,153 @@ fn main() -> Result<()> {
         );
         Ok(())
     };
+
+    if args.serve_stdio {
+        let ready = serde_json::json!({
+            "type": "ready",
+            "device": format!("{:?}", device),
+            "dtype": format!("{:?}", dtype),
+            "n_layer": model.cfg.n_layer,
+            "n_embd": model.cfg.n_embd,
+            "n_head": model.cfg.n_head,
+            "n_kv_head": model.cfg.n_kv_head,
+            "seq_len": model.cfg.seq_len,
+            "load_ms": (load_ms * 10.0).round() / 10.0,
+        });
+        println!("{}", ready);
+        io::stdout().flush()?;
+
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let req: ServeReq = match serde_json::from_str(trimmed) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("{}", serde_json::json!({"type": "error", "message": e.to_string()}));
+                    io::stdout().flush()?;
+                    continue;
+                }
+            };
+            if req.cmd == "reset" {
+                model.reset_cache();
+                chat_pos = 0;
+                println!("{}", serde_json::json!({"type": "reset", "ok": true, "ctx_pos": 0, "ctx_max": model.cfg.seq_len}));
+                io::stdout().flush()?;
+                continue;
+            }
+            if req.cmd == "chat" {
+                let temp = req.temperature.unwrap_or(args.temperature);
+                let top_k = req.top_k.unwrap_or(args.top_k);
+                let max_tok = req.max_tokens.unwrap_or(args.max_tokens);
+                let sys = if req.system.trim().is_empty() {
+                    args.system.trim()
+                } else {
+                    req.system.trim()
+                };
+
+                let mut turn_ids: Vec<u32> = Vec::new();
+                if chat_pos == 0 {
+                    if bos_id != u32::MAX {
+                        turn_ids.push(bos_id);
+                    }
+                    if !sys.is_empty() && system_id != u32::MAX && turn_end_id != u32::MAX {
+                        turn_ids.push(system_id);
+                        turn_ids.extend(tok.encode(sys, false)?);
+                        turn_ids.push(turn_end_id);
+                    }
+                }
+                if user_id != u32::MAX {
+                    turn_ids.push(user_id);
+                }
+                turn_ids.extend(tok.encode(req.message.trim(), false)?);
+                if turn_end_id != u32::MAX {
+                    turn_ids.push(turn_end_id);
+                }
+                if assistant_id != u32::MAX {
+                    turn_ids.push(assistant_id);
+                }
+
+                let mut ctx_reset = false;
+                if chat_pos + turn_ids.len() + 4 >= model.cfg.seq_len {
+                    model.reset_cache();
+                    chat_pos = 0;
+                    ctx_reset = true;
+                    turn_ids.clear();
+                    if bos_id != u32::MAX {
+                        turn_ids.push(bos_id);
+                    }
+                    if !sys.is_empty() && system_id != u32::MAX && turn_end_id != u32::MAX {
+                        turn_ids.push(system_id);
+                        turn_ids.extend(tok.encode(sys, false)?);
+                        turn_ids.push(turn_end_id);
+                    }
+                    if user_id != u32::MAX {
+                        turn_ids.push(user_id);
+                    }
+                    turn_ids.extend(tok.encode(req.message.trim(), false)?);
+                    if turn_end_id != u32::MAX {
+                        turn_ids.push(turn_end_id);
+                    }
+                    if assistant_id != u32::MAX {
+                        turn_ids.push(assistant_id);
+                    }
+                    if turn_ids.len() >= model.cfg.seq_len {
+                        turn_ids.truncate(model.cfg.seq_len - 1);
+                    }
+                }
+
+                let t_prefill = Instant::now();
+                let mut logits = model.forward_last_logits(&turn_ids, chat_pos, &device)?;
+                let prefill_s = t_prefill.elapsed().as_secs_f64();
+                chat_pos += turn_ids.len();
+
+                let mut generated = 0usize;
+                let t_decode = Instant::now();
+                for _ in 0..max_tok {
+                    let logits_vec: Vec<f32> = logits.to_vec1()?;
+                    let next_id = sample_token(&logits_vec, temp, top_k, &mut rng);
+                    if next_id == turn_end_id || next_id == eos_id || next_id == bos_id {
+                        if turn_end_id != u32::MAX && chat_pos < model.cfg.seq_len {
+                            let _ = model.forward_last_logits(&[turn_end_id], chat_pos, &device)?;
+                            chat_pos += 1;
+                        }
+                        break;
+                    }
+                    let piece = tok.decode_token(next_id);
+                    println!("{}", serde_json::json!({"type": "token", "text": piece}));
+                    io::stdout().flush()?;
+                    generated += 1;
+                    if chat_pos >= model.cfg.seq_len {
+                        break;
+                    }
+                    logits = model.forward_last_logits(&[next_id], chat_pos, &device)?;
+                    chat_pos += 1;
+                }
+                let decode_s = t_decode.elapsed().as_secs_f64();
+                let tok_per_s = (generated as f64) / decode_s.max(1e-6);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "done",
+                        "prefill_tok": turn_ids.len(),
+                        "prefill_ms": (prefill_s * 1e4).round() / 10.0,
+                        "decode_tok": generated,
+                        "decode_ms": (decode_s * 1e4).round() / 10.0,
+                        "tok_per_s": (tok_per_s * 10.0).round() / 10.0,
+                        "ctx_pos": chat_pos,
+                        "ctx_max": model.cfg.seq_len,
+                        "ctx_reset": ctx_reset,
+                    })
+                );
+                io::stdout().flush()?;
+            }
+        }
+        return Ok(());
+    }
 
     if args.chat && args.interactive {
         eprintln!("[chat] multi-turn Metal REPL ready (type /reset to clear context, /quit to exit)");

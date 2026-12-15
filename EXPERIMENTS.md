@@ -250,3 +250,16 @@ Evaluated via `eval/hf_bpb_bench.py` on the **exact same 6-domain held-out UTF-8
 - **Takeaways:**
   - **Massive leap over `v19` (`-0.1148` BPB):** `v33_final` cuts composite BPB from `0.9153 → 0.8005`, pushes `Passkey@1800` to **`100%`**, `MCQ-24` to **`70.8%`**, `ARC-Easy` to **`50.7%`**, and `HellaSwag` to **`41.3%`**.
   - **~184× FLOP / ~630× token efficiency vs `SmolLM2-135M`:** On just `3.17B` tokens (`9.33h` on 1× RTX 5090), `v33_final` **already beats `SmolLM2-135M` (`2T` tok) on `code` BPB (`0.556` vs `0.567`)**, ties it on `math` (`0.822` vs `0.820`) and `Passkey@1800` (`100%`), and lands within `0.022` composite BPB (`0.8005` vs `0.7781`) and `0.6%` HellaSwag (`41.3%` vs `41.9%`).
+
+### 9c. Expanded 9-Benchmark Zero-Shot Suite (`eval/benchmarks.py`, Talos RTX 5090)
+
+| Model | Params / Tokens | `ARC-E` (test) | `ARC-C` (test) | `HellaSwag` (2k) | `PIQA` | `WinoGrande` | `BoolQ` | `SciQ` | `LAMBADA` (`ppl`) | `MMLU-57` (0-shot) | **9-Bench Avg** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`v33_final` (Base)** | `458M` / `3.17B` | `53.41%` | `27.65%` | `39.55%` | `67.68%` | `52.25%` | **`62.60%`** 🏆 | `77.00%` | `33.10%` (`35.7`) | `23.56%` | **`48.53%`** |
+| **`v33_final_sft` (JEPA-SFT)** | `458M` / `3.17B` | `51.52%` | `26.88%` | `39.05%` | `65.72%` | `50.51%` | `60.70%` | `76.80%` | `31.40%` (`49.9`) | **`25.25%`** 🏆 | **`47.54%`** |
+| `SmolLM2-135M` *(ref, `630×` tok)* | `135M` / `2,000B` | `58.16%` | `29.10%` | `40.85%` | `69.04%` | `53.51%` | `61.90%` | `82.00%` | `44.50%` (`17.0`) | `24.19%` | `51.47%` |
+| `SmolLM2-360M` *(ref, `1260×` tok)* | `362M` / `4,000B` | `67.13%` | `36.86%` | `46.90%` | `72.31%` | `59.43%` | `64.00%` | `88.00%` | `53.20%` (`9.4`) | `26.63%` | `57.16%` |
+
+- **Takeaways:**
+  - On **630× fewer training tokens** (`184×` fewer FLOPs), `v33_final` **beats `SmolLM2-135M` on `BoolQ` (`62.60%` vs `61.90%`)**, `v33_final_sft` **beats `SmolLM2-135M` on `MMLU-57` (`25.25%` vs `24.19%`)**, and `v33_final` stays within `~1.3%` on `PIQA` (`67.7%` vs `69.0%`), `HellaSwag` (`39.6%` vs `40.9%`), `WinoGrande` (`52.3%` vs `53.5%`), and `ARC-Challenge` (`27.7%` vs `29.1%`).
+  - Nearly half of the `2.94%` average gap to `SmolLM2-135M` comes solely from `LAMBADA` (`33.1%` vs `44.5%`), which heavily rewards multi-trillion-token narrative memorization.

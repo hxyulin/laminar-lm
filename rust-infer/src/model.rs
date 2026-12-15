@@ -29,6 +29,14 @@ pub struct ModelConfig {
     pub mlp_act: String,
     #[serde(default = "default_true")]
     pub use_attn_gate: bool,
+    #[serde(default)]
+    pub use_branch_scale: bool,
+    #[serde(default)]
+    pub use_value_residual: bool,
+    #[serde(default)]
+    pub use_x0_skip: bool,
+    #[serde(default)]
+    pub use_logit_scale: bool,
 }
 
 fn default_n_kv_head() -> usize { 4 }
@@ -78,6 +86,7 @@ struct CausalSelfAttention {
     c_attn: Linear,
     c_gate: Option<Linear>,
     c_proj: Linear,
+    v_lam: Option<Tensor>,
     n_head: usize,
     n_kv_head: usize,
     head_dim: usize,
@@ -87,7 +96,7 @@ struct CausalSelfAttention {
 }
 
 impl CausalSelfAttention {
-    fn load(cfg: &ModelConfig, vb: VarBuilder) -> Result<Self> {
+    fn load(cfg: &ModelConfig, layer_idx: usize, vb: VarBuilder) -> Result<Self> {
         let head_dim = cfg.n_embd / cfg.n_head;
         let n_kv_head = if cfg.attn_type == "gqa" {
             cfg.n_kv_head
@@ -102,10 +111,18 @@ impl CausalSelfAttention {
             None
         };
         let c_proj = linear_no_bias(cfg.n_embd, cfg.n_embd, vb.pp("c_proj"))?;
+        let v_lam = if cfg.use_value_residual && layer_idx > 0 {
+            let logit = vb.get((n_kv_head,), "v_lambda_logit")?;
+            let lam = ops::sigmoid(&logit)?.reshape((1, n_kv_head, 1, 1))?;
+            Some(lam)
+        } else {
+            None
+        };
         Ok(Self {
             c_attn,
             c_gate,
             c_proj,
+            v_lam,
             n_head: cfg.n_head,
             n_kv_head,
             head_dim,
@@ -119,7 +136,14 @@ impl CausalSelfAttention {
         self.kv_cache = None;
     }
 
-    fn forward(&mut self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+    fn forward(
+        &mut self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        v0: Option<&Tensor>,
+        return_v: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let (b, t, c) = x.dims3()?;
         let qkv = self.c_attn.forward(x)?;
         let q = qkv.narrow(2, 0, c)?;
@@ -137,6 +161,13 @@ impl CausalSelfAttention {
         if self.use_qk_norm {
             q = rms_norm(&q, 1e-6)?;
             k = rms_norm(&k, 1e-6)?;
+        }
+
+        // Value Residual: save raw V on layer 0, or mix with layer-0 V before KV-cache append
+        let v_raw = if return_v { Some(v.clone()) } else { None };
+        if let (Some(v_lam), Some(v0_t)) = (&self.v_lam, v0) {
+            let one_minus = (1.0 - v_lam)?;
+            v = (v.broadcast_mul(&one_minus)? + v0_t.broadcast_mul(v_lam)?)?;
         }
 
         // Incremental KV-cache append
@@ -178,7 +209,7 @@ impl CausalSelfAttention {
         }
 
         let y = y.contiguous()?.reshape((b, t, c))?;
-        Ok(self.c_proj.forward(&y)?)
+        Ok((self.c_proj.forward(&y)?, v_raw))
     }
 }
 
@@ -214,13 +245,42 @@ impl Mlp {
 struct Block {
     attn: CausalSelfAttention,
     mlp: Mlp,
+    alpha_attn: Option<f64>,
+    alpha_mlp: Option<f64>,
+    x0_lambda_r: Option<f64>,
+    x0_lambda_0: Option<f64>,
+}
+
+fn load_scalar_f64(vb: &VarBuilder, name: &str) -> Result<f64> {
+    let t = vb.get((), name)?.to_dtype(DType::F32)?;
+    Ok(t.to_scalar::<f32>()? as f64)
 }
 
 impl Block {
-    fn load(cfg: &ModelConfig, vb: VarBuilder) -> Result<Self> {
+    fn load(cfg: &ModelConfig, layer_idx: usize, vb: VarBuilder) -> Result<Self> {
+        let (alpha_attn, alpha_mlp) = if cfg.use_branch_scale {
+            (
+                Some(load_scalar_f64(&vb, "alpha_attn")?),
+                Some(load_scalar_f64(&vb, "alpha_mlp")?),
+            )
+        } else {
+            (None, None)
+        };
+        let (x0_lambda_r, x0_lambda_0) = if cfg.use_x0_skip && layer_idx > 0 {
+            (
+                Some(load_scalar_f64(&vb, "x0_lambda_r")?),
+                Some(load_scalar_f64(&vb, "x0_lambda_0")?),
+            )
+        } else {
+            (None, None)
+        };
         Ok(Self {
-            attn: CausalSelfAttention::load(cfg, vb.pp("attn"))?,
+            attn: CausalSelfAttention::load(cfg, layer_idx, vb.pp("attn"))?,
             mlp: Mlp::load(cfg, vb.pp("mlp"))?,
+            alpha_attn,
+            alpha_mlp,
+            x0_lambda_r,
+            x0_lambda_0,
         })
     }
 
@@ -228,11 +288,30 @@ impl Block {
         self.attn.reset_cache();
     }
 
-    fn forward(&mut self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
-        let h_attn = self.attn.forward(&rms_norm(x, 1e-6)?, cos, sin)?;
-        let x = (x + h_attn)?;
+    fn forward(
+        &mut self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        x0: Option<&Tensor>,
+        v0: Option<&Tensor>,
+        return_v: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let x = match (self.x0_lambda_r, self.x0_lambda_0, x0) {
+            (Some(lr), Some(l0), Some(x0_t)) => ((x * lr)? + (x0_t * l0)?)?,
+            _ => x.clone(),
+        };
+        let (h_attn, v_out) = self.attn.forward(&rms_norm(&x, 1e-6)?, cos, sin, v0, return_v)?;
+        let x = match self.alpha_attn {
+            Some(a) => (x + (h_attn * a)?)?,
+            None => (x + h_attn)?,
+        };
         let h_mlp = self.mlp.forward(&rms_norm(&x, 1e-6)?)?;
-        Ok((x + h_mlp)?)
+        let x = match self.alpha_mlp {
+            Some(a) => (x + (h_mlp * a)?)?,
+            None => (x + h_mlp)?,
+        };
+        Ok((x, v_out))
     }
 }
 
@@ -240,6 +319,7 @@ pub struct GptModel {
     pub cfg: ModelConfig,
     wte: Embedding,
     lm_head_weight: Tensor,
+    logit_scale: Option<f64>,
     blocks: Vec<Block>,
     rope_cos: Tensor,
     rope_sin: Tensor,
@@ -253,10 +333,15 @@ impl GptModel {
         } else {
             vb.pp("lm_head").get((cfg.vocab_size, cfg.n_embd), "weight")?
         };
+        let logit_scale = if cfg.use_logit_scale {
+            Some(load_scalar_f64(&vb, "logit_scale")?)
+        } else {
+            None
+        };
 
         let mut blocks = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
-            blocks.push(Block::load(&cfg, vb.pp(format!("blocks.{i}")))?);
+            blocks.push(Block::load(&cfg, i, vb.pp(format!("blocks.{i}")))?);
         }
 
         let head_dim = cfg.n_embd / cfg.n_head;
@@ -279,6 +364,7 @@ impl GptModel {
             cfg,
             wte,
             lm_head_weight,
+            logit_scale,
             blocks,
             rope_cos,
             rope_sin,
@@ -297,14 +383,24 @@ impl GptModel {
         let t = tokens.len();
         let idx = Tensor::new(tokens, device)?.unsqueeze(0)?;
         let mut x = self.wte.forward(&idx)?;
+        let x0 = if self.cfg.use_x0_skip { Some(x.clone()) } else { None };
+        let mut v0: Option<Tensor> = None;
         let cos = self.rope_cos.narrow(2, pos_offset, t)?;
         let sin = self.rope_sin.narrow(2, pos_offset, t)?;
 
-        for blk in &mut self.blocks {
-            x = blk.forward(&x, &cos, &sin)?;
+        for (i, blk) in self.blocks.iter_mut().enumerate() {
+            let return_v = self.cfg.use_value_residual && i == 0;
+            let (next_x, v_out) = blk.forward(&x, &cos, &sin, x0.as_ref(), v0.as_ref(), return_v)?;
+            x = next_x;
+            if return_v {
+                v0 = v_out;
+            }
         }
         let last = rms_norm(&x.i((0, t - 1))?, 1e-6)?.unsqueeze(0)?; // (1, D)
-        let logits = last.matmul(&self.lm_head_weight.t()?)?.squeeze(0)?.to_dtype(DType::F32)?;
+        let mut logits = last.matmul(&self.lm_head_weight.t()?)?.squeeze(0)?.to_dtype(DType::F32)?;
+        if let Some(scale) = self.logit_scale {
+            logits = (logits * scale)?;
+        }
         Ok(logits)
     }
 }
