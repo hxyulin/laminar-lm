@@ -142,55 +142,122 @@ def ablate_engram(ckpt: str, device: torch.device) -> dict:
 
 @torch.no_grad()
 def ablate_sandwich_moe(ckpt: str, device: torch.device) -> dict:
-    print(f"\n=== 2. Sandwich MoE Mechanistic Ablation ({ckpt}) ===")
+    print(f"\n=== 2. Sandwich MoE Interpretability & Causal Patching ({ckpt}) ===")
     model, _ = load_checkpoint(ckpt, device=device)
+    tok = MultiDomainTokenizer.from_directory()
     moe_layers = [i for i, b in enumerate(model.blocks) if isinstance(b.mlp, MoEMLP)]
     assert moe_layers, f"{ckpt} has no MoEMLP layers"
+    n_experts = model.blocks[moe_layers[0]].mlp.n_experts
+    top_k = model.blocks[moe_layers[0]].mlp.top_k
     domains = list(VAL_DOMAINS)
     use_amp = device.type == "cuda"
 
+    # A. Exact eval-mode 6-domain x 8-expert routing matrix + top-activating token/context collector
     routing: Dict[int, Dict[str, List[float]]] = {li: {} for li in moe_layers}
+    top_examples: Dict[int, Dict[int, List[tuple]]] = {li: {e: [] for e in range(n_experts)} for li in moe_layers}
+    cur_ctx: Dict[str, object] = {"dom": "", "x_ids": None}
+
+    def _make_router_hook(li: int, counts_buf: torch.Tensor):
+        def _hook(mod: MoEMLP, inp, _out):
+            h = inp[0]  # (B, T, D)
+            logits = mod.router(h).float()  # (B, T, E)
+            scores = torch.sigmoid(logits) + mod.expert_bias.float()
+            topk_idx = scores.topk(top_k, dim=-1).indices  # (B, T, K)
+            counts_buf.add_(torch.bincount(topk_idx.reshape(-1), minlength=n_experts).double().cpu())
+            # Collect highest-logit tokens for each expert on first batch of each domain
+            x_ids = cur_ctx["x_ids"]
+            if x_ids is not None and li in (moe_layers[0], moe_layers[-1]):
+                flat_l = logits[0]  # (T, E)
+                ids0 = x_ids[0].tolist()
+                for e in range(n_experts):
+                    vals, pos = flat_l[:, e].topk(3)
+                    for sc, p_idx in zip(vals.tolist(), pos.tolist()):
+                        lo = max(0, p_idx - 4)
+                        hi = min(len(ids0), p_idx + 2)
+                        tok_s = tok.decode([ids0[p_idx]]).replace("\n", "\\n")
+                        ctx_s = tok.decode(ids0[lo:hi]).replace("\n", "\\n")
+                        top_examples[li][e].append((round(sc, 3), str(cur_ctx["dom"]), tok_s, ctx_s))
+        return _hook
+
     for dom in domains:
         loader = make_domain_val_loader(dom, batch_size=4, seq_len=2048, device=device)
-        counts = {li: torch.zeros(model.blocks[li].mlp.n_experts, dtype=torch.float64) for li in moe_layers}
-        for _ in range(4):
+        counts = {li: torch.zeros(n_experts, dtype=torch.float64) for li in moe_layers}
+        handles = [model.blocks[li].mlp.register_forward_hook(_make_router_hook(li, counts[li])) for li in moe_layers]
+        for b_i in range(4):
             x, _ = next(loader)
+            cur_ctx["dom"] = dom
+            cur_ctx["x_ids"] = x.cpu() if b_i == 0 else None
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
                 _ = model(x, targets=None, logits_last_k=1)
-            for li in moe_layers:
-                counts[li] += model.blocks[li].mlp.last_counts.detach().double().cpu()
+        for hd in handles:
+            hd.remove()
         for li in moe_layers:
             p = counts[li] / counts[li].sum().clamp_min(1.0)
             routing[li][dom] = [round(v * 100.0, 1) for v in p.tolist()]
 
-    # Compare Learned Routing vs Zeroed-Router (uniform/bias-only) Knockout
-    eval_doms = ["web", "edu", "code", "math"]
-    bpb_learned = _quick_domain_bpb(model, eval_doms, device)
-    saved_routers = {}
-    for li in moe_layers:
-        saved_routers[li] = (
-            model.blocks[li].mlp.router.weight.data.clone(),
-            model.blocks[li].mlp.expert_bias.data.clone(),
-        )
-        # Randomize router projection to test routing specialization value vs fixed random assignment
-        torch.manual_seed(999 + li)
-        perm = torch.randperm(model.blocks[li].mlp.n_experts, device=device)
-        model.blocks[li].mlp.router.weight.data.copy_(saved_routers[li][0][perm])
-        model.blocks[li].mlp.expert_bias.data.copy_(saved_routers[li][1][perm])
-    bpb_perm = _quick_domain_bpb(model, eval_doms, device)
-    for li in moe_layers:
-        model.blocks[li].mlp.router.weight.data.copy_(saved_routers[li][0])
-        model.blocks[li].mlp.expert_bias.data.copy_(saved_routers[li][1])
+    # Keep top-6 highest-activating examples globally per expert
+    top_summary: Dict[int, Dict[int, List[tuple]]] = {li: {} for li in (moe_layers[0], moe_layers[-1])}
+    for li in (moe_layers[0], moe_layers[-1]):
+        for e in range(n_experts):
+            top_summary[li][e] = sorted(top_examples[li][e], key=lambda t: t[0], reverse=True)[:5]
 
     for li in moe_layers:
-        print(f"  Layer {li:2d} expert routing (% per domain; uniform = {100.0/model.blocks[li].mlp.n_experts:.1f}%):")
+        print(f"  Layer {li:2d} expert routing (% per domain; uniform = {100.0/n_experts:.1f}%):")
         for dom in domains:
             vals = routing[li][dom]
             top_e = max(range(len(vals)), key=lambda k: vals[k])
             print(f"    {dom:8s}: {vals}  (top=E{top_e} @ {vals[top_e]:.1f}%)")
-    print(f"  BPB Learned Router  : {bpb_learned}")
-    print(f"  BPB Permuted Router : {bpb_perm}  (Δ avg = {bpb_perm['avg'] - bpb_learned['avg']:+.6f})")
-    return {"moe_layers": moe_layers, "routing_pct": routing, "bpb_learned": bpb_learned, "bpb_permuted": bpb_perm}
+    for li in (moe_layers[0], moe_layers[-1]):
+        print(f"  Layer {li:2d} Top-Activating Tokens/Contexts per Expert:")
+        for e in range(n_experts):
+            exs = ", ".join(f"[{d}]'{t}'({s:+.2f})" for s, d, t, _ in top_summary[li][e])
+            print(f"    E{e}: {exs}")
+
+    # B. Causal Single-Expert Patching at L0 & L11: (1) Single-Expert Knockout, (2) Force-Route 100% -> E_k
+    eval_doms = ["web", "edu", "code", "math"]
+    bpb_learned = _quick_domain_bpb(model, eval_doms, device, batches=4, bs=8)
+    print(f"  BPB Learned Router : {bpb_learned}")
+
+    # Single-expert knockout across all MoE layers (mask expert k bias = -1e4)
+    knockout_delta: Dict[int, Dict[str, float]] = {}
+    force_delta: Dict[int, Dict[str, float]] = {}
+    saved_biases = {li: model.blocks[li].mlp.expert_bias.data.clone() for li in moe_layers}
+
+    for k in range(n_experts):
+        # Knockout E_k at L0 (frontend specialization test)
+        model.blocks[moe_layers[0]].mlp.expert_bias.data.copy_(saved_biases[moe_layers[0]])
+        model.blocks[moe_layers[0]].mlp.expert_bias.data[k] = -1e4
+        ko_k = _quick_domain_bpb(model, eval_doms, device, batches=4, bs=8)
+        knockout_delta[k] = {d: round(ko_k[d] - bpb_learned[d], 5) for d in eval_doms + ["avg"]}
+
+        # Force-route 100% of tokens at L0 -> E_k (+ second best untouched? Set E_k=+1e4 so E_k is always top-1!)
+        model.blocks[moe_layers[0]].mlp.expert_bias.data.copy_(saved_biases[moe_layers[0]])
+        model.blocks[moe_layers[0]].mlp.expert_bias.data[k] = 1e4
+        fc_k = _quick_domain_bpb(model, eval_doms, device, batches=4, bs=8)
+        force_delta[k] = {d: round(fc_k[d] - bpb_learned[d], 5) for d in eval_doms + ["avg"]}
+
+    for li in moe_layers:
+        model.blocks[li].mlp.expert_bias.data.copy_(saved_biases[li])
+
+    print("  L0 Single-Expert Knockout ΔBPB (higher = domain depends MORE on this expert):")
+    for k in range(n_experts):
+        d = knockout_delta[k]
+        worst_dom = max(eval_doms, key=lambda x: d[x])
+        print(f"    Kill E{k}: web={d['web']:+.5f} edu={d['edu']:+.5f} code={d['code']:+.5f} math={d['math']:+.5f} (most hurt: {worst_dom})")
+    print("  L0 Force-Patch (always include E_k) ΔBPB (lowest = best expert for that domain):")
+    for k in range(n_experts):
+        d = force_delta[k]
+        best_dom = min(eval_doms, key=lambda x: d[x])
+        print(f"    Force E{k}: web={d['web']:+.5f} edu={d['edu']:+.5f} code={d['code']:+.5f} math={d['math']:+.5f} (best fit: {best_dom})")
+
+    return {
+        "moe_layers": moe_layers,
+        "routing_pct": routing,
+        "top_activating": top_summary,
+        "bpb_learned": bpb_learned,
+        "l0_knockout_delta": knockout_delta,
+        "l0_force_delta": force_delta,
+    }
 
 
 @torch.no_grad()

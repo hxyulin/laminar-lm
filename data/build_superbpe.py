@@ -334,17 +334,24 @@ def retokenize_cache(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Build 32k SuperBPE tokenizer & re-tokenized cache")
+    p = argparse.ArgumentParser(description="Build SuperBPE tokenizer & re-tokenized cache")
     p.add_argument("--src-cache", default=CACHE_ROOT)
     p.add_argument("--dst-cache", default=os.path.expanduser("~/.cache/autoresearch_v2_superbpe"))
+    p.add_argument("--vocab-size", type=int, default=VOCAB_SIZE)
     p.add_argument("--t-switch", type=int, default=24576)
     p.add_argument("--sample-tokens", type=int, default=3_000_000)
     p.add_argument("--train-src-tokens", type=int, default=80_000_000)
     args = p.parse_args()
 
-    sup_tok = train_superbpe(args.src_cache, args.dst_cache, t_switch=args.t_switch, sample_tokens_per_domain=args.sample_tokens)
+    sup_tok = train_superbpe(
+        args.src_cache,
+        args.dst_cache,
+        t_switch=args.t_switch,
+        vocab_size=args.vocab_size,
+        sample_tokens_per_domain=args.sample_tokens,
+    )
     retokenize_cache(args.src_cache, args.dst_cache, sup_tok, train_src_tokens_per_domain=args.train_src_tokens)
-    print(f"[SuperBPE] Cache ready at {args.dst_cache}!", flush=True)
+    print(f"[SuperBPE] Cache ready at {args.dst_cache} (vocab_size={args.vocab_size}, t_switch={args.t_switch})!", flush=True)
 
 
 if __name__ == "__main__":

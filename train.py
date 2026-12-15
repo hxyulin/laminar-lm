@@ -341,11 +341,24 @@ def train(cfg: TrainConfig) -> None:
     if cfg.gpu_peak_tflops <= 0.0:
         cfg.gpu_peak_tflops = detect_gpu_peak_tflops(device) if use_cuda else 1.0
 
-    # 1. Build model
+    # 1. Build model (auto-detect vocab_size & special IDs from active tokenizer cache, e.g. 32k or 40k SuperBPE)
+    vocab_size = VOCAB_SIZE
+    bos_token_id = 32752
+    mask_token_id = 32755
+    try:
+        _tok = MultiDomainTokenizer.from_directory()
+        vocab_size = _tok.vocab_size
+        bos_token_id = _tok.bos_id
+        mask_token_id = _tok.enc.encode_single_token("<|mask|>")
+    except Exception:
+        pass
+
     fp8_kind = fp8_mode(device) if (cfg.use_fp8 and use_cuda) else "none"
     fp8_active = fp8_kind != "none"
     model_cfg = GPTConfig(
-        vocab_size=VOCAB_SIZE,
+        vocab_size=vocab_size,
+        bos_token_id=bos_token_id,
+        mask_token_id=mask_token_id,
         seq_len=cfg.seq_len,
         n_layer=cfg.n_layer,
         n_head=cfg.n_head,
@@ -469,7 +482,7 @@ def train(cfg: TrainConfig) -> None:
     # Exact fwd+bwd FLOPs/token: active transformer blocks + lm_head + full causal self-attention
     flops_per_token = (
         6.0 * non_emb_params
-        + 6.0 * VOCAB_SIZE * cfg.n_embd
+        + 6.0 * vocab_size * cfg.n_embd
         + 12.0 * cfg.n_layer * cfg.n_embd * cfg.seq_len
     )
 
@@ -488,7 +501,7 @@ def train(cfg: TrainConfig) -> None:
     )
     print(f"=== Run: {cfg.run_name} ===")
     print(f"Device      : {device}" + (f" ({torch.cuda.get_device_name(0)}, {cfg.gpu_peak_tflops:.1f} TF BF16)" if use_cuda else ""))
-    print(f"Model       : {cfg.n_layer}L / {cfg.n_embd}d / {cfg.n_head}H | seq_len={cfg.seq_len} | vocab={VOCAB_SIZE}")
+    print(f"Model       : {cfg.n_layer}L / {cfg.n_embd}d / {cfg.n_head}H | seq_len={cfg.seq_len} | vocab={vocab_size}")
     print(f"Precision   : {prec_label} | fused_ce={cfg.use_fused_ce} | backend={cfg.backend}")
     print(f"Params      : {total_params / 1e6:.2f}M total / {active_params / 1e6:.2f}M active ({non_emb_params / 1e6:.2f}M active non-emb) | {flops_per_token/1e6:.1f} MFLOP/tok")
     print(f"Batch       : micro={cfg.micro_batch_size} x accum={grad_accum_steps} = {cfg.total_batch_tokens:,} tok/step")
