@@ -410,3 +410,31 @@ Dropped external `20.5 GB` donor PLE tables from core reproducible pretraining t
   - **`v47` Mini-Engram:** Learned `alpha_ple=0.363`, razor-sharp bimodal context gate `sigmoid(q·k)` (`p10=0.002`, `p90=0.978`, `mean=0.43`), `100%` of `1.05M` slots active. Knockout (`alpha=0`) jumped BPB **`+0.0685`** (`1.0459 → 1.1144`); rolling table rows by `+1` jumped **`+0.0786`** (`1.1245`, proving exact n-gram identity). Zero backbone starvation: Engram-less backbone still held `93.8%` 1-shot ICL (`0.273`) & `55%` Passkey@1800, while Engram boosted Passkey `55%→70%`, 8s ICL `1.511→1.327`, MCQ `37.5%→45.8%`.
   - **`v30b` Sandwich MoE Interpretability & Causal Patching:** Permuting router jumped BPB **`+0.0649`** (`1.0492 → 1.1142`). Unsupervised `L0` routing sent **`79.2%` of `code` to `E2 (40.9%) + E4 (38.3%)`**; `L11` sent **`35.8%` of `math` to pure-digit `E1`** (`'0','9','8','1'`), **`28.8%` of `edu` to entity `E3`** (`'Diego','Lincoln','Company'`), **`71.6%` of `code` to `E7+E2`** (`':','struct','indent'`). Causal `L0` knockout: killing `E4` hurt `code` **`+0.00780`** vs `edu +0.00017` (`46×`); killing `E2` hurt `code` **`+0.00715`** vs `math +0.00031` (`23×`); killing `E5` hurt `edu +0.00126` vs `code +0.00001` (`126×`).
   - **`v44` SuperBPE:** Multi-word superwords themselves achieved *dramatically lower* BPB (`code 0.4335` @ `8.62 B/tok`, `math 0.8113`, `web 0.8985`), while regular tokens (`id < 24576`) suffered (`code 0.9958`) from evicting `25%` (`8,192`) of single-word vocab → points directly to `t_switch = 28672` (`12.5%` superwords) or larger vocab!
+
+---
+
+## Phase 15: Zero-Shot `4k–32k` Extrapolation, `2k→64k` Scaling Matrix & Overnight Model/Context Scaling (`1× RTX 5090`, `$0`)
+
+### 15a. Zero-Shot Long-Context Extrapolation (2k-Trained Models Evaluated Out to `32,768` Tokens, Zero Long-Ctx Training)
+
+| Checkpoint (`2k`-trained) | RoPE Mode | `pos_0_2k` | `pos_2k_4k` | `pos_4k_8k` | `pos_8k_16k` | **`pos_16k_32k`** | `SK-NIAH @ 4k` | `MK-NIAH @ 4k` | `VarTrack @ 4k` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v28` (`101M` Full GQA) | Raw `100k` | `0.9605` | `0.9620` | `1.2786` | `1.5689` | `1.7166` | `0%` (`2.95`) | `0%` (`2.73`) | `0%` (`3.42`) |
+| **`v34` (`101M` `3:1` SWA-512)** 🏆 | **Raw `100k`** | **`0.9580`** | **`0.9114`** | **`0.9946`** | **`0.9748`** | **`0.9931`** 🏆 | `0%` (`2.59`) | **`12.5%`** (`2.13`) | `0%` (`3.04`) |
+| `v33_final` (`458M` Full GQA) | Raw `100k` | `0.7672` | `0.8649` | `1.8560` | `2.2393` | `2.3587` | `0%` (`3.33`) | `0%` (`3.44`) | `0%` (`3.44`) |
+| `v33_final` (`458M` Full GQA) | **ABF `1M`** | `0.8382` | `0.8789` | `1.1509` | `2.3299` | `2.6078` | **`25.0%`** (`1.33` 🏆) | `0%` (`1.86`) | **`12.5%`** (`1.85`) |
+
+- **Key Takeaways:**
+  1. **`3:1` SWA-512 (`v34`) completely eliminates perplexity collapse out to `32k` (`16×` training length!) with zero long-context training** (`0.958 → 0.993` BPB vs. Full GQA `v28` exploding `0.961 → 1.717` and `v33` `0.767 → 2.359`).
+  2. **Long-range retrieval (`NIAH` @ `8k–32k`) still requires real long-context mid-training:** Zero-shot ABF `1M` immediately lifted `v33`'s `4k` SK-NIAH (`0% → 25.0%`, `nll 3.33 → 1.33`) and `VarTrack` (`0% → 12.5%`) with minimal `0–2k` drift (`0.77 → 0.84`), proving **ABF (`100k → 1M`)** is a much cleaner warm-start than un-tuned YaRN (`0.77 → 1.24` under `QK-Norm`).
+
+### 15b. Measured `2k → 64k` Architecture Compute & Memory Scaling (`12L/768d`, Fwd+Bwd w/ `--grad-checkpoint`)
+
+| Architecture | `2k` (`tok/s` / GB) | `8k` | `16k` | `32k` | **`64k` (`tok/s` / GB)** | Speedup vs Full GQA @ `64k` |
+|---|---:|---:|---:|---:|---:|---:|
+| `full_gqa` | `111.5k` / `1.5` | `89.5k` / `2.2` | `69.1k` / `2.2` | `49.1k` / `3.9` | `30.8k` / `7.2 GB` | `1.00×` |
+| **`swa512_3to1`** 🏆 | `116.7k` / `1.5` | `111.2k` / `2.2` | `101.8k` / `2.2` | **`88.1k`** / `3.9` | **`69.0k` / `7.2 GB`** | **`2.24×`** |
+| **`swa512_5to1`** | `117.3k` / `1.5` | `114.2k` / `2.2` | `107.5k` / `2.2` | **`96.6k`** / `3.9` | **`80.0k` / `7.2 GB`** | **`2.60×`** |
+| `kda_3to1` (`fla`) | `78.4k` / `1.7` | `75.0k` / `2.6` | `67.8k` / `2.6` | `61.5k` / `4.5` | `51.7k` / `8.5 GB` | `1.68×` *(beats Full GQA ≥32k, slower than SWA)* |
+| `mla_256` | `106.4k` / `1.5` | `86.3k` / `2.2` | `67.2k` / `2.2` | `48.5k` / `3.9` | `30.7k` / `7.2 GB` | `1.00×` |
+| `deltanet_3to1` *(py)* | `36.8k` / `2.1` | `16.3k` / `3.3` | `8.5k` / `3.3` | `4.2k` / `5.9` | `2.4k` / `11.2 GB` | `0.08×` *(needs FLA Triton kernel)* |
