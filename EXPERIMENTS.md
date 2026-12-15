@@ -356,3 +356,9 @@ To separate true architectural gains from unfused kernel overhead, all pretrain 
 | `K = 2` | `149s` | `15.83%` | `16.67%` | `+0.84%` | `26.67%` | `6.67%` | `54.1` |
 | **`K = 4`** 🏆 *(sweet spot)* | `233s` | `16.67%` | **`18.33%`** *(seed-1: `20.83%`)* | **`+1.66%`** | `28.33%` | **`8.33%`** *(seed-1: `15.0%`)* | **`53.3`** |
 | **`K = 8`** 🏆 *(peak)* | `426s` | `17.50%` | **`19.17%`** 🏆 | **`+1.67%`** | **`30.00%`** 🏆 | **`8.33%`** | `53.9` |
+
+### 12c. Zero-Init Graft of Qwen4 `20.5B` FP8 PLE onto Existing `v33_iter2_grpo` (`458M`, Stage A Frozen Backbone)
+- Grafted a `5.25M` Layer-1 `qwen4_ple_adapter` (`alpha_ple=0.0 → 0.1016`, `300` steps = `39.3M` Stage-2 tokens, `954s`) while keeping **100% of `v33_iter2_grpo`'s `458M` backbone weights frozen**:
+  - **`composite_bpb` plunged `-0.0600 BPB` (`1.0311 → 0.9711`)** across every domain (`web 1.112→1.039`, `edu 1.166→1.109`, `code 0.711→0.674`, `math 1.153→1.076`) with **zero backbone updates**!
+  - **Knowledge Suite (`--suite knowledge`):** `OpenBookQA 26.2% → 27.2%` (`+1.0%`), `MMLU College 21.4% → 26.2%` (`+4.8%`, `ECE 0.156 → 0.138`), `TruthfulQA 35.6% → 35.7%`, `GSM8K 4-shot 0.5% → 1.0%`, `SciQ 61.6% → 61.1%`, `TriviaQA 4.4% → 4.4%` (`Avg 25.27% → 25.40%`).
+  - **Key Insight:** With a 100% frozen backbone, the adapter immediately recovers huge LM perplexity (`-0.060` BPB) & calibration (`ECE`), but Layers `2..19` must be unfrozen (Stage B co-adaptation or from-scratch pretraining) to build new entity-readout circuits for `TriviaQA` / `MMLU`.
