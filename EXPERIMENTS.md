@@ -332,3 +332,27 @@ To separate true architectural gains from unfused kernel overhead, all pretrain 
 |---|---|---|---|---|---|---|
 | **11d-1** | **`v33_hybrid_codi_k4`** 🏆 | **Hybrid `CODI` (`K=4` silent latent planning prefix BEFORE verbal `<\|think\|>` + frozen-teacher `</\|think\|>` distillation)** | `300` steps (`243s`) | `pre K=0`: **`15.00%`** (`SVAMP 23.3%`, **`GSM8K 6.67%`**, `51.9` tok) | **`post K=4`: `20.83%`** 🏆 (`SVAMP 26.7%`, **`GSM8K 15.00%` [`2.25×`!]**, `54.2` tok); `post K=0`: `17.50%` | **MAJOR BREAKTHROUGH — PROMOTE!** |
 | **11d-2** | `v33_fast_dllm_b4` | **`Fast-dLLM` (`B=4`, AR-aligned `--shift-ar`, 2-stream all-block + free AR-KL, confidence-threshold unmask)** | `600` steps (`179s`) | Exp 10c `B=8`: `bd3_ce 3.36`, `13.3%` JSON / `3.3%` exact @ `0.93` tok/s | `bd3_ce → 1.24`; **`tau=0.92`: `38.3%` JSON / `23.3%` tool / `16.7%` exact @ `1.64` tok/s** (`5×` exact gain!) | **RESCUED `5×`, STILL BEHIND `dMTP`** (`97%` JSON @ `2.794` lossless tok/s) |
+
+---
+
+## Phase 12: Local `Qwen4-35B-A3B` `20.5B` RAM FP8 PLE Transfer & `Hybrid CODI` K-Sweep (`1× RTX 5090`, `$0`)
+
+### 12a. Qwen4 `20.5B` RAM-Resident FP8 N-Gram PLE Transfer (`600` steps = exact `157.29M` tokens)
+- Loaded all **128 local FP8 shards (`160M × 128 = 20.48 GB`)** from `/home/hxyulin/models/qwen4-35b-a3b-nvfp4/` into Talos host RAM in **`1.9s`** (zero downloads, zero GPU VRAM table storage; **`90.6%` exact 1-to-1 `32k → Qwen4` vocab LUT**, bit-exact bigram/trigram hashing matching `siphon-engine`).
+
+| Run | PLE Source | Params (Trainable + Frozen) | Time (`tok/s`) | **`composite_bpb`** | `Delta vs v34` | `web` | `edu` | `code` | `math` | `Passkey@1800` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v34_iso600` | None (`3:1 SWA-512`) | `103.1M` | `464.5s` (`338.0k`) | `1.064525` | `0.00000` | `1.1064` | `1.1330` | `0.8312` | `1.1593` | `65.0%` |
+| `v36_ple_all_iso600` | Gemma-4 1-gram (all 12L) | `107.9M` (+`100M`) | `612.3s` (`256.5k`) | `1.061528` | `-0.00300` | `1.1033` | `1.1294` | `0.8286` | `1.1577` | `70.0%` |
+| **`v39_qwen4_ple_iso600`** 🏆🏆 | **Qwen4 `20.5B` 2/3-gram FP8 in RAM (SINGLE Layer `L1`!)** | `106.3M` (+`20.5B` RAM) | **`537.2s` (`292.3k`)** | **`1.050510`** 🏆 | **`-0.01402`** 🏆 | **`1.0932`** | **`1.1192`** | **`0.8186`** | **`1.1451`** | `65.0%` |
+
+- **Biggest single-feature BPB jump in the entire lab (`-0.0140` BPB across all 4 core domains simultaneously!)** — `4.7×` larger than Gemma-4 1-gram PLE and `3.3×` larger than `3:1 SWA`, with zero GPU VRAM spent on the `20.5B` table!
+
+### 12b. `Hybrid CODI` Latent Prefix K-Sweep on `v33_iter2_grpo` (`300` steps, 120 stratified `SVAMP + GSM8K`)
+
+| Setting | Train Time | `post K=0` (Latent OFF) | **`post K=K` (Latent ON)** | Pure Latent Lift | `SVAMP` | `GSM8K` | Mean Gen Tok |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline (`pre K=0`) | — | `15.00%` | `15.00%` | — | `23.33%` | `6.67%` | `51.9` |
+| `K = 2` | `149s` | `15.83%` | `16.67%` | `+0.84%` | `26.67%` | `6.67%` | `54.1` |
+| **`K = 4`** 🏆 *(sweet spot)* | `233s` | `16.67%` | **`18.33%`** *(seed-1: `20.83%`)* | **`+1.66%`** | `28.33%` | **`8.33%`** *(seed-1: `15.0%`)* | **`53.3`** |
+| **`K = 8`** 🏆 *(peak)* | `426s` | `17.50%` | **`19.17%`** 🏆 | **`+1.67%`** | **`30.00%`** 🏆 | **`8.33%`** | `53.9` |
