@@ -276,3 +276,34 @@ Evaluated via `eval/hf_bpb_bench.py` on the **exact same 6-domain held-out UTF-8
 | **`LaminarInferenceEngine` (GRPO rollouts)** 🏆 | **`32`** | **`160 / 172`** | **`6.75`** | **`18,013.5` agg** | **`562.9`** | **`218×` agg** |
 
 - **Key Optimization:** Fusing in-place KV-cache commit + zero-expansion GQA Flash-Decode (`mutates_args=("k_cache", "v_cache")`, reading only `0..pos` on GPU without expanding 4 KV heads → 20 Q heads) inside `@torch.library.custom_op` eliminated both Math-SDPA's `5×` GQA blowup and Inductor's `16 GB` buffer-copy fallback on mutable KV caches, jumping `GRPO G=32` from `498 → 18,013.5 agg tok/s` (`4,022` rollout tokens in `0.223s`!).
+- **Laminar `FusedDecodePlan` Native CUDA Decode Breakthrough (`laminar @ 87a60bd`, `infer_engine.py @ 6f1e2a3`, RTX 5090):**
+  - **BF16 (`laminar-fused-bf16`):** **`1,602.7 tok/s`** single-stream (`1,457.3 GB/s` = **`81.3%` spec / `96.0%` memcpy MBU**), `G=16: 15,696 tok/s`, `G=32: 24,598 tok/s` (`21,027` GRPO), `top1=True, KL=0.000000`.
+  - **MXFP8 / NVFP4:** **`2,564.1 tok/s`** / **`3,428.8 tok/s`** single-stream (`top1=True, KL=0.000000`).
+
+### 9e. Knowledge Suite, 5-Axis Verifiable RLVR Post-Training & Parallel `dMTP` (`v33` 458M, Talos RTX 5090)
+
+| Checkpoint | `SciQ` (closed) | `TriviaQA` (AUROC) | Tool JSON / Match / Exact | Math CoT (`SVAMP` / `GSM8K`) | `MBPP` `pass@1` | `IFEval` Constr / Strict | Fict Abstain / Real Acc / Halluc |
+|---|---:|---:|---|---:|---:|---:|---|
+| `v33_final` (Base) | `58.9%` | `8.8%` (`0.759`) | — | `1.5%` (4-shot) | — | — | — |
+| `v33_final_sft` (old chat) | `56.4%` | `7.8%` (`0.773`) | `0% / 0% / 0%` | `1.3%` | — | — | `0% / — / 88.0%` |
+| `v33_agent_grpo` (Iter-1) | `61.0%` | `0.815` AUROC | `96.5% / 71.5% / 56.0%` | `6.5%` / `7.2%` | `3.3%` | `22.0%` / `15.3%` | `100% / 0.3% / 0.7%` |
+| `v33_iter2_sft` (6-skill + Bidir-ORPO) | — | — | `85.0% / 65.5% / 49.5%` | `11.8%` | `4.0%` | `37.1%` / `26.0%` | `— / 1.7% / 8.2%` |
+| **`v33_iter2_grpo` (DAPO Dr.GRPO)** 🏆 | **`61.6%`** 🏆 | — | **`97.0%`** / `70.5%` / `53.5%` | **`12.7%`** (**`18.5%`** / **`8.0%`**) | **`5.3%`** (`96.7%` syntax) | **`47.9%`** / **`36.0%`** | **`100%` / `2.7%` (`9×`) / `6.9%`** |
+
+- **Key Iter-2 Wins:** DAPO Dynamic Sampling eliminated `grp=0/4` zero-variance steps; Symmetric Bidirectional ORPO (`beta=0.04`) unlocked `real_acc` (`0.3% → 2.7%`, `9×`) while holding fictional abstention at `100%` (`150/150`) and hallucination at `6.9%` (vs `88.0%` baseline); `SVAMP` bridged arithmetic-to-word-problems (`18.5%`); `Tulu-3 IF` + `IFEval` RLVR more than doubled strict instruction-following (`15.3% → 36.0%`).
+- **Frozen-Base Parallel `dMTP` (`K=4`, `runs/v33_agent_grpo_dmtp`, 10m / 2,800 steps, `16.4M` head, `0%` base weight drift):**
+  - Lossless `E[tok / verify step]`: **Overall `2.341`** (`slot_top1: [62.6%, 48.8%, 42.5%, 38.5%]`), **`tool: 2.794`** 🏆 (`[72.1%, 63.9%, 58.2%, 54.3%]`), `rtune: 2.533`, `cot: 2.127`, `chat: 1.936`.
+
+---
+
+## Phase 10: Frontier Architecture, Reasoning, Diffusion & Multimodal Sprint (`1× RTX 5090`, `$0`)
+
+Controlled probes testing 5 ceiling-pushing ideas before scaling the next-generation pretrain:
+
+| Exp | Run | Mechanism | Budget / Setup | Key Metric | Baseline Comparison | Verdict |
+|---|---|---|---|---|---|---|
+| **10a-1** | **`v34_swa512_3to1`** 🏆 | **3:1 Hybrid SWA-512** (`3` local + `1` global) | 15m (`12L/768d`, `338.2k tok/s`) | **`composite_bpb = 0.991541`** 🏆, `Passkey 100/100/100/65%`, `MCQ-24 62.5%` | Beat `v28` (`0.995808`, `326.9k tok/s`, `MCQ 58.3%`) on **6/6 domains**, `+3.5%` faster, `~2.6×` smaller long-ctx KV | **NEW 15M RECORD — ADOPT AS DEFAULT** |
+| **10a-2** | `v35_huginn_recur2` | **Huginn Recurrent-Depth** (`10L → 16L` virtual, `R=2`, `91.7M` params) | 15m (`mb=16`, `255.0k tok/s`, `229.9M` tok) | `composite_bpb = 1.021202`, `MCQ-24 41.7%`, **`Passkey@1800 = 95.0%`** 🏆 | `-26%` params & `-25%` tokens hurt 15m BPB (`+0.0297` vs `v34`), **but `Passkey@1800` jumped `65% → 95%`!** | **KEEP FOR MEMORY/RETRIEVAL** (needs iso-FLOP `8L→12L` or L2-cache inference) |
+| **10b** | `v33_latent_cot_k4` | **Coconut Continuous Latent CoT** (`K=4` silent thoughts + JEPA align) | 350 steps (`247s`) on `v33_iter2_grpo` | `post K=4: 2.50%` (`SVAMP 3.3%`, `7.2` tok) vs `post K=0: 1.67%` | `+50%` over direct answering, but **4× below verbal `<|think|>` (`10.0%` / `SVAMP 16.7%`)** | **NEGATIVE VS VERBAL CoT** at `458M` (keep verbal `<|think|>`) |
+| **10c** | `v33_bd3lm_b8` | **BD3-LM Block Diffusion** (`B=8`, exact block-causal mask) | 450 steps (`109s`) on `v33_iter2_grpo` | `bd3_ce 8.73→2.76`; Tool JSON `S=2/4: 0%`, `S=8: 13.3%` (`3.3%` exact) | Decisively beaten by AR + lossless **`dMTP`** (`97.0%` JSON @ `2.794` tok/step) | **DROP POST-HOC DIFFUSION** — use parallel `dMTP` |
+| **10d** | **`v33_siglip2_vlm`** 🏆 | **Alternate Continuous Vision Head** (`SigLIP-2 Base` + `2×2` Pixel-Shuffle → `144` vectors → `inputs_embeds`) | `200` S1 + `350` S2 steps (`135s`) on `ScienceQA` (4k train / 200 test) | **With Image: `39.50%`** (`79/200`) vs **S2 Blind: `36.50%`** (`73/200`) | **Verified `+3.00%` causal vision gain** in 2.2 min (untuned blind baseline `38.50%`) | **CONFIRMED WORKING** — ready to scale on 50k–100k VQA/caption pairs |
