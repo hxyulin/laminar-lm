@@ -87,6 +87,8 @@ class GPTConfig:
     ple_layers: str = "all"           # "all" or comma-separated layer indices (e.g. "1" or "1,5,9")
     ple_conv_k: int = 4               # Causal depthwise conv kernel inside GatedPLELayer (0 = off)
     ple_zero_init: bool = False       # Init alpha_ple=0.0 (ideal for continual pretraining on existing ckpt)
+    qwen4_ple_dir: str = ""           # Local Qwen4-35B-A3B-NVFP4 dir for RAM-backed 20.5B FP8 n-gram PLE
+    qwen4_ple_layer: int = 1          # Student layer index to inject Qwen4 Layer-1 PLE (default: 1)
     use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
     mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
     use_dmtp: bool = False       # Parallel K-slot Masked/Diffusion MTP head (zero extra KV cache, 1-pass K-token draft)
@@ -1042,6 +1044,21 @@ class GPT(nn.Module):
             self.register_buffer("ple_table", None, persistent=False)
             self.ple_adapters = None
 
+        # Optional RAM-resident Qwen4-35B-A3B 20.5B FP8 2/3-gram PLE (single early layer, zero VRAM table!)
+        if cfg.qwen4_ple_dir:
+            from ple.qwen4_ple import Qwen4FP8PLEProvider
+
+            self._qwen4_ple = Qwen4FP8PLEProvider.get(cfg.qwen4_ple_dir)
+            init_a = 0.0 if cfg.ple_zero_init else 0.15
+            self.qwen4_ple_adapter = GatedPLELayer(
+                self._qwen4_ple.embed_dim, cfg.n_embd, conv_k=cfg.ple_conv_k, init_alpha=init_a
+            )
+            self._qwen4_ple_layer = max(0, min(cfg.n_layer - 1, cfg.qwen4_ple_layer))
+        else:
+            self._qwen4_ple = None
+            self.qwen4_ple_adapter = None
+            self._qwen4_ple_layer = -1
+
         self.attnres_final = BlockAttnResMixer(cfg.n_embd) if cfg.resid_type == "attnres" else None
         self.ln_f = _make_norm(cfg.n_embd, cfg)
         self.logit_scale = nn.Parameter(torch.tensor(4.0, dtype=torch.float32)) if cfg.use_logit_scale else None
@@ -1150,6 +1167,8 @@ class GPT(nn.Module):
             for adapter in self.ple_adapters.values():
                 if adapter.conv1d is not None:
                     nn.init.zeros_(adapter.conv1d.weight)
+        if self.qwen4_ple_adapter is not None and self.qwen4_ple_adapter.conv1d is not None:
+            nn.init.zeros_(self.qwen4_ple_adapter.conv1d.weight)
 
         if self.jepa_ema_blocks is not None:
             k_ema = len(self.jepa_ema_blocks)
@@ -1268,6 +1287,9 @@ class GPT(nn.Module):
             ple_all = F.embedding(
                 idx, self.ple_table.view(self.cfg.vocab_size, n_slots * self.cfg.ple_dim)
             ).view(B, T, n_slots, self.cfg.ple_dim)
+        qwen4_e: torch.Tensor | None = None
+        if self._qwen4_ple is not None and idx is not None:
+            qwen4_e = self._qwen4_ple.lookup(idx, self.cfg.bos_token_id, x.dtype)
         if self.cfg.resid_type == "attnres":
             # Block AttnRes: cache normalized keys once per completed depth block
             block_size = max(1, self.cfg.n_layer // max(1, self.cfg.attnres_blocks))
@@ -1341,6 +1363,8 @@ class GPT(nn.Module):
                 if ple_all is not None and i in self._ple_layer_to_slot:
                     slot = self._ple_layer_to_slot[i]
                     x = self.ple_adapters[str(i)](x, ple_all[:, :, slot, :])
+                if qwen4_e is not None and i == self._qwen4_ple_layer:
+                    x = self.qwen4_ple_adapter(x, qwen4_e)
                 if i == ctx_tap:
                     h_jepa_ctx = x
 

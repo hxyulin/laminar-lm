@@ -71,6 +71,8 @@ class TrainConfig:
     ple_layers: str = "all"
     ple_conv_k: int = 4
     ple_zero_init: bool = False
+    qwen4_ple_dir: str = ""
+    qwen4_ple_layer: int = 1
     use_mtp: bool = False
     mtp_weight: float = 0.3
     use_dmtp: bool = False
@@ -359,6 +361,8 @@ def train(cfg: TrainConfig) -> None:
         ple_layers=cfg.ple_layers,
         ple_conv_k=cfg.ple_conv_k,
         ple_zero_init=cfg.ple_zero_init,
+        qwen4_ple_dir=cfg.qwen4_ple_dir,
+        qwen4_ple_layer=cfg.qwen4_ple_layer,
         use_mtp=cfg.use_mtp,
         mtp_weight=cfg.mtp_weight,
         use_dmtp=cfg.use_dmtp,
@@ -769,6 +773,8 @@ def parse_args() -> TrainConfig:
     p.add_argument("--ple-layers", type=str, default="all", help="'all' or comma-separated layer indices (e.g. '1' or '1,5,9')")
     p.add_argument("--ple-conv-k", type=int, default=4, help="Causal depthwise conv kernel inside GatedPLELayer (0=off)")
     p.add_argument("--ple-zero-init", action="store_true", help="Zero-init PLE residual gates for continual pretraining")
+    p.add_argument("--qwen4-ple-dir", type=str, default="", help="Local Qwen4-35B-A3B-NVFP4 dir for 20.5B RAM FP8 PLE")
+    p.add_argument("--qwen4-ple-layer", type=int, default=1, help="Layer index for Qwen4 PLE injection (default: 1)")
     p.add_argument("--embed-lr", type=float, default=0.008)
     p.add_argument("--scalar-lr", type=float, default=0.003)
     p.add_argument("--weight-decay", type=float, default=0.1)
@@ -873,6 +879,8 @@ def parse_args() -> TrainConfig:
         ple_layers=a.ple_layers,
         ple_conv_k=a.ple_conv_k,
         ple_zero_init=a.ple_zero_init,
+        qwen4_ple_dir=a.qwen4_ple_dir,
+        qwen4_ple_layer=a.qwen4_ple_layer,
         embed_lr=a.embed_lr,
         scalar_lr=a.scalar_lr,
         weight_decay=a.weight_decay,
