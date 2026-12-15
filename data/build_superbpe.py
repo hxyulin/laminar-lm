@@ -40,8 +40,9 @@ from data.mix_config import (
 )
 from data.tokenizer import SPECIAL_TOKENS, MultiDomainTokenizer
 
-# Phase II SuperBPE regex: allows merges across spaces, keeps digits (\p{N}) & newlines isolated!
-SUPERBPE_PATTERN = r"""\p{N}|[\r\n]+|[^\r\n\p{N}]+"""
+# Phase II SuperBPE regex: allows merges across single spaces, while keeping digits (\p{N}),
+# newlines, and multi-space indentation ([ ]{2,}) isolated so math, code indents, and ICL stay sharp!
+SUPERBPE_PATTERN = r"""\p{N}|[\r\n]+|[ ]{2,}|(?:[^\r\n\p{N} ]| (?! ))+"""
 
 
 def _iter_decoded_docs_from_shards(src_tokens_dir: str, domain: str, src_tok: MultiDomainTokenizer, max_tokens: int):
