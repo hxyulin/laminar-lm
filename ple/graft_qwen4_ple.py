@@ -138,11 +138,11 @@ def main() -> None:
 
     # Measure pre-graft BPB (at alpha_ple=0.0, exact baseline!)
     model.eval()
-    pre_bpb = evaluate_bpb_suite(model, batch_size=8, device=dev)
+    pre_bpb = evaluate_bpb_suite(model, batch_size=8, eval_tokens_per_domain=524_288, device=dev)
+    db0 = pre_bpb["domain_bpb"]
     print(
         f"[Graft] Pre-graft (alpha=0.0) composite_bpb={pre_bpb['composite_bpb']:.6f} | "
-        f"web={pre_bpb['val_web']:.4f} edu={pre_bpb['val_edu']:.4f} "
-        f"code={pre_bpb['val_code']:.4f} math={pre_bpb['val_math']:.4f}",
+        f"web={db0['web']:.4f} edu={db0['edu']:.4f} code={db0['code']:.4f} math={db0['math']:.4f}",
         flush=True,
     )
 
@@ -204,12 +204,12 @@ def main() -> None:
             )
 
     model.eval()
-    stage_a_bpb = evaluate_bpb_suite(model, batch_size=8, device=dev)
+    stage_a_bpb = evaluate_bpb_suite(model, batch_size=8, eval_tokens_per_domain=524_288, device=dev)
+    dba = stage_a_bpb["domain_bpb"]
     print(
         f"[Graft] Post-Stage-A (frozen backbone) composite_bpb={stage_a_bpb['composite_bpb']:.6f} "
         f"(delta={stage_a_bpb['composite_bpb'] - pre_bpb['composite_bpb']:+.6f}) | "
-        f"web={stage_a_bpb['val_web']:.4f} edu={stage_a_bpb['val_edu']:.4f} "
-        f"code={stage_a_bpb['val_code']:.4f} math={stage_a_bpb['val_math']:.4f}",
+        f"web={dba['web']:.4f} edu={dba['edu']:.4f} code={dba['code']:.4f} math={dba['math']:.4f}",
         flush=True,
     )
     dir_a = os.path.join(args.out_dir, "stageA_frozen")
@@ -281,12 +281,12 @@ def main() -> None:
                 )
 
         model.eval()
-        stage_b_bpb = evaluate_bpb_suite(model, batch_size=8, device=dev)
+        stage_b_bpb = evaluate_bpb_suite(model, batch_size=8, eval_tokens_per_domain=524_288, device=dev)
+        dbb = stage_b_bpb["domain_bpb"]
         print(
             f"[Graft] Post-Stage-B (co-adapted) composite_bpb={stage_b_bpb['composite_bpb']:.6f} "
             f"(delta={stage_b_bpb['composite_bpb'] - pre_bpb['composite_bpb']:+.6f}) | "
-            f"web={stage_b_bpb['val_web']:.4f} edu={stage_b_bpb['val_edu']:.4f} "
-            f"code={stage_b_bpb['val_code']:.4f} math={stage_b_bpb['val_math']:.4f}",
+            f"web={dbb['web']:.4f} edu={dbb['edu']:.4f} code={dbb['code']:.4f} math={dbb['math']:.4f}",
             flush=True,
         )
         dir_b = os.path.join(args.out_dir, "stageB_coadapt")
