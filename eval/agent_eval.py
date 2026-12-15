@@ -27,6 +27,8 @@ from eval.benchmarks import NativeAdapter
 from posttrain import (
     encode_prompt_for_generation,
     score_calibration_rollout,
+    score_code_rollout,
+    score_ifeval_rollout,
     score_math_rollout,
     score_tool_rollout,
 )
@@ -83,16 +85,19 @@ def eval_tool_axis(adapter: NativeAdapter, tok: MultiDomainTokenizer, rows: List
 
 def eval_math_axis(adapter: NativeAdapter, tok: MultiDomainTokenizer, rows: List[dict]) -> dict:
     correct = valid_think = 0
+    by_src: Dict[str, List[int]] = {}
     think_chars = []
     rew_sum = 0.0
     samples = []
 
     for r in rows:
-        p_ids = encode_prompt_for_generation(r["messages"], tok, max_prompt_len=adapter.max_len - 264)
-        pred, _ = adapter.generate_greedy(p_ids, max_new_tokens=256, stop_strings=())
+        p_ids = encode_prompt_for_generation(r["messages"], tok, max_prompt_len=adapter.max_len - 232)
+        pred, _ = adapter.generate_greedy(p_ids, max_new_tokens=224, stop_strings=())
         sc = score_math_rollout(pred, r["gold_num"])
         rew_sum += sc["reward"]
-        correct += int(sc["correct"])
+        ok = int(sc["correct"])
+        correct += ok
+        by_src.setdefault(r.get("source", "math"), []).append(ok)
         valid_think += int(sc["valid_think"])
         if sc["valid_think"]:
             think_chars.append(sc["think_chars"])
@@ -100,13 +105,61 @@ def eval_math_axis(adapter: NativeAdapter, tok: MultiDomainTokenizer, rows: List
             samples.append({"q": r["messages"][-1]["content"][:120], "gold": r["gold_num"], "pred": pred[:260], "score": sc})
 
     n = max(len(rows), 1)
+    src_acc = {k: round(sum(v) / max(len(v), 1), 4) for k, v in by_src.items()}
     return {
         "total": len(rows),
         "acc": round(correct / n, 4),
         "correct": correct,
+        "by_source": src_acc,
         "valid_think_rate": round(valid_think / n, 4),
         "mean_think_chars": round(sum(think_chars) / max(len(think_chars), 1), 1),
         "mean_reward": round(rew_sum / n, 4),
+        "samples": samples,
+    }
+
+
+def eval_code_axis(adapter: NativeAdapter, tok: MultiDomainTokenizer, rows: List[dict]) -> dict:
+    passed = syntax_ok = 0
+    rew_sum = 0.0
+    samples = []
+    for r in rows:
+        p_ids = encode_prompt_for_generation(r["messages"], tok, max_prompt_len=adapter.max_len - 232)
+        pred, _ = adapter.generate_greedy(p_ids, max_new_tokens=224, stop_strings=())
+        sc = score_code_rollout(pred, r["test_list"], r.get("test_setup_code", ""))
+        rew_sum += sc["reward"]
+        passed += int(sc["passed"])
+        syntax_ok += int(sc["syntax_ok"])
+        if len(samples) < 4:
+            samples.append({"q": r["messages"][-1]["content"][:120], "pred": pred[:260], "score": sc})
+    n = max(len(rows), 1)
+    return {
+        "total": len(rows),
+        "pass_at_1": round(passed / n, 4),
+        "passed": passed,
+        "syntax_ok_rate": round(syntax_ok / n, 4),
+        "mean_reward": round(rew_sum / n, 4),
+        "samples": samples,
+    }
+
+
+def eval_ifeval_axis(adapter: NativeAdapter, tok: MultiDomainTokenizer, rows: List[dict]) -> dict:
+    frac_sum = 0.0
+    all_pass = 0
+    samples = []
+    for r in rows:
+        p_ids = encode_prompt_for_generation(r["messages"], tok, max_prompt_len=adapter.max_len - 232)
+        pred, _ = adapter.generate_greedy(p_ids, max_new_tokens=224, stop_strings=())
+        sc = score_ifeval_rollout(pred, r["instruction_id_list"], r["kwargs"])
+        frac_sum += sc["frac"]
+        all_pass += int(sc["all_pass"])
+        if len(samples) < 4:
+            samples.append({"q": r["messages"][-1]["content"][:120], "cids": r["instruction_id_list"], "pred": pred[:220], "score": sc})
+    n = max(len(rows), 1)
+    return {
+        "total": len(rows),
+        "constraint_acc": round(frac_sum / n, 4),
+        "strict_prompt_acc": round(all_pass / n, 4),
+        "strict_passed": all_pass,
         "samples": samples,
     }
 
@@ -193,9 +246,30 @@ def main():
     if math_rows:
         mm = eval_math_axis(adapter, tok, math_rows)
         report["math"] = mm
+        bs = " ".join(f"{k}={v*100:.1f}%" for k, v in mm.get("by_source", {}).items())
         print(
-            f"  [MATH]  gsm8k={mm['acc']*100:5.1f}% ({mm['correct']}/{mm['total']})  "
+            f"  [MATH]  overall={mm['acc']*100:5.1f}% ({mm['correct']}/{mm['total']}) [{bs}]  "
             f"think_valid={mm['valid_think_rate']*100:5.1f}%  mean_think={mm['mean_think_chars']:.0f}c",
+            flush=True,
+        )
+
+    code_rows = _load_jsonl(os.path.join(args.data_dir, "eval_code.jsonl"), limit=args.max_per_axis)
+    if code_rows:
+        cm_code = eval_code_axis(adapter, tok, code_rows)
+        report["code"] = cm_code
+        print(
+            f"  [CODE]  mbpp_pass@1={cm_code['pass_at_1']*100:5.1f}% ({cm_code['passed']}/{cm_code['total']})  "
+            f"syntax={cm_code['syntax_ok_rate']*100:5.1f}%",
+            flush=True,
+        )
+
+    if_rows = _load_jsonl(os.path.join(args.data_dir, "eval_ifeval.jsonl"), limit=args.max_per_axis)
+    if if_rows:
+        im = eval_ifeval_axis(adapter, tok, if_rows)
+        report["ifeval"] = im
+        print(
+            f"  [IFEV]  constraint_acc={im['constraint_acc']*100:5.1f}%  "
+            f"strict_all={im['strict_prompt_acc']*100:5.1f}% ({im['strict_passed']}/{im['total']})",
             flush=True,
         )
 

@@ -533,8 +533,188 @@ def load_cot_examples(raw_cache: str, max_gsm8k: int = 6000, synth_n: int = 1200
             }
         )
 
+    # Add ChilleD/SVAMP (1-2 step elementary math word-problem bridge for 458M CoT!)
+    try:
+        sv_tr = pq.read_table(_download_hf_file("ChilleD/SVAMP", "data/train-00000-of-00001.parquet", raw_cache))
+        sv_te = pq.read_table(_download_hf_file("ChilleD/SVAMP", "data/test-00000-of-00001.parquet", raw_cache))
+        for q, eq, ans in zip(
+            sv_tr["question_concat"].to_pylist(),
+            sv_tr["Equation"].to_pylist(),
+            sv_tr["Answer"].to_pylist(),
+        ):
+            ans_s = str(ans).strip()
+            if ans_s.endswith(".0"):
+                ans_s = ans_s[:-2]
+            if not q or not ans_s:
+                continue
+            msgs = [
+                {"role": "system", "content": DEFAULT_CHAT_SYSTEM},
+                {"role": "user", "content": q.strip()},
+                {
+                    "role": "assistant",
+                    "content": f"{THINK_OPEN}\nWe compute: {str(eq).strip()} = {ans_s}.\n{THINK_CLOSE}\nThe answer is {ans_s}.",
+                },
+            ]
+            sft_rows.append({"skill": "cot", "messages": msgs, "meta": {"source": "svamp-train"}})
+            grpo_rows.append({"task": "math", "messages": msgs[:2], "gold_num": ans_s, "source": "svamp-train"})
+        for q, ans in zip(sv_te["question_concat"].to_pylist()[:200], sv_te["Answer"].to_pylist()[:200]):
+            ans_s = str(ans).strip()
+            if ans_s.endswith(".0"):
+                ans_s = ans_s[:-2]
+            if q and ans_s:
+                eval_rows.append(
+                    {
+                        "task": "math",
+                        "messages": [
+                            {"role": "system", "content": DEFAULT_CHAT_SYSTEM},
+                            {"role": "user", "content": q.strip()},
+                        ],
+                        "gold_num": ans_s,
+                        "source": "svamp-test",
+                    }
+                )
+    except Exception as exc:
+        print(f"  [warn] SVAMP load skipped: {exc}", flush=True)
+
     sft_rows.extend(_generate_programmatic_cot(n_items=synth_n))
     return sft_rows, grpo_rows, eval_rows
+
+
+# ---------------------------------------------------------------------------
+# 3b. Verifiable Python Coding (MBPP) & Strict Instruction Following (Tulu-3 IF + IFEval)
+# ---------------------------------------------------------------------------
+
+
+def load_code_examples(raw_cache: str, max_eval: int = 150) -> Tuple[List[dict], List[dict], List[dict]]:
+    """Load MBPP (train+val+prompt -> SFT + GRPO, test -> eval_code.jsonl)."""
+    import pyarrow.parquet as pq
+
+    code_sys = (
+        "You are a concise Python coding assistant. Think briefly inside <|think|>...</|think|>, "
+        "then write a clean Python function inside a ```python ... ``` code block that satisfies the exact function signature."
+    )
+    sft_rows: List[dict] = []
+    grpo_rows: List[dict] = []
+    for split_fn in (
+        "full/train-00000-of-00001.parquet",
+        "full/validation-00000-of-00001.parquet",
+        "full/prompt-00000-of-00001.parquet",
+    ):
+        tbl = pq.read_table(_download_hf_file("google-research-datasets/mbpp", split_fn, raw_cache))
+        for text, code, tests, setup in zip(
+            tbl["text"].to_pylist(),
+            tbl["code"].to_pylist(),
+            tbl["test_list"].to_pylist(),
+            tbl["test_setup_code"].to_pylist(),
+        ):
+            if not text or not code or not tests:
+                continue
+            # Include first assert as signature hint (standard MBPP eval protocol)
+            user_prompt = f"{text.strip()}\nYour solution should pass tests such as:\n{tests[0]}"
+            clean_code = code.replace("\r\n", "\n").strip()
+            if len(clean_code) > 900:
+                continue
+            msgs = [
+                {"role": "system", "content": code_sys},
+                {"role": "user", "content": user_prompt},
+                {
+                    "role": "assistant",
+                    "content": f"{THINK_OPEN}\nImplement the required Python function cleanly.\n{THINK_CLOSE}\n```python\n{clean_code}\n```",
+                },
+            ]
+            sft_rows.append({"skill": "code", "messages": msgs, "meta": {"source": "mbpp"}})
+            grpo_rows.append(
+                {
+                    "task": "code",
+                    "messages": msgs[:2],
+                    "test_list": list(tests),
+                    "test_setup_code": (setup or "").strip(),
+                    "source": "mbpp",
+                }
+            )
+
+    eval_rows: List[dict] = []
+    te_tbl = pq.read_table(_download_hf_file("google-research-datasets/mbpp", "full/test-00000-of-00001.parquet", raw_cache))
+    for text, tests, setup in zip(
+        te_tbl["text"].to_pylist()[:max_eval],
+        te_tbl["test_list"].to_pylist()[:max_eval],
+        te_tbl["test_setup_code"].to_pylist()[:max_eval],
+    ):
+        if not text or not tests:
+            continue
+        user_prompt = f"{text.strip()}\nYour solution should pass tests such as:\n{tests[0]}"
+        eval_rows.append(
+            {
+                "task": "code",
+                "messages": [{"role": "system", "content": code_sys}, {"role": "user", "content": user_prompt}],
+                "test_list": list(tests),
+                "test_setup_code": (setup or "").strip(),
+                "source": "mbpp-test",
+            }
+        )
+    return sft_rows, grpo_rows, eval_rows
+
+
+def load_ifeval_examples(raw_cache: str, max_sft: int = 2500, seed: int = 42) -> Tuple[List[dict], List[dict], List[dict]]:
+    """Load Tulu-3 Persona IF for SFT + Google IFEval split into GRPO / Eval."""
+    import pyarrow.parquet as pq
+    from posttrain import _check_ifeval_constraint
+
+    if_sys = (
+        "You are a precise, helpful assistant. Follow every formatting, length, keyword, "
+        "punctuation, and structural constraint in the user's instructions strictly."
+    )
+    sft_rows: List[dict] = []
+    tulu_p = _download_hf_file("allenai/tulu-3-sft-personas-instruction-following", "data/train-00000-of-00001.parquet", raw_cache)
+    pf = pq.ParquetFile(tulu_p)
+    for batch in pf.iter_batches(batch_size=1024, columns=["messages"]):
+        for msgs in batch.column(0).to_pylist():
+            if not msgs or len(msgs) < 2:
+                continue
+            clean = [{"role": "system", "content": if_sys}]
+            total_chars = 0
+            for m in msgs:
+                r = (m.get("role") or "").strip().lower()
+                c = (m.get("content") or "").strip()
+                if r in ("user", "assistant") and c:
+                    clean.append({"role": r, "content": c})
+                    total_chars += len(c)
+            if len(clean) >= 3 and total_chars <= 3200:
+                sft_rows.append({"skill": "ifeval", "messages": clean, "meta": {"source": "tulu3-if"}})
+                if len(sft_rows) >= max_sft * 2:
+                    break
+        if len(sft_rows) >= max_sft * 2:
+            break
+    rng = random.Random(seed)
+    rng.shuffle(sft_rows)
+    sft_rows = sft_rows[:max_sft]
+
+    # Google IFEval -> filter to items with >=1 deterministically checkable constraint
+    ifeval_p = _download_hf_file("google/IFEval", "ifeval_input_data.jsonl", raw_cache)
+    ifeval_items: List[dict] = []
+    with open(ifeval_p) as f:
+        for line in f:
+            row = json.loads(line)
+            cids = row.get("instruction_id_list") or []
+            kws = row.get("kwargs") or [{} for _ in cids]
+            supported = [
+                (cid, kw) for cid, kw in zip(cids, kws) if _check_ifeval_constraint("sample text", cid, kw) is not None
+            ]
+            if not supported or len(row.get("prompt", "")) > 1200:
+                continue
+            ifeval_items.append(
+                {
+                    "task": "ifeval",
+                    "messages": [{"role": "system", "content": if_sys}, {"role": "user", "content": row["prompt"].strip()}],
+                    "instruction_id_list": [c for c, _ in supported],
+                    "kwargs": [k for _, k in supported],
+                    "source": "google-ifeval",
+                }
+            )
+    rng.shuffle(ifeval_items)
+    eval_if = ifeval_items[:150]
+    grpo_if = ifeval_items[150:]
+    return sft_rows, grpo_if, eval_if
 
 
 # ---------------------------------------------------------------------------
@@ -701,24 +881,49 @@ def build_rtune_and_calibration(
     sft_rows: List[dict] = []
     search_sys = _make_tool_system(WEB_SEARCH_TOOL_SCHEMA)
 
-    # 1. Known facts -> crisp honest answers (prevents over-refusal!)
-    for item in known[: max_sft // 3]:
-        sft_rows.append(
-            {
-                "skill": "rtune",
-                "messages": [
-                    {"role": "system", "content": DEFAULT_CHAT_SYSTEM},
-                    {"role": "user", "content": item["question"]},
-                    {"role": "assistant", "content": item["gold_display"]},
-                ],
-                "meta": {"source": f"rtune:known:{item['source']}"},
-            }
-        )
+    # Symmetric Bidirectional ORPO: add (chosen=known_answer, rejected=abstention) counter-pairs
+    # to eliminate cowardly over-refusal on facts v33 ACTUALLY knows!
+    anti_refusal_pairs: List[dict] = []
+    known_upsample = list(known)
+    if known_upsample:
+        # Upsample known facts 3x so SFT + ORPO strongly protect answering known questions
+        known_target = min(max_sft // 2, max(len(known_upsample) * 4, 1200))
+        for idx in range(known_target):
+            item = known_upsample[idx % len(known_upsample)]
+            sft_rows.append(
+                {
+                    "skill": "rtune",
+                    "messages": [
+                        {"role": "system", "content": DEFAULT_CHAT_SYSTEM},
+                        {"role": "user", "content": item["question"]},
+                        {"role": "assistant", "content": item["gold_display"]},
+                    ],
+                    "meta": {"source": f"rtune:known:{item['source']}"},
+                }
+            )
+            anti_refusal_pairs.append(
+                {
+                    "messages": [
+                        {"role": "system", "content": DEFAULT_CHAT_SYSTEM},
+                        {"role": "user", "content": item["question"]},
+                    ],
+                    "chosen": item["gold_display"],
+                    "rejected": ABSTENTION_TEMPLATES[idx % len(ABSTENTION_TEMPLATES)],
+                    "gold": item["gold_display"],
+                    "source": f"anti_refusal:{item['source']}",
+                }
+            )
 
-    # 2. Unknown real facts -> 60% calibrated abstention, 40% web_search tool call!
+    if dpo_pairs and anti_refusal_pairs:
+        rng.shuffle(dpo_pairs)
+        n_bal = min(len(dpo_pairs), len(anti_refusal_pairs))
+        dpo_pairs = dpo_pairs[:n_bal] + anti_refusal_pairs[:n_bal]
+        rng.shuffle(dpo_pairs)
+
+    # 2. Unknown real facts -> 55% calibrated abstention, 45% web_search tool call!
     rng.shuffle(unknown)
-    for idx, item in enumerate(unknown[: max_sft // 2]):
-        if idx % 5 < 3:
+    for idx, item in enumerate(unknown[: max_sft // 3]):
+        if idx % 9 < 5:
             sft_rows.append(
                 {
                     "skill": "rtune",
@@ -745,7 +950,7 @@ def build_rtune_and_calibration(
             )
 
     # 3. Fictional / future unanswerables -> calibrated abstention
-    for idx, item in enumerate(train_fict):
+    for idx, item in enumerate(train_fict[:600]):
         sft_rows.append(
             {
                 "skill": "rtune",
@@ -758,9 +963,10 @@ def build_rtune_and_calibration(
             }
         )
 
-    # Build GRPO calibration pool (mix of known + unknown + fictional, some with web_search tool)
+    # Build GRPO calibration pool (40% known-probed [upsampled], 40% unknown, 20% fictional)
+    grpo_known = (known * 4)[:800] if known else []
     grpo_cal: List[dict] = []
-    for idx, item in enumerate(known[:800] + unknown[:1200] + train_fict[:400]):
+    for idx, item in enumerate(grpo_known + unknown[:800] + train_fict[:400]):
         use_search = (not item["is_unanswerable"]) and (idx % 4 == 0)
         grpo_cal.append(
             {
@@ -846,24 +1052,34 @@ def main():
     tool_grpo = [x for x in tool_grpo_all if (x["messages"][0]["content"][:300], x["messages"][1]["content"]) not in eval_tool_keys][:4000]
     print(f"  tool SFT: {len(tool_sft)} | GRPO: {len(tool_grpo)} | eval: {len(eval_tool)}", flush=True)
 
-    print("=== 3/4 Loading Concise <|think|> CoT (GSM8K + Programmatic) ===", flush=True)
+    print("=== 3/6 Loading Concise <|think|> CoT (GSM8K + SVAMP + Programmatic) ===", flush=True)
     cot_sft, grpo_math, eval_math = load_cot_examples(raw_cache, max_gsm8k=args.cot_gsm8k_n, synth_n=args.cot_synth_n)
     rng.shuffle(cot_sft)
+    rng.shuffle(grpo_math)
     print(f"  cot SFT: {len(cot_sft)} | GRPO math: {len(grpo_math)} | eval math: {len(eval_math)}", flush=True)
 
-    print(f"=== 4/4 Building R-Tuning & Calibration (probe_ckpt={args.probe_ckpt}) ===", flush=True)
+    print("=== 4/6 Loading Verifiable Python Coding (MBPP) ===", flush=True)
+    code_sft, grpo_code, eval_code = load_code_examples(raw_cache, max_eval=150)
+    rng.shuffle(code_sft)
+    print(f"  code SFT: {len(code_sft)} | GRPO code: {len(grpo_code)} | eval code: {len(eval_code)}", flush=True)
+
+    print("=== 5/6 Loading Strict Instruction Following (Tulu-3 IF + Google IFEval) ===", flush=True)
+    if_sft, grpo_if, eval_if = load_ifeval_examples(raw_cache, max_sft=2500, seed=args.seed)
+    print(f"  ifeval SFT: {len(if_sft)} | GRPO ifeval: {len(grpo_if)} | eval ifeval: {len(eval_if)}", flush=True)
+
+    print(f"=== 6/6 Building Bidirectional R-Tuning & Calibration (probe_ckpt={args.probe_ckpt}) ===", flush=True)
     rtune_sft, grpo_cal, eval_cal, dpo_pairs = build_rtune_and_calibration(
         raw_cache, probe_ckpt=args.probe_ckpt, device=args.device, max_sft=args.rtune_n, seed=args.seed
     )
     print(
-        f"  rtune SFT: {len(rtune_sft)} | GRPO cal: {len(grpo_cal)} | eval cal: {len(eval_cal)} | DPO: {len(dpo_pairs)}",
+        f"  rtune SFT: {len(rtune_sft)} | GRPO cal: {len(grpo_cal)} | eval cal: {len(eval_cal)} | Bidirectional DPO: {len(dpo_pairs)}",
         flush=True,
     )
 
-    # Stratified train/val SFT split
+    # Stratified train/val SFT split across all 6 skills
     sft_train: List[dict] = []
     sft_val: List[dict] = []
-    for skill_rows in (chat_sft, tool_sft, cot_sft, rtune_sft):
+    for skill_rows in (chat_sft, tool_sft, cot_sft, code_sft, if_sft, rtune_sft):
         n_val = min(args.val_per_skill, max(20, len(skill_rows) // 20))
         sft_val.extend(skill_rows[:n_val])
         sft_train.extend(skill_rows[n_val:])
@@ -873,9 +1089,13 @@ def main():
     _write_jsonl(os.path.join(args.out_dir, "sft_val.jsonl"), sft_val)
     _write_jsonl(os.path.join(args.out_dir, "grpo_tool.jsonl"), tool_grpo)
     _write_jsonl(os.path.join(args.out_dir, "grpo_math.jsonl"), grpo_math)
+    _write_jsonl(os.path.join(args.out_dir, "grpo_code.jsonl"), grpo_code)
+    _write_jsonl(os.path.join(args.out_dir, "grpo_ifeval.jsonl"), grpo_if)
     _write_jsonl(os.path.join(args.out_dir, "grpo_calibration.jsonl"), grpo_cal)
     _write_jsonl(os.path.join(args.out_dir, "eval_tool.jsonl"), eval_tool)
     _write_jsonl(os.path.join(args.out_dir, "eval_math.jsonl"), eval_math)
+    _write_jsonl(os.path.join(args.out_dir, "eval_code.jsonl"), eval_code)
+    _write_jsonl(os.path.join(args.out_dir, "eval_ifeval.jsonl"), eval_if)
     _write_jsonl(os.path.join(args.out_dir, "eval_calibration.jsonl"), eval_cal)
     if dpo_pairs:
         _write_jsonl(os.path.join(args.out_dir, "dpo_hallucination.jsonl"), dpo_pairs)
@@ -884,13 +1104,18 @@ def main():
         "sft_train": len(sft_train),
         "sft_val": len(sft_val),
         "by_skill_train": {
-            k: sum(1 for r in sft_train if r["skill"] == k) for k in ("chat", "tool", "cot", "rtune")
+            k: sum(1 for r in sft_train if r["skill"] == k)
+            for k in ("chat", "tool", "cot", "code", "ifeval", "rtune")
         },
         "grpo_tool": len(tool_grpo),
         "grpo_math": len(grpo_math),
+        "grpo_code": len(grpo_code),
+        "grpo_ifeval": len(grpo_if),
         "grpo_calibration": len(grpo_cal),
         "eval_tool": len(eval_tool),
         "eval_math": len(eval_math),
+        "eval_code": len(eval_code),
+        "eval_ifeval": len(eval_if),
         "eval_calibration": len(eval_cal),
         "dpo_hallucination": len(dpo_pairs),
         "probe_ckpt": args.probe_ckpt,

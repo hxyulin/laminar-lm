@@ -39,6 +39,8 @@ from model import GPT
 from posttrain import (
     encode_prompt_for_generation,
     score_calibration_rollout,
+    score_code_rollout,
+    score_ifeval_rollout,
     score_math_rollout,
     score_tool_rollout,
 )
@@ -52,12 +54,16 @@ def _load_jsonl(path: str) -> List[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def score_record(rec: dict, text: str, abstain_reward: float = 0.35) -> dict:
+def score_record(rec: dict, text: str, abstain_reward: float = 0.25) -> dict:
     task = rec["task"]
     if task == "tool":
         return score_tool_rollout(text, rec["available_tools"], rec["gold_calls"])
     if task == "math":
         return score_math_rollout(text, rec["gold_num"])
+    if task == "code":
+        return score_code_rollout(text, rec["test_list"], rec.get("test_setup_code", ""))
+    if task == "ifeval":
+        return score_ifeval_rollout(text, rec["instruction_id_list"], rec["kwargs"])
     if task == "calibration":
         return score_calibration_rollout(
             text,
@@ -130,21 +136,25 @@ def main():
     p.add_argument("--ckpt", type=str, required=True, help="Stage-1 SFT checkpoint directory")
     p.add_argument("--data-dir", type=str, default="data_posttrain")
     p.add_argument("--out-dir", type=str, required=True)
-    p.add_argument("--tasks", type=str, default="tool,math,calibration")
+    p.add_argument("--tasks", type=str, default="tool,math,code,ifeval,calibration")
     p.add_argument("--steps", type=int, default=200)
     p.add_argument("--group-size", type=int, default=16)
     p.add_argument("--prompts-per-step", type=int, default=4)
     p.add_argument("--micro-batch", type=int, default=4)
     p.add_argument("--max-gen-tool", type=int, default=128)
-    p.add_argument("--max-gen-math", type=int, default=256)
+    p.add_argument("--max-gen-math", type=int, default=224)
+    p.add_argument("--max-gen-code", type=int, default=224)
+    p.add_argument("--max-gen-ifeval", type=int, default=224)
     p.add_argument("--max-gen-cal", type=int, default=96)
-    p.add_argument("--temperature", type=float, default=0.85)
+    p.add_argument("--temperature", type=float, default=0.9)
     p.add_argument("--top-k", type=int, default=50)
     p.add_argument("--lr", type=float, default=1.5e-5)
     p.add_argument("--kl-beta", type=float, default=0.04)
     p.add_argument("--clip-eps", type=float, default=0.2)
     p.add_argument("--ppo-epochs", type=int, default=1)
-    p.add_argument("--abstain-reward", type=float, default=0.35)
+    p.add_argument("--abstain-reward", type=float, default=0.25)
+    p.add_argument("--no-dynamic-sampling", action="store_true", help="Disable DAPO dynamic sampling of non-zero-variance groups")
+    p.add_argument("--max-scan-mult", type=int, default=4, help="Max candidate prompts scanned per step = mult * prompts_per_step")
     p.add_argument("--norm-std", action="store_true", help="Divide group advantages by std (classic GRPO); default is Dr.GRPO")
     p.add_argument("--save-every", type=int, default=100)
     p.add_argument("--device", type=str, default="cuda")
@@ -200,7 +210,15 @@ def main():
 
     opt = torch.optim.AdamW(policy.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.0)
     rng = random.Random(args.seed)
-    max_gen_by_task = {"tool": args.max_gen_tool, "math": args.max_gen_math, "calibration": args.max_gen_cal}
+    max_gen_by_task = {
+        "tool": args.max_gen_tool,
+        "math": args.max_gen_math,
+        "code": args.max_gen_code,
+        "ifeval": args.max_gen_ifeval,
+        "calibration": args.max_gen_cal,
+    }
+    dyn_sampling = not args.no_dynamic_sampling
+    task_cursor = 0
 
     metrics_log: List[dict] = []
     t0 = time.time()
@@ -219,20 +237,21 @@ def main():
         # Hot-sync live policy weights into CUDA-Graph rollout buffers (~0.5ms, zero graph recapture)
         engine.sync_weights_from(policy)
 
-        # Sample prompts balanced across active tasks
-        step_records = []
-        for p_i in range(args.prompts_per_step):
-            t_name = wanted_tasks[(step * args.prompts_per_step + p_i) % len(wanted_tasks)]
-            step_records.append(rng.choice(pools[t_name]))
-
-        # Phase A: Fast batched rollouts + deterministic reward scoring + old/ref logprobs
+        # Phase A: DAPO-style Dynamic Sampling until we collect `prompts_per_step` active non-zero-var groups
         groups = []
         task_rewards: Dict[str, List[float]] = defaultdict(list)
         halluc_flags: List[int] = []
         rollout_toks = 0
         rollout_s = 0.0
+        max_candidates = (args.prompts_per_step * args.max_scan_mult) if dyn_sampling else args.prompts_per_step
 
-        for rec in step_records:
+        scanned = 0
+        while len(groups) < args.prompts_per_step and scanned < max_candidates:
+            t_name = wanted_tasks[task_cursor % len(wanted_tasks)]
+            task_cursor += 1
+            rec = rng.choice(pools[t_name])
+            scanned += 1
+
             task = rec["task"]
             max_gen = max_gen_by_task.get(task, 160)
             prompt_ids = encode_prompt_for_generation(rec["messages"], tok, max_prompt_len=policy.cfg.seq_len - max_gen - 8)
@@ -257,8 +276,8 @@ def main():
 
             r_mean = sum(rewards) / len(rewards)
             r_std = math.sqrt(sum((r - r_mean) ** 2 for r in rewards) / len(rewards))
-            if max(rewards) - min(rewards) < 1e-6:
-                continue  # Zero learning signal in this group
+            if max(rewards) - min(rewards) < 1e-4:
+                continue  # Zero-variance group (0/16 or 16/16) -> skip cleanly & scan next candidate!
 
             if args.norm_std:
                 advs = [(r - r_mean) / max(r_std, 1e-3) for r in rewards]

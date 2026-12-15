@@ -7,9 +7,12 @@ Shared protocol, parsers, verifiers, and chat encoding for Autoresearch Lab Post
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import string
+import subprocess
+import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 THINK_OPEN = "<|think|>"
@@ -283,6 +286,181 @@ def score_calibration_rollout(
     if matched:
         return {"reward": 1.0, "outcome": "correct", "hallucinated": False}
     return {"reward": hallucinate_penalty, "outcome": "hallucinated", "hallucinated": True}
+
+
+# ---------------------------------------------------------------------------
+# Code Execution Verifier (MBPP) & IFEval Strict Constraint Verifier
+# ---------------------------------------------------------------------------
+
+_PY_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def extract_python_code(text: str) -> str:
+    _, answer, _ = split_think_and_answer(text)
+    target = answer if answer else text
+    m = _PY_FENCE_RE.search(target)
+    if m:
+        return m.group(1).strip()
+    # Fallback: take from first `def ` or `import ` or `class `
+    for kw in ("def ", "class ", "import ", "from "):
+        idx = target.find(kw)
+        if idx != -1:
+            return target[idx:].strip()
+    return target.strip()
+
+
+def score_code_rollout(
+    text: str,
+    test_list: List[str],
+    test_setup_code: str = "",
+    timeout_s: float = 1.5,
+) -> Dict[str, Any]:
+    """
+    Sandboxed Python unit-test verifier for MBPP coding tasks:
+      - +1.00 all unit tests pass (+0.10 bonus for concise valid <|think|> block)
+      - +0.15 valid Python syntax (ast.parse succeeds) but fails tests
+      -  0.00 syntax error / empty code
+    """
+    think, _, valid_think = split_think_and_answer(text)
+    code = extract_python_code(text)
+    if not code:
+        return {"reward": 0.0, "passed": False, "syntax_ok": False, "valid_think": valid_think}
+    try:
+        ast.parse(code)
+    except SyntaxError:
+        return {"reward": 0.0, "passed": False, "syntax_ok": False, "valid_think": valid_think}
+
+    # Block obvious dangerous imports inside generated snippets before exec
+    if re.search(r"\b(?:os\.system|subprocess|shutil|socket|urllib|requests|open\s*\()", code):
+        return {"reward": 0.0, "passed": False, "syntax_ok": True, "valid_think": valid_think}
+
+    runner = "\n".join(
+        [
+            "import resource",
+            "try:",
+            "    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))",
+            "except Exception:",
+            "    pass",
+            test_setup_code or "",
+            code,
+            *test_list,
+        ]
+    )
+    try:
+        res = subprocess.run(
+            [sys.executable, "-I", "-c", runner],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=False,
+        )
+        passed = res.returncode == 0
+    except subprocess.TimeoutExpired:
+        passed = False
+    except Exception:
+        passed = False
+
+    reward = 1.0 if passed else 0.15
+    if passed and valid_think and think and len(think) <= 1000:
+        reward += 0.10
+    return {"reward": round(reward, 4), "passed": passed, "syntax_ok": True, "valid_think": valid_think}
+
+
+def _check_ifeval_constraint(answer: str, cid: str, kw: Dict[str, Any]) -> Optional[bool]:
+    """Deterministic checker for core Google IFEval verifiable constraints. Returns None if unsupported."""
+    kw = kw or {}
+    if cid == "punctuation:no_comma":
+        return "," not in answer
+    if cid == "keywords:forbidden_words":
+        forb = kw.get("forbidden_words") or []
+        low = answer.lower()
+        return all(re.search(rf"\b{re.escape(w.lower())}\b", low) is None for w in forb if w)
+    if cid == "keywords:existence":
+        words = kw.get("keywords") or []
+        low = answer.lower()
+        return all(re.search(rf"\b{re.escape(w.lower())}\b", low) is not None for w in words if w)
+    if cid == "keywords:frequency":
+        w = (kw.get("keyword") or "").lower()
+        rel = kw.get("relation", "at least")
+        freq = int(kw.get("frequency") or 1)
+        cnt = len(re.findall(rf"\b{re.escape(w)}\b", answer.lower())) if w else 0
+        return (cnt < freq) if rel == "less than" else (cnt >= freq)
+    if cid == "length_constraints:number_words":
+        rel = kw.get("relation", "at least")
+        nw = int(kw.get("num_words") or 0)
+        cnt = len(re.findall(r"\b\w+\b", answer))
+        return (cnt < nw) if rel == "less than" else (cnt >= nw)
+    if cid == "length_constraints:number_sentences":
+        rel = kw.get("relation", "at least")
+        ns = int(kw.get("num_sentences") or 0)
+        sents = [s for s in re.split(r"[.!?]+", answer) if s.strip()]
+        return (len(sents) < ns) if rel == "less than" else (len(sents) >= ns)
+    if cid == "length_constraints:number_paragraphs":
+        np_req = int(kw.get("num_paragraphs") or 1)
+        paras = [p for p in re.split(r"\n\s*\n", answer.strip()) if p.strip()]
+        return len(paras) == np_req
+    if cid == "detectable_format:number_bullet_lists":
+        nb = int(kw.get("num_bullets") or 1)
+        bullets = re.findall(r"(?m)^\s*(?:\*|-|\u2022)\s+\S", answer)
+        return len(bullets) == nb
+    if cid == "detectable_format:json_format":
+        s = answer.strip()
+        m = re.search(r"```(?:json)?\s*\n(.*?)```", s, re.DOTALL | re.IGNORECASE)
+        if m:
+            s = m.group(1).strip()
+        try:
+            json.loads(s)
+            return True
+        except Exception:
+            return False
+    if cid == "detectable_format:title":
+        return bool(re.search(r"<<[^\n<>]+>>", answer))
+    if cid == "detectable_format:number_highlighted_sections":
+        nh = int(kw.get("num_highlights") or 1)
+        hits = re.findall(r"\*[^*\n]+\*", answer)
+        return len(hits) >= nh
+    if cid == "detectable_content:number_placeholders":
+        np_h = int(kw.get("num_placeholders") or 1)
+        hits = re.findall(r"\[[^\[\]\n]+\]", answer)
+        return len(hits) >= np_h
+    if cid == "change_case:english_lowercase":
+        return answer == answer.lower() and any(c.isalpha() for c in answer)
+    if cid == "change_case:english_capital":
+        return answer == answer.upper() and any(c.isalpha() for c in answer)
+    if cid == "startend:end_checker":
+        ep = (kw.get("end_phrase") or "").strip().lower()
+        return answer.strip().lower().endswith(ep) if ep else True
+    if cid == "startend:quotation":
+        s = answer.strip()
+        return len(s) >= 2 and s[0] == '"' and s[-1] == '"'
+    return None
+
+
+def score_ifeval_rollout(
+    text: str,
+    instruction_id_list: List[str],
+    kwargs_list: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Deterministic Google IFEval verifier:
+      - Computes exact constraint satisfaction fraction in [0, 1] and strict all-pass boolean.
+    """
+    _, answer, _ = split_think_and_answer(text)
+    if not answer.strip():
+        return {"reward": 0.0, "frac": 0.0, "all_pass": False, "checked": 0}
+    passed = 0
+    checked = 0
+    for cid, kw in zip(instruction_id_list, kwargs_list):
+        res = _check_ifeval_constraint(answer, cid, kw)
+        if res is None:
+            continue
+        checked += 1
+        passed += int(bool(res))
+    if checked == 0:
+        return {"reward": 0.5, "frac": 0.5, "all_pass": False, "checked": 0}
+    frac = passed / checked
+    all_pass = passed == checked
+    return {"reward": round(frac, 4), "frac": round(frac, 4), "all_pass": all_pass, "checked": checked}
 
 
 # ---------------------------------------------------------------------------
