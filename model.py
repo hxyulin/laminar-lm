@@ -521,6 +521,11 @@ class ParallelDMTPHead(nn.Module):
         orig_shape = h_anchor.shape[:-1]
         D = self.dim
         K = self.k
+        w_dt = self.anchor_proj.weight.dtype
+        if h_anchor.dtype != w_dt:
+            h_anchor = h_anchor.to(w_dt)
+        if emb_next.dtype != w_dt:
+            emb_next = emb_next.to(w_dt)
         a = self.anchor_proj(
             torch.cat((F.rms_norm(h_anchor, (D,)), F.rms_norm(emb_next, (D,))), dim=-1)
         )  # (..., D)
