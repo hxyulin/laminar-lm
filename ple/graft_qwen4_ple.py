@@ -264,8 +264,7 @@ def main() -> None:
                     orig_dm = model.cfg.use_doc_mask
                     model.cfg.use_doc_mask = False
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
-                        logits = model(x)
-                        loss = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y.view(-1), ignore_index=-100)
+                        loss = model(x, y, reduction="mean")
                     model.cfg.use_doc_mask = orig_dm
                 else:
                     x, y, _ = next(data_iter)
