@@ -307,3 +307,28 @@ Controlled probes testing 5 ceiling-pushing ideas before scaling the next-genera
 | **10b** | `v33_latent_cot_k4` | **Coconut Continuous Latent CoT** (`K=4` silent thoughts + JEPA align) | 350 steps (`247s`) on `v33_iter2_grpo` | `post K=4: 2.50%` (`SVAMP 3.3%`, `7.2` tok) vs `post K=0: 1.67%` | `+50%` over direct answering, but **4× below verbal `<|think|>` (`10.0%` / `SVAMP 16.7%`)** | **NEGATIVE VS VERBAL CoT** at `458M` (keep verbal `<|think|>`) |
 | **10c** | `v33_bd3lm_b8` | **BD3-LM Block Diffusion** (`B=8`, exact block-causal mask) | 450 steps (`109s`) on `v33_iter2_grpo` | `bd3_ce 8.73→2.76`; Tool JSON `S=2/4: 0%`, `S=8: 13.3%` (`3.3%` exact) | Decisively beaten by AR + lossless **`dMTP`** (`97.0%` JSON @ `2.794` tok/step) | **DROP POST-HOC DIFFUSION** — use parallel `dMTP` |
 | **10d** | **`v33_siglip2_vlm`** 🏆 | **Alternate Continuous Vision Head** (`SigLIP-2 Base` + `2×2` Pixel-Shuffle → `144` vectors → `inputs_embeds`) | `200` S1 + `350` S2 steps (`135s`) on `ScienceQA` (4k train / 200 test) | **With Image: `39.50%`** (`79/200`) vs **S2 Blind: `36.50%`** (`73/200`) | **Verified `+3.00%` causal vision gain** in 2.2 min (untuned blind baseline `38.50%`) | **CONFIRMED WORKING** — ready to scale on 50k–100k VQA/caption pairs |
+
+---
+
+## Phase 11: Tier-0 Iso-Token (`600` steps = `157.29M` tok) Architecture Funnel, Frozen PLE Transfer & Upgraded Post-Training (`1× RTX 5090`, `$0`)
+
+To separate true architectural gains from unfused kernel overhead, all pretrain probes run on an **exact iso-token budget** (`--max-steps 600 --time-budget-s 0`, identical `157.29M` tokens, identical cosine LR & Stage-2 cooldown):
+
+### 11a. Pretraining Iso-Token Screening (`12L/768d` unless noted, `157.29M` tokens)
+
+| Exp | Run | Architecture | Params | Time (`tok/s`) | **`composite_bpb`** | `Delta vs v34` | `Passkey@1800` | `MCQ-24` | Verdict |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+| **11a-0** | `v34_iso600` | `3:1 SWA-512` (Control) | `103.1M` | `464.5s` (`338.0k`) | `1.064525` | `0.0000` | `65.0%` | `58.3%` | **Baseline Champion** |
+| **11a-1** | **`v36_ple_all_iso600`** 🏆 | **Gemma-4 Frozen PLE (all 12L, `85.8%` exact 32k remap)** | `107.9M` (+`100M` frozen) | `612.3s` (`256.5k`) | **`1.061528`** 🏆 | **`-0.00300`** 🏆 | **`70.0%`** 🏆 | `50.0%` | **WIN — PLE transfers across vocabs! Needs fused kernel** |
+| **11a-2** | **`v36b_ple_l1l11_iso600`** 🏆 | **Sparse 2-Layer Gemma-4 PLE (`L1, L11`)** | `103.9M` (+`17M` frozen) | `507.5s` (**`309.4k`**) | **`1.062487`** 🏆 | **`-0.00204`** 🏆 | `65.0%` | `50.0%` | **WIN — 68% of PLE gain at `+20.6%` speed!** |
+| **11a-3** | `v37_swa_loop_iso600` | Iso-FLOP `8L→12L` Looped `3:1 SWA-512` (`R=2`) | `77.1M` | `470.4s` (`333.8k`) | `1.079460` | `+0.01494` | `55.0%` | `45.8%` | **KILL** |
+| **11a-4** | `v38_kda_3to1_iso600` | `3:1` Kimi Delta Attention (`KKKA`, `fla chunk_kda`) | `116.5M` | `857.9s` (`183.0k`) | `1.084264` | `+0.01974` | `65.0%` | `54.2%` | **KILL** (saved days of kernel work!) |
+
+*(15m wall-clock pre-check `v36_gemma4_ple_swa` also hit `1.014376` @ `231.7M` tok / `257.0k tok/s` with `Passkey@1800 = 70.0%` and active learned `alpha_ple` up to `0.1593` at L11.)*
+
+### 11b. Upgraded Latent CoT (`Hybrid CODI`) & Block Diffusion (`Fast-dLLM B=4`) on `v33_iter2_grpo`
+
+| Exp | Run | Method | Budget | Baseline | Result | Verdict |
+|---|---|---|---|---|---|---|
+| **11d-1** | **`v33_hybrid_codi_k4`** 🏆 | **Hybrid `CODI` (`K=4` silent latent planning prefix BEFORE verbal `<\|think\|>` + frozen-teacher `</\|think\|>` distillation)** | `300` steps (`243s`) | `pre K=0`: **`15.00%`** (`SVAMP 23.3%`, **`GSM8K 6.67%`**, `51.9` tok) | **`post K=4`: `20.83%`** 🏆 (`SVAMP 26.7%`, **`GSM8K 15.00%` [`2.25×`!]**, `54.2` tok); `post K=0`: `17.50%` | **MAJOR BREAKTHROUGH — PROMOTE!** |
+| **11d-2** | `v33_fast_dllm_b4` | **`Fast-dLLM` (`B=4`, AR-aligned `--shift-ar`, 2-stream all-block + free AR-KL, confidence-threshold unmask)** | `600` steps (`179s`) | Exp 10c `B=8`: `bd3_ce 3.36`, `13.3%` JSON / `3.3%` exact @ `0.93` tok/s | `bd3_ce → 1.24`; **`tau=0.92`: `38.3%` JSON / `23.3%` tool / `16.7%` exact @ `1.64` tok/s** (`5×` exact gain!) | **RESCUED `5×`, STILL BEHIND `dMTP`** (`97%` JSON @ `2.794` lossless tok/s) |
