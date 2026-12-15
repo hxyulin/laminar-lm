@@ -24,6 +24,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from deltanet import GatedDeltaNetLayer, KimiDeltaAttentionLayer
 from laminar_backend import (
@@ -62,6 +63,9 @@ class GPTConfig:
     tie_weights: bool = True  # Share weights between input wte and output lm_head
     use_rope: bool = True     # Rotary positional embeddings (False = vanilla GPT-2 learned wpe)
     rope_base: float = 100000.0  # High RoPE base (100k) for clean long-context extrapolation
+    rope_yarn: bool = False      # Enable YaRN NTK-by-parts RoPE frequency scaling for 32k/64k extension
+    rope_orig_seq_len: int = 2048  # Original pretraining context length for YaRN scale factor
+    use_grad_checkpoint: bool = False  # Activation checkpointing per block (enables 32k/64k on 32GB VRAM)
     norm_type: str = "rmsnorm"   # "rmsnorm" (parameterless F.rms_norm) or "layernorm"
     use_qk_norm: bool = True     # RMSNorm on Q and K after RoPE (stabilizes attention logits)
     use_value_norm: bool = False # Inkling-2-Mini parameterless RMSNorm on V per head
@@ -95,6 +99,7 @@ class GPTConfig:
     engram_dim: int = 256             # Total concatenated Engram feature dim across all hash heads
     engram_heads: int = 4             # Number of independent hash heads (half 2-gram, half 3-gram)
     engram_layer: int = 1             # Layer index to inject trainable Mini-Engram (default: 1)
+    engram_dropout: float = 0.0       # Feature dropout on Mini-Engram lookup to prevent backbone starvation
     use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
     mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
     use_dmtp: bool = False       # Parallel K-slot Masked/Diffusion MTP head (zero extra KV cache, 1-pass K-token draft)
@@ -159,9 +164,26 @@ def precompute_rope_cache(
     head_dim: int,
     base: float = 100000.0,
     device: torch.device | None = None,
+    use_yarn: bool = False,
+    orig_seq_len: int = 2048,
+    yarn_beta_fast: float = 32.0,
+    yarn_beta_slow: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Precompute half-split (GPT-NeoX / Llama) RoPE cos & sin tables: (T, 1, head_dim // 2)."""
-    inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
+    """Precompute half-split (GPT-NeoX / Llama) RoPE cos & sin tables: (T, 1, head_dim // 2).
+
+    When `use_yarn=True` and `seq_len > orig_seq_len`, applies Peng et al. (2023) YaRN
+    NTK-by-parts frequency interpolation (preserves high-frequency local dims, smoothly
+    stretches low-frequency global dims).
+    """
+    dim_idx = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
+    inv_freq = 1.0 / (base ** (dim_idx / head_dim))
+    if use_yarn and seq_len > orig_seq_len:
+        scale = float(seq_len) / float(orig_seq_len)
+        inv_freq_interp = inv_freq / scale
+        wavelengths = (2.0 * math.pi) / inv_freq
+        rotations = float(orig_seq_len) / wavelengths
+        ramp = ((rotations - yarn_beta_slow) / max(yarn_beta_fast - yarn_beta_slow, 1e-6)).clamp(0.0, 1.0)
+        inv_freq = inv_freq_interp * (1.0 - ramp) + inv_freq * ramp
     t = torch.arange(seq_len, dtype=torch.float32, device=device)
     freqs = torch.outer(t, inv_freq)  # (T, head_dim // 2)
     cos = freqs.cos().unsqueeze(1)
@@ -1047,6 +1069,7 @@ class MiniEngramLayer(nn.Module):
         n_heads: int = 4,
         conv_k: int = 4,
         init_alpha: float = 0.15,
+        engram_dropout: float = 0.0,
     ):
         super().__init__()
         assert engram_dim % n_heads == 0, f"engram_dim ({engram_dim}) must be divisible by engram_heads ({n_heads})"
@@ -1056,6 +1079,7 @@ class MiniEngramLayer(nn.Module):
         self.n_heads = n_heads
         self.head_dim = engram_dim // n_heads
         self.n_bigram_heads = max(1, n_heads // 2)
+        self.engram_dropout = float(engram_dropout)
         # Named `engram_table` so optim.py automatically routes it to AdamW embed_params (excluded from MuonH)
         self.engram_table = nn.Embedding(rows_per_head * n_heads, self.head_dim)
         self.adapter = GatedPLELayer(engram_dim, n_embd, conv_k=conv_k, init_alpha=init_alpha)
@@ -1086,6 +1110,8 @@ class MiniEngramLayer(nn.Module):
         h = (t0.unsqueeze(-1) * self.m0) ^ (t1.unsqueeze(-1) * self.m1) ^ (t2.unsqueeze(-1) * self.m2)
         slots = (h & 0x7FFFFFFFFFFFFFFF) % self.rows_per_head + self.head_offsets
         e = self.engram_table(slots).reshape(B, T, self.engram_dim)
+        if self.engram_dropout > 0.0 and self.training:
+            e = F.dropout(e, p=self.engram_dropout, training=True)
         return self.adapter(x, e)
 
 
@@ -1100,7 +1126,13 @@ class GPT(nn.Module):
         self.wpe = None if cfg.use_rope else nn.Embedding(cfg.seq_len, cfg.n_embd)
         if cfg.use_rope:
             rope_dim = cfg.mla_rope_dim if cfg.attn_type == "mla" else (cfg.n_embd // cfg.n_head)
-            cos, sin = precompute_rope_cache(cfg.seq_len, rope_dim, base=cfg.rope_base)
+            cos, sin = precompute_rope_cache(
+                cfg.seq_len,
+                rope_dim,
+                base=cfg.rope_base,
+                use_yarn=cfg.rope_yarn,
+                orig_seq_len=cfg.rope_orig_seq_len,
+            )
             self.register_buffer("rope_cos", cos, persistent=False)
             self.register_buffer("rope_sin", sin, persistent=False)
         else:
@@ -1184,6 +1216,7 @@ class GPT(nn.Module):
                 n_heads=cfg.engram_heads,
                 conv_k=cfg.ple_conv_k,
                 init_alpha=init_a,
+                engram_dropout=cfg.engram_dropout,
             )
             self._mini_engram_layer = max(0, min(cfg.n_layer - 1, cfg.engram_layer))
         else:
@@ -1324,6 +1357,38 @@ class GPT(nn.Module):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     @torch.no_grad()
+    def extend_rope_cache(
+        self,
+        new_seq_len: int,
+        *,
+        rope_base: float | None = None,
+        use_yarn: bool | None = None,
+        orig_seq_len: int | None = None,
+    ) -> None:
+        """Resize/recompute non-persistent RoPE cache on the fly for 32k/64k evaluation or extension."""
+        if not self.cfg.use_rope:
+            return
+        self.cfg.seq_len = int(new_seq_len)
+        if rope_base is not None:
+            self.cfg.rope_base = float(rope_base)
+        if use_yarn is not None:
+            self.cfg.rope_yarn = bool(use_yarn)
+        if orig_seq_len is not None:
+            self.cfg.rope_orig_seq_len = int(orig_seq_len)
+        rope_dim = self.cfg.mla_rope_dim if self.cfg.attn_type == "mla" else (self.cfg.n_embd // self.cfg.n_head)
+        dev = self.wte.weight.device
+        cos, sin = precompute_rope_cache(
+            self.cfg.seq_len,
+            rope_dim,
+            base=self.cfg.rope_base,
+            device=dev,
+            use_yarn=self.cfg.rope_yarn,
+            orig_seq_len=self.cfg.rope_orig_seq_len,
+        )
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+
+    @torch.no_grad()
     def update_jepa_ema(self, decay: float | None = None) -> None:
         """Update top-K EMA target encoder blocks from the live online blocks."""
         if self.jepa_ema_blocks is None:
@@ -1372,6 +1437,7 @@ class GPT(nn.Module):
         attn_mask: torch.Tensor | None = None,
         pos_ids: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        logits_last_k: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -1508,13 +1574,32 @@ class GPT(nn.Module):
         else:
             ema_start = len(self.blocks) - len(self.jepa_ema_blocks) if (self.training and self.jepa_ema_blocks is not None) else -1
             ctx_tap = (self.cfg.jepa_ctx_layer - 1) if (self.training and self.jepa_pred is not None and 1 <= self.cfg.jepa_ctx_layer < len(self.blocks)) else -1
+            use_ckpt = bool(self.training and self.cfg.use_grad_checkpoint)
             for i, block in enumerate(self.blocks):
                 if i == ema_start:
                     h_ema_in = x.detach()
                 if self.cfg.use_value_residual and i == 0 and block.mixer_kind not in ("D", "K"):
-                    x, v0 = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, return_v=True, attn_mask=attn_mask)
+                    if use_ckpt:
+                        x, v0 = grad_checkpoint(
+                            lambda _x, _c, _s, _cu, _x0, _am, _b=block: _b(
+                                _x, cos=_c, sin=_s, cu_seqlens=_cu, x0=_x0, return_v=True, attn_mask=_am
+                            ),
+                            x, cos, sin, cu_seqlens, x0, attn_mask,
+                            use_reentrant=False,
+                        )
+                    else:
+                        x, v0 = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, return_v=True, attn_mask=attn_mask)
                 else:
-                    x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, v0=v0, attn_mask=attn_mask)
+                    if use_ckpt:
+                        x = grad_checkpoint(
+                            lambda _x, _c, _s, _cu, _x0, _v0, _am, _b=block: _b(
+                                _x, cos=_c, sin=_s, cu_seqlens=_cu, x0=_x0, v0=_v0, attn_mask=_am
+                            ),
+                            x, cos, sin, cu_seqlens, x0, v0, attn_mask,
+                            use_reentrant=False,
+                        )
+                    else:
+                        x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, v0=v0, attn_mask=attn_mask)
                 if ple_all is not None and i in self._ple_layer_to_slot:
                     slot = self._ple_layer_to_slot[i]
                     x = self.ple_adapters[str(i)](x, ple_all[:, :, slot, :])
@@ -1529,7 +1614,8 @@ class GPT(nn.Module):
         x = self.ln_f(x)
         x_logits = (x * self.logit_scale.to(x.dtype)) if self.logit_scale is not None else x
         if targets is None:
-            logits = self.lm_head(x_logits)
+            x_head = x_logits[:, -logits_last_k:, :] if logits_last_k > 0 else x_logits
+            logits = self.lm_head(x_head)
             return (logits, x) if return_hidden else logits
 
         if self.cfg.use_fused_ce:

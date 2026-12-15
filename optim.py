@@ -412,12 +412,14 @@ def build_muon_adamw(
     hyperball_scale: float = 1.0,
     embed_row_pin: bool = False,
     per_head_muon: bool = False,
+    engram_wd: float = 0.0,
 ) -> MuonAdamW:
     """Partition model parameters cleanly into shape-batched NorMuon/MuonH (optional Per-Head) vs AdamW."""
     muon_params = []
     qkv_head_params = []
     oproj_head_params = []
     embed_params = []
+    engram_params = []
     other_params = []
     seen = set()
 
@@ -429,7 +431,9 @@ def build_muon_adamw(
         if not p.requires_grad or p.data_ptr() in seen:
             continue
         seen.add(p.data_ptr())
-        if "wte" in name or "wpe" in name or "lm_head" in name or "engram_table" in name:
+        if "engram_table" in name:
+            engram_params.append(p)
+        elif "wte" in name or "wpe" in name or "lm_head" in name:
             embed_params.append(p)
         elif (
             per_head_muon
@@ -470,6 +474,19 @@ def build_muon_adamw(
                 eps=1e-10,
                 weight_decay=0.0,
                 row_norm_pin=embed_row_pin,
+            )
+        )
+    if engram_params:
+        param_groups.append(
+            dict(
+                kind="adamw",
+                params=engram_params,
+                lr=embed_lr,
+                base_lr=embed_lr,
+                betas=betas,
+                eps=1e-10,
+                weight_decay=engram_wd,
+                row_norm_pin=False,
             )
         )
     if other_params:

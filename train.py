@@ -50,6 +50,9 @@ class TrainConfig:
     seq_len: int = DEFAULT_SEQ_LEN
     use_rope: bool = True
     rope_base: float = 100000.0
+    rope_yarn: bool = False
+    rope_orig_seq_len: int = 2048
+    use_grad_checkpoint: bool = False
     norm_type: str = "rmsnorm"
     use_qk_norm: bool = True
     use_value_norm: bool = False
@@ -79,6 +82,9 @@ class TrainConfig:
     engram_dim: int = 256
     engram_heads: int = 4
     engram_layer: int = 1
+    engram_dropout: float = 0.0
+    engram_wd: float = 0.0
+    longctx_frac: float = 0.0          # Mix fraction (0..1) of length-filtered longctx_32k shard during long-ctx mid-training
     use_mtp: bool = False
     mtp_weight: float = 0.3
     use_dmtp: bool = False
@@ -176,6 +182,7 @@ def build_optimizer(model: GPT, cfg: TrainConfig, device: torch.device) -> torch
             hyperball_scale=cfg.muon_hyperball_scale,
             embed_row_pin=cfg.embed_row_pin,
             per_head_muon=cfg.per_head_muon,
+            engram_wd=cfg.engram_wd,
         )
 
     decay_params = []
@@ -349,6 +356,9 @@ def train(cfg: TrainConfig) -> None:
         n_embd=cfg.n_embd,
         use_rope=cfg.use_rope,
         rope_base=cfg.rope_base,
+        rope_yarn=cfg.rope_yarn,
+        rope_orig_seq_len=cfg.rope_orig_seq_len,
+        use_grad_checkpoint=cfg.use_grad_checkpoint,
         norm_type=cfg.norm_type,
         use_qk_norm=cfg.use_qk_norm,
         use_value_norm=cfg.use_value_norm,
@@ -378,6 +388,7 @@ def train(cfg: TrainConfig) -> None:
         engram_dim=cfg.engram_dim,
         engram_heads=cfg.engram_heads,
         engram_layer=cfg.engram_layer,
+        engram_dropout=cfg.engram_dropout,
         use_mtp=cfg.use_mtp,
         mtp_weight=cfg.mtp_weight,
         use_dmtp=cfg.use_dmtp,
@@ -520,11 +531,20 @@ def train(cfg: TrainConfig) -> None:
         else:
             model = raw_model
 
-        # 4. Zero-overhead multi-domain dataloader (starts on Stage 1 weights)
+        # 4. Zero-overhead multi-domain dataloader (starts on Stage 1 weights; blends longctx shard if requested)
+        s1_weights = dict(STAGE1_WEIGHTS)
+        s2_weights = dict(STAGE2_WEIGHTS)
+        if cfg.longctx_frac > 0.0:
+            lf = min(1.0, max(0.0, cfg.longctx_frac))
+            s1_weights = {k: v * (1.0 - lf) for k, v in s1_weights.items()}
+            s2_weights = {k: v * (1.0 - lf) for k, v in s2_weights.items()}
+            s1_weights["longctx"] = lf
+            s2_weights["longctx"] = lf
+            print(f"LongCtx Mix : {lf*100:.0f}% genuine longctx docs + {(1.0-lf)*100:.0f}% standard replay")
         loader = MixedTokenLoader(
             batch_size=cfg.micro_batch_size,
             seq_len=cfg.seq_len,
-            weights=STAGE1_WEIGHTS,
+            weights=s1_weights,
             device=device,
             seed=cfg.seed,
         )
@@ -558,7 +578,7 @@ def train(cfg: TrainConfig) -> None:
 
             # Switch data mixture live when entering Stage 2 WSD cooldown
             if not in_stage2 and progress >= cooldown_start:
-                loader.set_weights(STAGE2_WEIGHTS)
+                loader.set_weights(s2_weights)
                 in_stage2 = True
                 print(f"[step {step:5d}] Entering Stage 2 WSD cooldown (progress={progress:.3f})")
 
@@ -669,7 +689,7 @@ def train(cfg: TrainConfig) -> None:
                 mid_report = evaluate_bpb_suite(
                     raw_model,
                     batch_size=eval_bs,
-                    seq_len=cfg.seq_len,
+                    seq_len=min(cfg.seq_len, DEFAULT_SEQ_LEN),
                     device=device,
                     save_json=os.path.join(save_dir, f"eval_bpb_step{step:06d}.json"),
                 )
@@ -715,7 +735,7 @@ def train(cfg: TrainConfig) -> None:
             report = evaluate_bpb_suite(
                 raw_model,
                 batch_size=eval_bs,
-                seq_len=cfg.seq_len,
+                seq_len=min(cfg.seq_len, DEFAULT_SEQ_LEN),
                 device=device,
                 save_json=os.path.join(save_dir, "eval_bpb.json"),
             )
@@ -798,6 +818,9 @@ def parse_args() -> TrainConfig:
     p.add_argument("--engram-dim", type=int, default=256, help="Total Mini-Engram feature dim across heads (default: 256)")
     p.add_argument("--engram-heads", type=int, default=4, help="Number of Mini-Engram hash heads (default: 4)")
     p.add_argument("--engram-layer", type=int, default=1, help="Layer index for Mini-Engram injection (default: 1)")
+    p.add_argument("--engram-dropout", type=float, default=0.0, help="Feature dropout on Mini-Engram output (prevents backbone starvation)")
+    p.add_argument("--engram-wd", type=float, default=0.0, help="AdamW weight decay on Mini-Engram table (e.g. 0.01)")
+    p.add_argument("--longctx-frac", type=float, default=0.0, help="Fraction of length-filtered longctx shard in training mix (e.g. 0.5)")
     p.add_argument("--embed-lr", type=float, default=0.008)
     p.add_argument("--scalar-lr", type=float, default=0.003)
     p.add_argument("--weight-decay", type=float, default=0.1)
@@ -819,6 +842,9 @@ def parse_args() -> TrainConfig:
     p.add_argument("--laminar-rmsnorm", action="store_true", help="Enable Laminar RMSNorm Fwd+Bwd")
     p.add_argument("--no-rope", action="store_true")
     p.add_argument("--rope-base", type=float, default=100000.0)
+    p.add_argument("--rope-yarn", action="store_true", help="Enable YaRN NTK-by-parts RoPE scaling for 32k/64k extension")
+    p.add_argument("--rope-orig-seq-len", type=int, default=2048, help="Original pretraining seq_len for YaRN scale factor")
+    p.add_argument("--grad-checkpoint", action="store_true", help="Enable per-block activation checkpointing (for 32k/64k VRAM)")
     p.add_argument("--norm-type", type=str, default="rmsnorm", choices=["rmsnorm", "layernorm"])
     p.add_argument("--no-qk-norm", action="store_true")
     p.add_argument("--value-norm", action="store_true", help="Inkling-2-Mini parameterless RMSNorm on V per head")
@@ -912,6 +938,9 @@ def parse_args() -> TrainConfig:
         engram_dim=a.engram_dim,
         engram_heads=a.engram_heads,
         engram_layer=a.engram_layer,
+        engram_dropout=a.engram_dropout,
+        engram_wd=a.engram_wd,
+        longctx_frac=a.longctx_frac,
         embed_lr=a.embed_lr,
         scalar_lr=a.scalar_lr,
         weight_decay=a.weight_decay,
@@ -927,6 +956,9 @@ def parse_args() -> TrainConfig:
         laminar_rmsnorm=a.laminar_rmsnorm,
         use_rope=not a.no_rope,
         rope_base=a.rope_base,
+        rope_yarn=a.rope_yarn,
+        rope_orig_seq_len=a.rope_orig_seq_len,
+        use_grad_checkpoint=a.grad_checkpoint,
         norm_type=a.norm_type,
         use_qk_norm=not a.no_qk_norm,
         use_value_norm=a.value_norm,
