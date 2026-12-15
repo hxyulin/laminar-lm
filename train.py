@@ -347,11 +347,11 @@ def train(cfg: TrainConfig) -> None:
     mask_token_id = 32755
     try:
         _tok = MultiDomainTokenizer.from_directory()
-        vocab_size = _tok.vocab_size
+        vocab_size = _tok.get_vocab_size()
         bos_token_id = _tok.bos_id
-        mask_token_id = _tok.enc.encode_single_token("<|mask|>")
-    except Exception:
-        pass
+        mask_token_id = _tok.mask_id
+    except Exception as _exc:
+        print(f"[warn] tokenizer auto-detect fallback to 32768: {_exc}")
 
     fp8_kind = fp8_mode(device) if (cfg.use_fp8 and use_cuda) else "none"
     fp8_active = fp8_kind != "none"
