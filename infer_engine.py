@@ -708,9 +708,12 @@ class LaminarInferenceEngine:
         use_compile: bool = True,
         prefix_cache_blocks: int = 512,
         block_size: int = 16,
+        quant: str = "bf16",
+        use_fused_decode: bool = True,
     ):
         t0 = time.perf_counter()
         self.ckpt_dir = ckpt_dir
+        self.quant = quant.strip().lower()
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
         self.use_cuda = self.device.type == "cuda"
         if self.use_cuda:
@@ -720,6 +723,7 @@ class LaminarInferenceEngine:
         # Register Laminar backend & BF16 RMSNorm custom op when on CUDA
         self.laminar_active = False
         self.laminar_lib = ""
+        self._lam_mod = None
         if use_laminar and self.use_cuda:
             try:
                 from laminar_backend import configure_laminar_ops, import_laminar, register_laminar_torch_backend
@@ -728,6 +732,7 @@ class LaminarInferenceEngine:
                 configure_laminar_ops(use_ce=False, use_fa2=False, use_rmsnorm=True)
                 lam = import_laminar()
                 lam.torch_backend._ensure_torch_ops_registered()
+                self._lam_mod = lam
                 self.laminar_active = True
                 self.laminar_lib = str(reg["info"].get("runtime_lib", "laminar"))
             except Exception as exc:
@@ -746,12 +751,33 @@ class LaminarInferenceEngine:
         if self.use_cuda:
             torch.cuda.empty_cache()
 
+        # Build zero-alloc Laminar FusedDecodePlan (Blackwell PDL + Split-KV/32w GQA + Skinny TC GEMM)
+        self.fused_plan = None
+        mlp_hidden = int(self.model.blocks[0].w_fc.shape[0])
+        if (
+            use_fused_decode
+            and self.laminar_active
+            and self._lam_mod is not None
+            and hasattr(self._lam_mod, "FusedDecodePlan")
+            and self.cfg.n_embd % 256 == 0
+            and mlp_hidden % 256 == 0
+            and self.model.head_dim in (64, 128)
+            and self.cfg.mlp_act in ("relu2", "silu", "gelu", "none")
+        ):
+            try:
+                self.fused_plan = self._lam_mod.FusedDecodePlan.from_module(self.model, quant=self.quant)
+            except Exception as exc:
+                print(f"[warn] Laminar FusedDecodePlan unavailable ({exc}); falling back to Inductor", flush=True)
+
         tok_dir = ckpt_dir if os.path.exists(os.path.join(ckpt_dir, "tokenizer.tiktoken")) else TOKENIZER_DIR
         self.tok = MultiDomainTokenizer.from_directory(tok_dir)
 
         self.use_cuda_graph = use_cuda_graph and self.use_cuda
-        self.use_compile = use_compile and self.use_cuda
-        self.compile_backend = "laminar-inductor" if self.laminar_active else "inductor"
+        self.use_compile = use_compile and self.use_cuda and (self.fused_plan is None)
+        if self.fused_plan is not None:
+            self.compile_backend = f"laminar-fused-{self.quant}"
+        else:
+            self.compile_backend = "laminar-inductor" if self.laminar_active else "inductor"
 
         self.prefix_cache = BlockPrefixCache(
             n_layer=self.cfg.n_layer,
@@ -777,6 +803,9 @@ class LaminarInferenceEngine:
     def sync_weights_from(self, src: GPT) -> None:
         """Hot-sync policy weights from a live GPT into CUDA-Graph buffers & clear stale KV prefix blocks."""
         self.model.sync_from_gpt(src)
+        if self.fused_plan is not None and self._lam_mod is not None:
+            self.fused_plan = self._lam_mod.FusedDecodePlan.from_module(self.model, quant=self.quant)
+            self._slots.clear()
         self.prefix_cache.clear()
 
     def _get_slot(self, batch_size: int) -> _CapturedBatch:
@@ -792,8 +821,14 @@ class LaminarInferenceEngine:
         token_buf = torch.zeros((batch_size, 1), dtype=torch.long, device=self.device)
         pos_buf = torch.zeros((1,), dtype=torch.long, device=self.device)
 
-        def raw_step(tok_t: torch.Tensor, p_t: torch.Tensor) -> torch.Tensor:
-            return self.model.decode_step(tok_t, p_t, k_cache, v_cache)
+        if self.fused_plan is not None:
+            plan = self.fused_plan
+
+            def raw_step(tok_t: torch.Tensor, p_t: torch.Tensor) -> torch.Tensor:
+                return plan.decode_step_op(tok_t, p_t, k_cache, v_cache)
+        else:
+            def raw_step(tok_t: torch.Tensor, p_t: torch.Tensor) -> torch.Tensor:
+                return self.model.decode_step(tok_t, p_t, k_cache, v_cache)
 
         decode_fn = (
             torch.compile(raw_step, backend=self.compile_backend, fullgraph=False)
@@ -1017,16 +1052,23 @@ class LaminarInferenceEngine:
         }
 
 
-def run_benchmark(ckpt_dir: str) -> None:
-    print(f"=== Laminar Inference Engine Benchmark: {ckpt_dir} ===", flush=True)
-    engine = LaminarInferenceEngine(ckpt_dir=ckpt_dir, use_laminar=True, use_cuda_graph=True, use_compile=True)
+def run_benchmark(ckpt_dir: str, quant: str = "bf16", use_fused_decode: bool = True) -> None:
+    print(f"=== Laminar Inference Engine Benchmark: {ckpt_dir} (quant={quant}, fused_decode={use_fused_decode}) ===", flush=True)
+    engine = LaminarInferenceEngine(
+        ckpt_dir=ckpt_dir,
+        use_laminar=True,
+        use_cuda_graph=True,
+        use_compile=True,
+        quant=quant,
+        use_fused_decode=use_fused_decode,
+    )
     print(
         f"Engine ready in {engine.load_ms}ms | laminar={engine.laminar_active} "
         f"| backend={engine.compile_backend} | cuda_graph={engine.use_cuda_graph}",
         flush=True,
     )
 
-    # 1. Numerical parity check (prefill + Triton GQA decode step vs reference model.py)
+    # 1. Numerical parity check (prefill + Laminar decode step vs reference model.py)
     ref_model, _ = load_checkpoint(ckpt_dir, device=engine.device)
     ref_model.eval()
     ref_model.cfg.use_doc_mask = False
@@ -1052,13 +1094,50 @@ def run_benchmark(ckpt_dir: str) -> None:
     top1_match = int(ref_logits.argmax().item()) == int(fast_logits.argmax().item())
     dec_diff = (ref_logits2 - dec_logits).abs().max().item()
     dec_top1 = int(ref_logits2.argmax().item()) == int(dec_logits.argmax().item())
+    dec_kl = F.kl_div(F.log_softmax(dec_logits, dim=-1), F.softmax(ref_logits2, dim=-1), reduction="sum").item()
     del ref_model
     torch.cuda.empty_cache()
     print(
         f"[parity] prefill max_diff={max_diff:.4f} top1={top1_match} | "
-        f"decode_step max_diff={dec_diff:.4f} top1={dec_top1}",
+        f"decode_step max_diff={dec_diff:.4f} top1={dec_top1} KL={dec_kl:.6f}",
         flush=True,
     )
+
+    # 1b. Pure CUDA-Graph MBU measurement at ctx=256 (B=1, 16, 32)
+    if engine.use_cuda_graph:
+        spec_bw = 1792.0
+        memcpy_bw = 1518.5
+        active_w_bytes = (
+            engine.fused_plan.active_weight_bytes
+            if engine.fused_plan is not None
+            else 451_502_080 * 2
+        )
+        s_ev = torch.cuda.Event(enable_timing=True)
+        e_ev = torch.cuda.Event(enable_timing=True)
+        for B in (1, 16, 32):
+            sl = engine._get_slot(B)
+            sl.token_buf.fill_(100)
+            sl.pos_buf.fill_(255)
+            for _ in range(15):
+                sl.graph.replay()
+            torch.cuda.synchronize()
+            iters = 100
+            s_ev.record()
+            for _ in range(iters):
+                sl.graph.replay()
+            e_ev.record()
+            torch.cuda.synchronize()
+            ms = s_ev.elapsed_time(e_ev) / iters
+            kv_bytes = B * engine.cfg.n_layer * 2 * engine.model.n_kv_head * 256 * engine.model.head_dim * 2
+            tot_bytes = active_w_bytes + kv_bytes
+            gb_s = tot_bytes / (ms * 1e-3) / 1e9
+            tok_s = B / (ms * 1e-3)
+            print(
+                f"[Graph B={B:2d} ctx=256] {ms:.4f} ms/step | {tok_s:8.1f} agg tok/s ({tok_s/B:6.1f}/stream) | "
+                f"{tot_bytes/1e6:5.1f} MB/step | {gb_s:6.1f} GB/s | "
+                f"{100*gb_s/spec_bw:5.1f}% of 1792 spec | {100*gb_s/memcpy_bw:5.1f}% of memcpy",
+                flush=True,
+            )
 
     # 2. Single-stream B=1 cold vs warm prefix-cached multi-turn benchmark
     sys_msg = (
@@ -1117,6 +1196,8 @@ def run_benchmark(ckpt_dir: str) -> None:
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Laminar Inference Engine Benchmark")
     p.add_argument("--ckpt", type=str, default="runs/v33_460m_vrx0_muonh_jepa_final_sft")
+    p.add_argument("--quant", type=str, default="bf16", choices=["bf16", "mxfp8", "nvfp4"])
+    p.add_argument("--no-fused-decode", "--no-v33-plan", dest="no_fused_decode", action="store_true")
     p.add_argument("--bench", action="store_true")
     args = p.parse_args()
-    run_benchmark(args.ckpt)
+    run_benchmark(args.ckpt, quant=args.quant, use_fused_decode=not args.no_fused_decode)
