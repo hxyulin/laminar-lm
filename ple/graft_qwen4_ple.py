@@ -186,7 +186,7 @@ def main() -> None:
         opt_a.zero_grad(set_to_none=True)
         loss_acc = 0.0
         for _ in range(args.grad_accum):
-            x, y = next(data_iter)
+            x, y, _ = next(data_iter)
             with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
                 loss = model(x, y, reduction="mean")
             (loss / args.grad_accum).backward()
@@ -264,7 +264,7 @@ def main() -> None:
                         loss = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y.view(-1), ignore_index=-100)
                     model.cfg.use_doc_mask = orig_dm
                 else:
-                    x, y = next(data_iter)
+                    x, y, _ = next(data_iter)
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
                         loss = model(x, y, reduction="mean")
                 (loss / args.grad_accum).backward()
