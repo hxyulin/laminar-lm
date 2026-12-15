@@ -1542,6 +1542,8 @@ class GPT(nn.Module):
                 if block.alpha_mlp is not None:
                     out_mlp = block.alpha_mlp.to(out_mlp.dtype) * out_mlp
                 partial = partial + out_mlp
+                if self.mini_engram is not None and idx is not None and i == self._mini_engram_layer:
+                    partial = self.mini_engram(partial, idx, self.cfg.bos_token_id)
 
                 if (i + 1) % block_size == 0 or (i + 1) == self.cfg.n_layer:
                     v_hist = torch.cat((v_hist, partial.unsqueeze(0)), dim=0)
