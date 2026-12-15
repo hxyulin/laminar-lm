@@ -331,6 +331,9 @@ def init_hyperball_weights(
             and "lm_head" not in name
             and ".c_gate" not in name
             and ".router" not in name
+            and ".g_up" not in name
+            and ".g_down" not in name
+            and ".c_beta" not in name
         ):
             target_r = hyperball_scale * (float(p.shape[-2]) ** 0.5)
             cur = p.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
@@ -362,7 +365,15 @@ def build_muon_adamw(
         seen.add(p.data_ptr())
         if "wte" in name or "wpe" in name or "lm_head" in name:
             embed_params.append(p)
-        elif p.ndim in (2, 3) and min(p.shape[-2], p.shape[-1]) >= 64 and ".c_gate" not in name and ".router" not in name:
+        elif (
+            p.ndim in (2, 3)
+            and min(p.shape[-2], p.shape[-1]) >= 64
+            and ".c_gate" not in name
+            and ".router" not in name
+            and ".g_up" not in name
+            and ".g_down" not in name
+            and ".c_beta" not in name
+        ):
             muon_params.append(p)
         else:
             other_params.append(p)

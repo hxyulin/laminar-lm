@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from deltanet import GatedDeltaNetLayer
+from deltanet import GatedDeltaNetLayer, KimiDeltaAttentionLayer
 from laminar_backend import (
     laminar_fa2_causal_attn,
     laminar_fa2_enabled,
@@ -829,6 +829,8 @@ class Block(nn.Module):
         self.ln_1 = _make_norm(cfg.n_embd, cfg)
         if mixer_kind == "D":
             self.attn = GatedDeltaNetLayer(cfg.n_embd, cfg.n_head, use_fp8=cfg.use_fp8, bias=cfg.bias)
+        elif mixer_kind == "K":
+            self.attn = KimiDeltaAttentionLayer(cfg.n_embd, cfg.n_head, use_fp8=cfg.use_fp8, bias=cfg.bias)
         else:
             self.attn = CausalSelfAttention(cfg, layer_idx=layer_idx)
         self.ln_2 = _make_norm(cfg.n_embd, cfg)
@@ -898,7 +900,7 @@ class Block(nn.Module):
             x = self.x0_lambda_r.to(x.dtype) * x + self.x0_lambda_0.to(x.dtype) * x0
 
         v_out = None
-        if self.mixer_kind == "D":
+        if self.mixer_kind in ("D", "K"):
             attn_out = self.attn(self.ln_1(x), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
         elif return_v:
             attn_out, v_out = self.attn(
@@ -1124,6 +1126,8 @@ class GPT(nn.Module):
                 with torch.no_grad():
                     block.attn.c_gb.bias[: cfg.n_head].fill_(-2.0)
                     block.attn.c_gb.bias[cfg.n_head :].fill_(0.0)
+            if isinstance(block.attn, KimiDeltaAttentionLayer):
+                block.attn.reset_gate_params()
             if cfg.resid_type == "mhc":
                 nn.init.zeros_(block.mhc_1.phi.weight)
                 nn.init.zeros_(block.mhc_2.phi.weight)
@@ -1309,7 +1313,7 @@ class GPT(nn.Module):
             c_start = len(self.blocks) - self.cfg.recur_coda
             for i in range(p_end):
                 blk = self.blocks[i]
-                if self.cfg.use_value_residual and i == 0 and blk.mixer_kind != "D":
+                if self.cfg.use_value_residual and i == 0 and blk.mixer_kind not in ("D", "K"):
                     x, v0 = blk(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, return_v=True, attn_mask=attn_mask)
                 else:
                     x = blk(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, v0=v0, attn_mask=attn_mask)
@@ -1330,7 +1334,7 @@ class GPT(nn.Module):
             for i, block in enumerate(self.blocks):
                 if i == ema_start:
                     h_ema_in = x.detach()
-                if self.cfg.use_value_residual and i == 0 and block.mixer_kind != "D":
+                if self.cfg.use_value_residual and i == 0 and block.mixer_kind not in ("D", "K"):
                     x, v0 = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, return_v=True, attn_mask=attn_mask)
                 else:
                     x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, v0=v0, attn_mask=attn_mask)

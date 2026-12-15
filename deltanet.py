@@ -172,3 +172,128 @@ class GatedDeltaNetLayer(nn.Module):
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         y = y * F.silu(z)
         return self.c_proj(y)
+
+
+@torch.compiler.disable
+def _run_fla_chunk_kda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Invoke fused Triton Kimi Delta Attention kernel (`fla.ops.kda.chunk_kda`) cleanly outside Dynamo."""
+    from fla.ops.kda import chunk_kda
+
+    B, T, H, D = q.shape
+    if cu_seqlens is not None and B > 1:
+        # Pack (B, T, H, D) -> (1, B*T, H, D) for exact document-isolated recurrent state resets!
+        y, _ = chunk_kda(
+            q.reshape(1, B * T, H, D),
+            k.reshape(1, B * T, H, D),
+            v.reshape(1, B * T, H, D),
+            g.reshape(1, B * T, H, D),
+            beta.reshape(1, B * T, H),
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu_seqlens.to(torch.long),
+        )
+        return y.view(B, T, H, D)
+    y, _ = chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu_seqlens.to(torch.long) if cu_seqlens is not None else None,
+    )
+    return y
+
+
+class KimiDeltaAttentionLayer(nn.Module):
+    """
+    Kimi Linear / Kimi Delta Attention (KDA) linear-time associative memory mixer.
+
+    Upgrades Gated DeltaNet with:
+      1. Fine-grained channel-wise log-decay `g_t in R^{H x D}` via a low-rank bottleneck
+         (instead of a single scalar decay per head), allowing per-channel retention timescales.
+      2. Fused Triton `fla.ops.kda.chunk_kda` kernel with native `cu_seqlens` document-boundary
+         state resets (exact isolation across packed documents!) and in-kernel Q/K L2 normalization.
+      3. Drop-in replacement for CausalSelfAttention in 3:1 hybrid architectures (`--layer-pattern KKKA`).
+    """
+
+    def __init__(self, n_embd: int, n_head: int, use_fp8: bool = False, bias: bool = False, conv_k: int = 4):
+        super().__init__()
+        assert n_embd % n_head == 0
+        self.n_embd = n_embd
+        self.n_head = n_head
+        self.head_dim = n_embd // n_head
+        self.conv_kernel = conv_k
+
+        lin_cls = MXFP8Linear if use_fp8 else nn.Linear
+        # Fused Q, K, V, and output-gate Z projection (MXFP8-aligned)
+        self.c_qkvz = lin_cls(n_embd, 4 * n_embd, bias=bias)
+        # Low-rank channel-wise forget gate (n_embd -> head_dim -> n_embd, Kimi Linear style)
+        g_rank = max(64, self.head_dim)
+        self.g_down = nn.Linear(n_embd, g_rank, bias=False)
+        self.g_up = nn.Linear(g_rank, n_embd, bias=True)
+        # Per-head delta step-size beta
+        self.c_beta = nn.Linear(n_embd, n_head, bias=True)
+
+        self.reset_gate_params()
+
+        # Short causal depthwise conv on Q, K, V
+        self.conv_q = nn.Conv1d(n_embd, n_embd, kernel_size=conv_k, groups=n_embd, padding=conv_k - 1, bias=False)
+        self.conv_k = nn.Conv1d(n_embd, n_embd, kernel_size=conv_k, groups=n_embd, padding=conv_k - 1, bias=False)
+        self.conv_v = nn.Conv1d(n_embd, n_embd, kernel_size=conv_k, groups=n_embd, padding=conv_k - 1, bias=False)
+
+        self.c_proj = lin_cls(n_embd, n_embd, bias=bias)
+
+    def reset_gate_params(self) -> None:
+        nn.init.zeros_(self.g_up.weight)
+        with torch.no_grad():
+            self.g_up.bias.fill_(-2.0)  # exp(-softplus(-2)) ~ 0.88 retention at init
+        nn.init.zeros_(self.c_beta.weight)
+        with torch.no_grad():
+            self.c_beta.bias.fill_(0.0)  # sigmoid(0) = 0.5 write rate at init
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor | None = None,
+        sin: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        del cos, sin  # KDA uses channel-wise exponential decay + causal conv instead of RoPE
+        B, T, C = x.shape
+
+        q, k, v, z = self.c_qkvz(x).split(C, dim=2)
+
+        q = F.silu(self.conv_q(q.transpose(1, 2))[..., :T].transpose(1, 2))
+        k = F.silu(self.conv_k(k.transpose(1, 2))[..., :T].transpose(1, 2))
+        v = F.silu(self.conv_v(v.transpose(1, 2))[..., :T].transpose(1, 2))
+
+        q = q.view(B, T, self.n_head, self.head_dim)
+        k = k.view(B, T, self.n_head, self.head_dim)
+        v = v.view(B, T, self.n_head, self.head_dim)
+
+        # Fine-grained channel-wise log-decay g <= 0 in FP32
+        g_raw = self.g_up(self.g_down(x)).float().view(B, T, self.n_head, self.head_dim)
+        g = -F.softplus(g_raw)
+        beta = torch.sigmoid(self.c_beta(x).float())  # (B, T, H)
+
+        if x.is_cuda:
+            y = _run_fla_chunk_kda(q, k, v, g, beta, cu_seqlens=cu_seqlens)
+        else:
+            # Clean CPU fallback using head-averaged decay via chunk_gated_delta_rule
+            q_n = F.normalize(q.transpose(1, 2), p=2.0, dim=-1, eps=1e-6)
+            k_n = F.normalize(k.transpose(1, 2), p=2.0, dim=-1, eps=1e-6)
+            y = chunk_gated_delta_rule(
+                q_n, k_n, v.transpose(1, 2), g.mean(dim=-1).transpose(1, 2), beta.transpose(1, 2), chunk_size=64
+            ).transpose(1, 2)
+
+        y = F.rms_norm(y, (self.head_dim,))
+        y = y.contiguous().view(B, T, C)
+        y = y * F.silu(z)
+        return self.c_proj(y)
