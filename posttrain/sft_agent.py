@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from data.mix_config import TOKENIZER_DIR
 from data.tokenizer import MultiDomainTokenizer, get_token_bytes
 from eval.downstream import load_checkpoint
-from model import GPT
+from model import GPT, ParallelDMTPHead
 from posttrain import encode_agent_conversation
 from train import save_checkpoint
 
@@ -213,6 +213,10 @@ def main():
     p.add_argument("--lr", type=float, default=1.5e-4)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--jepa-weight", type=float, default=0.2)
+    p.add_argument("--dmtp", action="store_true", help="Attach or co-train parallel K-slot dMTP head (detached + KL)")
+    p.add_argument("--dmtp-k", type=int, default=4)
+    p.add_argument("--dmtp-weight", type=float, default=0.2)
+    p.add_argument("--dmtp-kl-alpha", type=float, default=0.5, help="Blend (1-a)*CE + a*KL(p_base||p_dmtp)")
     p.add_argument("--orpo-beta", type=float, default=0.1, help="ORPO contrastive weight on dpo_hallucination.jsonl (0 to disable)")
     p.add_argument("--orpo-batch", type=int, default=4)
     p.add_argument("--eval-every", type=int, default=300)
@@ -229,6 +233,18 @@ def main():
     token_bytes = get_token_bytes(TOKENIZER_DIR).to(dev)
     model, _ = load_checkpoint(args.ckpt, device=dev)
     model.cfg.use_doc_mask = False
+    if args.dmtp and model.dmtp_head is None:
+        model.cfg.use_dmtp = True
+        model.cfg.dmtp_k = args.dmtp_k
+        model.cfg.dmtp_weight = args.dmtp_weight
+        model.cfg.dmtp_detach = True
+        model.dmtp_head = ParallelDMTPHead(
+            dim=model.cfg.n_embd,
+            n_head=model.cfg.n_head,
+            k=args.dmtp_k,
+            mlp_mult=model.cfg.dmtp_mlp_mult,
+        ).to(dev)
+        model._dmtp_enabled = True
     model.train()
 
     train_ex = _load_sft_jsonl(os.path.join(args.data_dir, "sft_train.jsonl"), tok, max_len=args.max_len)
@@ -282,6 +298,8 @@ def main():
         opt.zero_grad(set_to_none=True)
         ce_acc = 0.0
         jepa_acc = 0.0
+        dmtp_acc = 0.0
+        need_hidden = (jepa_head is not None) or (args.dmtp and model.dmtp_head is not None)
         for _ in range(args.grad_accum):
             if cursor + args.batch_size > len(idx_order):
                 rng.shuffle(idx_order)
@@ -290,7 +308,7 @@ def main():
             cursor += args.batch_size
             x, y, turn_spans = _collate_sft(batch, tok.pad_id, dev)
             with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
-                if jepa_head is not None:
+                if need_hidden:
                     logits, hidden = model(x, return_hidden=True)
                 else:
                     logits = model(x)
@@ -302,6 +320,24 @@ def main():
                     if j_loss is not None:
                         loss = loss + args.jepa_weight * j_loss
                         jepa_acc += float(j_loss.item()) / args.grad_accum
+                if args.dmtp and model.dmtp_head is not None and hidden is not None:
+                    d_loss = model.dmtp_head.compute_loss(
+                        hidden,
+                        y,
+                        wte=model.wte,
+                        lm_head_weight=model.lm_head.weight,
+                        mask_token_id=model.cfg.mask_token_id,
+                        bos_token_id=model.cfg.bos_token_id,
+                        use_doc_mask=False,
+                        detach_backbone=True,
+                        logit_scale=model.logit_scale,
+                        use_fused_ce=False,
+                        base_logits=logits,
+                        kl_alpha=args.dmtp_kl_alpha,
+                    )
+                    if d_loss is not None:
+                        loss = loss + args.dmtp_weight * d_loss
+                        dmtp_acc += float(d_loss.item()) / args.grad_accum
             (loss / args.grad_accum).backward()
             ce_acc += float(loss_ce.item()) / args.grad_accum
 
@@ -320,8 +356,9 @@ def main():
 
         if step % 50 == 0 or step == 1:
             extra = f" | orpo_win={orpo_win*100:.1f}%" if orpo_win is not None else ""
+            dmtp_s = f" dmtp={dmtp_acc:.4f}" if args.dmtp else ""
             print(
-                f"  [step {step:4d}/{args.max_steps}] ce={ce_acc:.4f} jepa={jepa_acc:.4f}{extra} lr={args.lr*lr_mult:.2e} ({time.time()-t0:.1f}s)",
+                f"  [step {step:4d}/{args.max_steps}] ce={ce_acc:.4f} jepa={jepa_acc:.4f}{dmtp_s}{extra} lr={args.lr*lr_mult:.2e} ({time.time()-t0:.1f}s)",
                 flush=True,
             )
 

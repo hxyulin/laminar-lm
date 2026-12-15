@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -67,6 +68,7 @@ class GPTConfig:
     use_attn_gate: bool = True   # Per-head sigmoid attention gate (2 * sigmoid(gate), zero-init)
     use_doc_mask: bool = True    # Strict intra-document causal masking (FlashAttention varlen)
     bos_token_id: int = 32752    # <|bos|> token ID for document boundaries
+    mask_token_id: int = 32755   # <|mask|> token ID for parallel dMTP / masked infilling
     resid_type: str = "standard" # "standard", "attnres", "mhc" (Sinkhorn), or "hyperball" (Beam 2 4-stream L2-pinned)
     attnres_blocks: int = 4      # Number of depth blocks for Block AttnRes (12L / 4 = 3L/block)
     mhc_streams: int = 4         # Number of parallel residual streams for DeepSeek mHC
@@ -77,6 +79,11 @@ class GPTConfig:
     use_x0_skip: bool = False         # Learnable x = lam_r * x + lam_0 * x0 skip from token embeddings
     use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
     mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
+    use_dmtp: bool = False       # Parallel K-slot Masked/Diffusion MTP head (zero extra KV cache, 1-pass K-token draft)
+    dmtp_k: int = 4              # Number of parallel lookahead draft slots (predicts t+2 .. t+1+K)
+    dmtp_weight: float = 0.2     # Loss weight for parallel dMTP head
+    dmtp_detach: bool = True     # Stop-grad h_t into backbone so dMTP never perturbs base pretrain/SFT/GRPO
+    dmtp_mlp_mult: int = 2       # Compact ReLU^2 FFN expansion inside dMTP block (~16M params @ D=1280)
     use_jepa: bool = False       # Hybrid AR + LLM-JEPA latent span predictor (training only)
     jepa_weight: float = 0.2     # Loss weight for JEPA / Diffusion-JEPA objective
     jepa_span: int = 32          # Span length (tokens) for JEPA context -> target latent prediction
@@ -477,6 +484,192 @@ class DiffJEPAPredictor(nn.Module):
         return mse.mean()
 
 
+class ParallelDMTPHead(nn.Module):
+    """
+    Parallel K-slot Masked/Diffusion Multi-Token Prediction (dMTP) drafter:
+      - Zero extra KV cache: K slots attend bidirectionally across the K draft positions (K x K)
+        at each anchor step t, drafting K future tokens in ONE parallel forward pass.
+      - Shares wte & lm_head with the base GPT (~16M params @ D=1280, ~3.5% overhead).
+      - Supports pretrain fused-CE loss, SFT/post-hoc KL distillation, and 1-pass `draft_k()`.
+    """
+
+    def __init__(self, dim: int, n_head: int, k: int = 4, mlp_mult: int = 2):
+        super().__init__()
+        self.dim = dim
+        self.n_head = n_head
+        self.head_dim = dim // n_head
+        self.k = k
+
+        self.anchor_proj = nn.Linear(2 * dim, dim, bias=False)
+        self.slot_emb = nn.Embedding(k, dim)
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.o_proj = nn.Linear(dim, dim, bias=False)
+        hidden = mlp_mult * dim
+        self.fc1 = nn.Linear(dim, hidden, bias=False)
+        self.fc2 = nn.Linear(hidden, dim, bias=False)
+
+    def forward_slots(
+        self,
+        h_anchor: torch.Tensor,
+        emb_next: torch.Tensor,
+        mask_emb: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute K parallel draft hidden states `(..., K, D)` from anchor hidden `h_anchor` `(..., D)`
+        and sampled next-token embedding `emb_next` `(..., D)`.
+        """
+        orig_shape = h_anchor.shape[:-1]
+        D = self.dim
+        K = self.k
+        a = self.anchor_proj(
+            torch.cat((F.rms_norm(h_anchor, (D,)), F.rms_norm(emb_next, (D,))), dim=-1)
+        )  # (..., D)
+        N = a.numel() // D
+        a_flat = a.reshape(N, 1, D)
+
+        # Slot 0 is anchored directly on (h_t, y_t); slots 1..K-1 receive <|mask|> embedding + slot_emb
+        slots = a_flat + self.slot_emb.weight.to(a.dtype).view(1, K, D)
+        if K > 1:
+            mask_vec = mask_emb.to(a.dtype).view(1, 1, D)
+            slot_mask = torch.zeros((1, K, 1), device=a.device, dtype=a.dtype)
+            slot_mask[:, 1:, :] = 1.0
+            slots = slots + slot_mask * mask_vec
+
+        # Bidirectional K x K self-attention across parallel draft slots (coherence across drafted span)
+        h_norm = F.rms_norm(slots, (D,))
+        qkv = self.qkv(h_norm).view(N, K, 3, self.n_head, self.head_dim)
+        q, k_t, v = qkv.unbind(dim=2)
+        q = F.rms_norm(q.transpose(1, 2), (self.head_dim,))
+        k_t = F.rms_norm(k_t.transpose(1, 2), (self.head_dim,))
+        v = v.transpose(1, 2)
+        y = F.scaled_dot_product_attention(q, k_t, v, is_causal=False)
+        y = y.transpose(1, 2).contiguous().view(N, K, D)
+        slots = slots + self.o_proj(y)
+
+        # Compact ReLU^2 FFN + final RMSNorm
+        h2 = F.rms_norm(slots, (D,))
+        slots = slots + self.fc2(F.relu(self.fc1(h2)).square())
+        out = F.rms_norm(slots, (D,))
+        return out.view(*orig_shape, K, D)
+
+    @torch.no_grad()
+    def draft_k(
+        self,
+        h_last: torch.Tensor,
+        tok_last: torch.Tensor,
+        wte: nn.Embedding,
+        lm_head_weight: torch.Tensor,
+        mask_token_id: int,
+        logit_scale: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Single-pass parallel drafting for inference:
+          - `h_last`: `(B, D)` backbone `ln_f` hidden state at current position t
+          - `tok_last`: `(B,)` sampled token y_t (token at t+1)
+        Returns `(draft_tokens (B, K), draft_logits (B, K, V))`.
+        """
+        emb_next = wte(tok_last).to(h_last.dtype)
+        mask_emb = wte.weight[mask_token_id].to(h_last.dtype)
+        slot_h = self.forward_slots(h_last, emb_next, mask_emb)  # (B, K, D)
+        if logit_scale is not None:
+            slot_h = slot_h * logit_scale.to(slot_h.dtype)
+        logits = F.linear(slot_h, lm_head_weight.to(slot_h.dtype))
+        return logits.argmax(dim=-1), logits
+
+    def compute_loss(
+        self,
+        h_backbone: torch.Tensor,
+        targets: torch.Tensor,
+        wte: nn.Embedding,
+        lm_head_weight: torch.Tensor,
+        mask_token_id: int,
+        bos_token_id: int = 32752,
+        use_doc_mask: bool = True,
+        detach_backbone: bool = True,
+        logit_scale: Optional[torch.Tensor] = None,
+        use_fused_ce: bool = True,
+        use_fp8: bool = False,
+        base_logits: Optional[torch.Tensor] = None,
+        kl_alpha: float = 0.0,
+        horizon_decay: float = 0.85,
+    ) -> Optional[torch.Tensor]:
+        """
+        Compute K-horizon parallel dMTP loss over sequence `(B, T)`:
+          - Given `h_t` and `y_t = targets[:, t]`, slot k in `0..K-1` predicts `targets[:, t + 1 + k]`.
+          - Masks out `-100` (SFT prompt tokens) and cross-document `<|bos|>` boundaries.
+          - When `base_logits` and `kl_alpha > 0` are supplied (SFT / post-hoc distillation),
+            blends `(1 - kl_alpha) * CE + kl_alpha * KL(p_base || p_dmtp)`.
+        """
+        B, T, D = h_backbone.shape
+        K = self.k
+        if T <= K + 1:
+            return None
+        T_eff = T - K
+        h_src = h_backbone[:, :T_eff, :].detach() if detach_backbone else h_backbone[:, :T_eff, :]
+        y_anchor = targets[:, :T_eff]
+        valid_anchor = y_anchor != -100
+        if not valid_anchor.any():
+            return None
+
+        emb_next = wte(y_anchor.clamp(min=0)).to(h_src.dtype)
+        mask_emb = wte.weight[mask_token_id].to(h_src.dtype)
+        slot_h = self.forward_slots(h_src, emb_next, mask_emb)  # (B, T_eff, K, D)
+        if logit_scale is not None:
+            slot_h = slot_h * logit_scale.to(slot_h.dtype)
+
+        # Precompute cumulative <|bos|> count to mask predictions crossing document boundaries
+        bos_cum = None
+        if use_doc_mask:
+            bos_cum = targets.eq(bos_token_id).int().cumsum(dim=1)
+
+        total_loss = h_src.new_zeros((), dtype=torch.float32)
+        w_sum = 0.0
+        for k_idx in range(K):
+            shift = k_idx + 1
+            tgt_k = targets[:, shift : shift + T_eff].clone()
+            mask_bad = (~valid_anchor) | (tgt_k == -100)
+            if bos_cum is not None:
+                mask_bad = mask_bad | (bos_cum[:, shift : shift + T_eff] != bos_cum[:, :T_eff])
+            if mask_bad.all():
+                continue
+            tgt_k = tgt_k.masked_fill(mask_bad, -100)
+            hk = slot_h[:, :, k_idx, :]  # (B, T_eff, D)
+
+            if base_logits is not None and kl_alpha > 0.0:
+                # Online KL distillation + ground-truth CE (used in SFT / frozen-base dMTP training)
+                valid_mask = tgt_k != -100
+                hk_v = hk[valid_mask]
+                t_v = tgt_k[valid_mask]
+                draft_logits_v = F.linear(hk_v, lm_head_weight.to(hk_v.dtype)).float()
+                ce_k = F.cross_entropy(draft_logits_v, t_v)
+                with torch.no_grad():
+                    tea_logits_v = base_logits[:, shift : shift + T_eff, :][valid_mask].float()
+                    tea_logp = F.log_softmax(tea_logits_v, dim=-1)
+                    tea_p = tea_logp.exp()
+                stu_logp = F.log_softmax(draft_logits_v, dim=-1)
+                kl_k = F.kl_div(stu_logp, tea_p, reduction="batchmean")
+                loss_k = (1.0 - kl_alpha) * ce_k + kl_alpha * kl_k
+            elif use_fused_ce:
+                loss_k = fused_linear_cross_entropy(
+                    hk,
+                    lm_head_weight,
+                    tgt_k,
+                    reduction="mean",
+                    use_fp8=use_fp8,
+                ).float()
+            else:
+                logits_k = F.linear(hk, lm_head_weight.to(hk.dtype))
+                loss_k = F.cross_entropy(logits_k.float().view(-1, logits_k.size(-1)), tgt_k.view(-1), ignore_index=-100)
+
+            w_k = horizon_decay**k_idx
+            total_loss = total_loss + w_k * loss_k
+            w_sum += w_k
+
+        if w_sum <= 0.0:
+            return None
+        return total_loss / w_sum
+
+
 class BlockAttnResMixer(nn.Module):
     """Depth-wise softmax attention over cached block summaries (V_hist, K_hist) + running partial sum."""
 
@@ -743,6 +936,18 @@ class GPT(nn.Module):
             self.mtp_block = None
             self.mtp_ln = None
 
+        # Optional Parallel K-slot Masked/Diffusion MTP (dMTP) drafter (zero extra KV cache)
+        if cfg.use_dmtp:
+            self.dmtp_head = ParallelDMTPHead(
+                dim=cfg.n_embd,
+                n_head=cfg.n_head,
+                k=cfg.dmtp_k,
+                mlp_mult=cfg.dmtp_mlp_mult,
+            )
+        else:
+            self.dmtp_head = None
+        self._dmtp_enabled = bool(cfg.use_dmtp)
+
         # Optional Hybrid AR + LLM-JEPA / Diffusion-JEPA predictor (training only; 0 eval/inference cost)
         self._jepa_horizons = tuple(int(h) for h in cfg.jepa_horizons.split(",") if h.strip()) if cfg.use_jepa else ()
         self.jepa_horizon_emb = None
@@ -808,6 +1013,10 @@ class GPT(nn.Module):
             nn.init.normal_(self.mtp_block.mlp.c_proj.weight, mean=0.0, std=resid_std)
             if isinstance(self.mtp_block.attn, CausalSelfAttention) and self.mtp_block.attn.c_gate is not None:
                 nn.init.zeros_(self.mtp_block.attn.c_gate.weight)
+
+        if self.dmtp_head is not None:
+            nn.init.normal_(self.dmtp_head.o_proj.weight, mean=0.0, std=resid_std)
+            nn.init.normal_(self.dmtp_head.fc2.weight, mean=0.0, std=resid_std)
 
         if isinstance(self.jepa_pred, DiffJEPAPredictor):
             for blk in self.jepa_pred.blocks:
@@ -1022,6 +1231,24 @@ class GPT(nn.Module):
                     ignore_index=-100,
                 )
             loss = loss + self.cfg.mtp_weight * loss_t2
+
+        # 3b-2. Optional Parallel K-slot dMTP drafter (can activate during mid-train/anneal via _dmtp_enabled)
+        if self.training and self.dmtp_head is not None and self._dmtp_enabled and reduction == "mean" and T > self.cfg.dmtp_k + 1:
+            loss_dmtp = self.dmtp_head.compute_loss(
+                x,
+                targets,
+                wte=self.wte,
+                lm_head_weight=self.lm_head.weight,
+                mask_token_id=self.cfg.mask_token_id,
+                bos_token_id=self.cfg.bos_token_id,
+                use_doc_mask=self.cfg.use_doc_mask,
+                detach_backbone=self.cfg.dmtp_detach,
+                logit_scale=self.logit_scale,
+                use_fused_ce=self.cfg.use_fused_ce,
+                use_fp8=self.cfg.use_fp8 and self.training,
+            )
+            if loss_dmtp is not None:
+                loss = loss + self.cfg.dmtp_weight * loss_dmtp
 
         # 3c. Optional Hybrid AR + LLM-JEPA / InfoNCE-JEPA / Diffusion-JEPA (training only; 0 eval/inference cost)
         if self.training and self.jepa_pred is not None and reduction == "mean" and T >= 2 * self.cfg.jepa_span:

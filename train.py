@@ -64,6 +64,11 @@ class TrainConfig:
     use_x0_skip: bool = False
     use_mtp: bool = False
     mtp_weight: float = 0.3
+    use_dmtp: bool = False
+    dmtp_k: int = 4
+    dmtp_weight: float = 0.2
+    dmtp_detach: bool = True
+    dmtp_start_frac: float = 0.8       # Activate dMTP in final 20% (mid-train/anneal); set 0.0 for immediate tests
     use_jepa: bool = False
     jepa_weight: float = 0.2
     jepa_span: int = 32
@@ -337,6 +342,10 @@ def train(cfg: TrainConfig) -> None:
         use_x0_skip=cfg.use_x0_skip,
         use_mtp=cfg.use_mtp,
         mtp_weight=cfg.mtp_weight,
+        use_dmtp=cfg.use_dmtp,
+        dmtp_k=cfg.dmtp_k,
+        dmtp_weight=cfg.dmtp_weight,
+        dmtp_detach=cfg.dmtp_detach,
         use_jepa=cfg.use_jepa,
         jepa_weight=cfg.jepa_weight,
         jepa_span=cfg.jepa_span,
@@ -375,7 +384,13 @@ def train(cfg: TrainConfig) -> None:
             raise FileNotFoundError(f"No model.safetensors or model.pt found in {cfg.init_from}")
         if model_cfg.tie_weights and "wte.weight" in state and "lm_head.weight" not in state:
             state["lm_head.weight"] = state["wte.weight"]
-        missing, unexpected = raw_model.load_state_dict(state, strict=True)
+        missing, unexpected = raw_model.load_state_dict(state, strict=False)
+        non_dmtp_missing = [k for k in missing if not k.startswith("dmtp_head.")]
+        if non_dmtp_missing or unexpected:
+            raise RuntimeError(
+                f"Strict checkpoint mismatch on --init-from {cfg.init_from}: "
+                f"missing={non_dmtp_missing}, unexpected={unexpected}"
+            )
         if model_cfg.tie_weights:
             raw_model.lm_head.weight = raw_model.wte.weight
         prev_cfg_path = os.path.join(cfg.init_from, "config.json")
@@ -517,6 +532,9 @@ def train(cfg: TrainConfig) -> None:
                     group["weight_decay"] = group["base_wd"] * (1.0 - progress)
             lr = (cfg.muon_lr if cfg.optimizer == "muon" else cfg.lr) * lr_mult
 
+            if model_cfg.use_dmtp:
+                raw_model._dmtp_enabled = progress >= cfg.dmtp_start_frac
+
             if use_cuda:
                 torch.cuda.synchronize()
             t0 = time.perf_counter()
@@ -543,6 +561,9 @@ def train(cfg: TrainConfig) -> None:
                         if isinstance(blk.mlp, MoEMLP):
                             c = blk.mlp.last_counts
                             blk.mlp.expert_bias.add_(torch.sign(c.mean() - c), alpha=cfg.moe_bias_lr).clamp_(-2.0, 2.0)
+
+            if model_cfg.use_dmtp:
+                raw_model._dmtp_enabled = progress >= cfg.dmtp_start_frac
 
             if use_cuda:
                 torch.cuda.synchronize()
@@ -751,6 +772,11 @@ def parse_args() -> TrainConfig:
     p.add_argument("--mhc-streams", type=int, default=4)
     p.add_argument("--mtp", action="store_true")
     p.add_argument("--mtp-weight", type=float, default=0.3)
+    p.add_argument("--dmtp", action="store_true", help="Attach parallel K-slot Masked/Diffusion MTP drafter")
+    p.add_argument("--dmtp-k", type=int, default=4, help="Number of parallel dMTP lookahead slots")
+    p.add_argument("--dmtp-weight", type=float, default=0.2)
+    p.add_argument("--no-dmtp-detach", action="store_true", help="Allow dMTP gradients into backbone (default: detached)")
+    p.add_argument("--dmtp-start-frac", type=float, default=0.8, help="Progress fraction to activate dMTP (0.8 = final 20% anneal)")
     p.add_argument("--jepa", action="store_true")
     p.add_argument("--jepa-weight", type=float, default=0.2)
     p.add_argument("--jepa-span", type=int, default=32)
@@ -835,6 +861,11 @@ def parse_args() -> TrainConfig:
         mhc_streams=a.mhc_streams,
         use_mtp=a.mtp,
         mtp_weight=a.mtp_weight,
+        use_dmtp=a.dmtp,
+        dmtp_k=a.dmtp_k,
+        dmtp_weight=a.dmtp_weight,
+        dmtp_detach=not a.no_dmtp_detach,
+        dmtp_start_frac=a.dmtp_start_frac,
         use_jepa=a.jepa,
         jepa_weight=a.jepa_weight,
         jepa_span=a.jepa_span,
