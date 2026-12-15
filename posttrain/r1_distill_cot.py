@@ -191,7 +191,7 @@ def greedy_generate_from_ckpt(
         res = eng.generate_rollouts(
             p_ids, n_rollouts=1, max_new_tokens=max_new_tokens, temperature=0.0, top_k=1, stop_ids=stop_ids
         )
-        gen_ids = res["token_ids"][0]
+        gen_ids = res["completion_ids"][0]
         out.append((tok.decode(gen_ids), len(gen_ids)))
     del eng
     if torch.cuda.is_available():
