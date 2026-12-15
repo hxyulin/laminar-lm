@@ -128,6 +128,7 @@ class TrainConfig:
     eval_every_s: float = 0.0          # Periodic mid-run BPB eval interval in train seconds (0 = end only)
     run_name: str = "gpt2_v0_baseline"
     out_dir: str = "runs"
+    init_from: str = ""                # Optional checkpoint dir to warm-start / continue pretraining from
     skip_eval: bool = False
     gpu_peak_tflops: float = 0.0       # 0 = auto-detect BF16 TC peak (5090=419, 4090=165.2, H100=989)
     wandb: bool = True
@@ -359,7 +360,36 @@ def train(cfg: TrainConfig) -> None:
         use_fused_ce=cfg.use_fused_ce,
     )
     raw_model = GPT(model_cfg).to(device)
-    if cfg.muon_hyperball or cfg.embed_row_pin:
+    prev_tokens = 0
+    prev_steps = 0
+    if cfg.init_from:
+        ckpt_st = os.path.join(cfg.init_from, "model.safetensors")
+        ckpt_pt = os.path.join(cfg.init_from, "model.pt")
+        if os.path.exists(ckpt_st):
+            from safetensors.torch import load_file
+
+            state = load_file(ckpt_st, device=str(device))
+        elif os.path.exists(ckpt_pt):
+            state = torch.load(ckpt_pt, map_location=device, weights_only=True)
+        else:
+            raise FileNotFoundError(f"No model.safetensors or model.pt found in {cfg.init_from}")
+        if model_cfg.tie_weights and "wte.weight" in state and "lm_head.weight" not in state:
+            state["lm_head.weight"] = state["wte.weight"]
+        missing, unexpected = raw_model.load_state_dict(state, strict=True)
+        if model_cfg.tie_weights:
+            raw_model.lm_head.weight = raw_model.wte.weight
+        prev_cfg_path = os.path.join(cfg.init_from, "config.json")
+        if os.path.exists(prev_cfg_path):
+            with open(prev_cfg_path) as f:
+                prev_meta = json.load(f).get("meta", {})
+                prev_tokens = int(prev_meta.get("total_tokens", 0))
+                prev_steps = int(prev_meta.get("steps", 0))
+        print(
+            f"Init-From   : {cfg.init_from} "
+            f"(prev_steps={prev_steps}, prev_tokens={prev_tokens/1e9:.3f}B, "
+            f"missing={len(missing)}, unexpected={len(unexpected)})"
+        )
+    elif cfg.muon_hyperball or cfg.embed_row_pin:
         init_hyperball_weights(
             raw_model,
             hyperball=cfg.muon_hyperball,
@@ -604,6 +634,9 @@ def train(cfg: TrainConfig) -> None:
         meta = {
             "steps": step,
             "total_tokens": total_tokens,
+            "cumulative_steps": prev_steps + step,
+            "cumulative_tokens": prev_tokens + total_tokens,
+            "init_from": cfg.init_from,
             "train_elapsed_s": round(train_elapsed_s, 2),
             "avg_tok_per_s": round(avg_tok_s, 1),
             "final_train_loss": round(ema_loss or 0.0, 6),
@@ -659,6 +692,7 @@ def parse_args() -> TrainConfig:
     p = argparse.ArgumentParser(description="Vanilla GPT-2 Day-0 Pretraining")
     p.add_argument("--run-name", type=str, default="gpt2_v0_baseline")
     p.add_argument("--out-dir", type=str, default="runs")
+    p.add_argument("--init-from", type=str, default="", help="Optional checkpoint directory to warm-start / continue from")
     p.add_argument("--n-layer", type=int, default=12)
     p.add_argument("--n-head", type=int, default=12)
     p.add_argument("--n-kv-head", type=int, default=4)
@@ -674,6 +708,8 @@ def parse_args() -> TrainConfig:
     p.add_argument("--optimizer", type=str, default="muon", choices=["muon", "adamw"])
     p.add_argument("--lr", type=float, default=6e-4)
     p.add_argument("--min-lr-ratio", type=float, default=0.1)
+    p.add_argument("--warmup-frac", type=float, default=0.05)
+    p.add_argument("--cooldown-frac", type=float, default=0.20)
     p.add_argument("--lr-schedule", type=str, default="wsd", choices=["wsd", "cosine"])
     p.add_argument("--muon-lr", type=float, default=0.02)
     p.add_argument("--muon-wd", type=float, default=0.2)
@@ -746,6 +782,7 @@ def parse_args() -> TrainConfig:
     return TrainConfig(
         run_name=a.run_name,
         out_dir=a.out_dir,
+        init_from=a.init_from,
         n_layer=a.n_layer,
         n_head=a.n_head,
         n_kv_head=a.n_kv_head,
@@ -761,6 +798,8 @@ def parse_args() -> TrainConfig:
         optimizer=a.optimizer,
         lr=a.lr,
         min_lr_ratio=a.min_lr_ratio,
+        warmup_frac=a.warmup_frac,
+        cooldown_frac=a.cooldown_frac,
         lr_schedule=a.lr_schedule,
         muon_lr=a.muon_lr,
         muon_wd=a.muon_wd,
