@@ -31,8 +31,8 @@ from typing import Dict, List, Tuple
 import torch
 import torch.nn.functional as F
 
-from data.loader import MultiDomainTokenLoader
-from data.mix_config import TOKENIZER_DIR
+from data.loader import MixedTokenLoader
+from data.mix_config import STAGE2_WEIGHTS, TOKENIZER_DIR
 from data.tokenizer import MultiDomainTokenizer
 from eval.downstream import load_checkpoint
 from model import GPT, ParallelDMTPHead
@@ -208,11 +208,10 @@ def main():
 
     pretrain_iter = None
     if not sft_seqs:
-        loader = MultiDomainTokenLoader(
-            split="train",
+        loader = MixedTokenLoader(
             batch_size=args.batch_size,
             seq_len=args.seq_len,
-            stage=2,
+            weights=STAGE2_WEIGHTS,
             seed=args.seed,
             device=dev,
         )
@@ -221,8 +220,7 @@ def main():
 
     eval_seqs = _load_eval_sequences(args.data_dir, tok, max_len=512, per_skill=20)
     if not eval_seqs:
-        # Fallback: grab a handful of Stage-2 val sequences
-        val_loader = MultiDomainTokenLoader(split="val", batch_size=8, seq_len=512, stage=2, seed=args.seed, device=torch.device("cpu"))
+        val_loader = MixedTokenLoader(batch_size=8, seq_len=512, weights=STAGE2_WEIGHTS, seed=args.seed + 99, device=torch.device("cpu"))
         vx, _, _ = next(iter(val_loader))
         eval_seqs = {"val_mix": [row.tolist() for row in vx]}
 
