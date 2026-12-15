@@ -67,6 +67,10 @@ class TrainConfig:
     recur_loops: int = 1
     recur_prelude: int = 2
     recur_coda: int = 2
+    ple_path: str = ""
+    ple_layers: str = "all"
+    ple_conv_k: int = 4
+    ple_zero_init: bool = False
     use_mtp: bool = False
     mtp_weight: float = 0.3
     use_dmtp: bool = False
@@ -351,6 +355,10 @@ def train(cfg: TrainConfig) -> None:
         recur_loops=cfg.recur_loops,
         recur_prelude=cfg.recur_prelude,
         recur_coda=cfg.recur_coda,
+        ple_path=cfg.ple_path,
+        ple_layers=cfg.ple_layers,
+        ple_conv_k=cfg.ple_conv_k,
+        ple_zero_init=cfg.ple_zero_init,
         use_mtp=cfg.use_mtp,
         mtp_weight=cfg.mtp_weight,
         use_dmtp=cfg.use_dmtp,
@@ -757,6 +765,10 @@ def parse_args() -> TrainConfig:
     p.add_argument("--recur-loops", type=int, default=1, help="Huginn-style recurrent-depth core loops (e.g. 2)")
     p.add_argument("--recur-prelude", type=int, default=2)
     p.add_argument("--recur-coda", type=int, default=2)
+    p.add_argument("--ple-path", type=str, default="", help="Path to frozen donor PLE table (.pt) for Engram/PLE transfer")
+    p.add_argument("--ple-layers", type=str, default="all", help="'all' or comma-separated layer indices (e.g. '1' or '1,5,9')")
+    p.add_argument("--ple-conv-k", type=int, default=4, help="Causal depthwise conv kernel inside GatedPLELayer (0=off)")
+    p.add_argument("--ple-zero-init", action="store_true", help="Zero-init PLE residual gates for continual pretraining")
     p.add_argument("--embed-lr", type=float, default=0.008)
     p.add_argument("--scalar-lr", type=float, default=0.003)
     p.add_argument("--weight-decay", type=float, default=0.1)
@@ -857,6 +869,10 @@ def parse_args() -> TrainConfig:
         recur_loops=a.recur_loops,
         recur_prelude=a.recur_prelude,
         recur_coda=a.recur_coda,
+        ple_path=a.ple_path,
+        ple_layers=a.ple_layers,
+        ple_conv_k=a.ple_conv_k,
+        ple_zero_init=a.ple_zero_init,
         embed_lr=a.embed_lr,
         scalar_lr=a.scalar_lr,
         weight_decay=a.weight_decay,

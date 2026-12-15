@@ -82,6 +82,11 @@ class GPTConfig:
     recur_loops: int = 1              # Huginn-style Recurrent-Depth loops over middle core blocks (1 = off)
     recur_prelude: int = 2            # Number of non-looped prelude blocks before recurrent core
     recur_coda: int = 2               # Number of non-looped coda blocks after recurrent core
+    ple_path: str = ""                # Path to frozen donor PLE table (.pt) for Engram/PLE transfer
+    ple_dim: int = 0                  # Donor PLE feature dim (auto-detected from ple_path if 0)
+    ple_layers: str = "all"           # "all" or comma-separated layer indices (e.g. "1" or "1,5,9")
+    ple_conv_k: int = 4               # Causal depthwise conv kernel inside GatedPLELayer (0 = off)
+    ple_zero_init: bool = False       # Init alpha_ple=0.0 (ideal for continual pretraining on existing ckpt)
     use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
     mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
     use_dmtp: bool = False       # Parallel K-slot Masked/Diffusion MTP head (zero extra KV cache, 1-pass K-token draft)
@@ -928,6 +933,43 @@ class Block(nn.Module):
         return x
 
 
+class GatedPLELayer(nn.Module):
+    """Engram / Gemma-4 style context-gated injection of a frozen donor PLE vector.
+
+    Given contextualized residual x (B, T, D) and frozen donor PLE e (B, T, D_ple):
+        alpha = sigmoid( dot(RMSNorm(x), RMSNorm(W_K(e))) / sqrt(D) )
+        v     = alpha * W_V(e)
+        v     = v + SiLU(CausalDepthwiseConv1d(RMSNorm(v)))   # optional local n-gram mixing
+        out   = x + alpha_ple * v
+    """
+
+    def __init__(self, ple_dim: int, n_embd: int, conv_k: int = 4, init_alpha: float = 0.1):
+        super().__init__()
+        self.ple_dim = ple_dim
+        self.n_embd = n_embd
+        self.conv_k = conv_k
+        self.w_k = nn.Linear(ple_dim, n_embd, bias=False)
+        self.w_v = nn.Linear(ple_dim, n_embd, bias=False)
+        self.conv1d = (
+            nn.Conv1d(n_embd, n_embd, kernel_size=conv_k, groups=n_embd, bias=False)
+            if conv_k > 1
+            else None
+        )
+        self.alpha_ple = nn.Parameter(torch.tensor(float(init_alpha), dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        e_in = e.to(dtype=x.dtype)
+        k = F.rms_norm(self.w_k(e_in), (self.n_embd,))
+        q = F.rms_norm(x, (self.n_embd,))
+        gate = torch.sigmoid((q * k).sum(dim=-1, keepdim=True) * (self.n_embd ** -0.5))
+        v = gate * self.w_v(e_in)
+        if self.conv1d is not None:
+            v_norm = F.rms_norm(v, (self.n_embd,)).transpose(1, 2)
+            v_pad = F.pad(v_norm, (self.conv_k - 1, 0))
+            v = v + F.silu(self.conv1d(v_pad)).transpose(1, 2)
+        return x + self.alpha_ple.to(dtype=x.dtype) * v
+
+
 class GPT(nn.Module):
     """Vanilla GPT-2 language model."""
 
@@ -958,6 +1000,46 @@ class GPT(nn.Module):
         else:
             self.recur_loop_emb = None
             self.recur_adapter = None
+
+        # Optional Frozen Donor Per-Layer Embedding (PLE / Engram transfer)
+        self._ple_layer_to_slot: dict[int, int] = {}
+        if cfg.ple_path:
+            ple_blob = torch.load(cfg.ple_path, map_location="cpu", weights_only=True)
+            ple_w = ple_blob["weight"]  # [V, L_src, D_ple] or [V, D_ple]
+            if ple_w.ndim == 2:
+                ple_w = ple_w.unsqueeze(1)
+            assert ple_w.shape[0] == cfg.vocab_size, (
+                f"PLE vocab mismatch: table has {ple_w.shape[0]} vs model {cfg.vocab_size}"
+            )
+            l_src, d_ple = int(ple_w.shape[1]), int(ple_w.shape[2])
+            cfg.ple_dim = d_ple
+            if cfg.ple_layers.strip().lower() == "all":
+                active_layers = list(range(cfg.n_layer))
+            else:
+                active_layers = sorted(
+                    {int(x.strip()) for x in cfg.ple_layers.split(",") if x.strip() and 0 <= int(x.strip()) < cfg.n_layer}
+                )
+            if len(active_layers) == 1:
+                src_indices = [min(l_src - 1, max(0, l_src // 4))]
+            else:
+                src_indices = [
+                    int(round(j * (l_src - 1) / max(1, len(active_layers) - 1)))
+                    for j in range(len(active_layers))
+                ]
+            selected = ple_w[:, src_indices, :].to(torch.bfloat16).contiguous()
+            self.register_buffer("ple_table", selected, persistent=False)
+            init_a = 0.0 if cfg.ple_zero_init else (0.25 / math.sqrt(max(1, len(active_layers))))
+            self.ple_adapters = nn.ModuleDict(
+                {
+                    str(li): GatedPLELayer(d_ple, cfg.n_embd, conv_k=cfg.ple_conv_k, init_alpha=init_a)
+                    for li in active_layers
+                }
+            )
+            self._ple_layer_to_slot = {li: slot for slot, li in enumerate(active_layers)}
+        else:
+            self.register_buffer("ple_table", None, persistent=False)
+            self.ple_adapters = None
+
         self.attnres_final = BlockAttnResMixer(cfg.n_embd) if cfg.resid_type == "attnres" else None
         self.ln_f = _make_norm(cfg.n_embd, cfg)
         self.logit_scale = nn.Parameter(torch.tensor(4.0, dtype=torch.float32)) if cfg.use_logit_scale else None
@@ -1059,6 +1141,11 @@ class GPT(nn.Module):
             for blk in self.jepa_pred.blocks:
                 nn.init.zeros_(blk.ada.weight)
                 nn.init.zeros_(blk.ada.bias)
+
+        if self.ple_adapters is not None:
+            for adapter in self.ple_adapters.values():
+                if adapter.conv1d is not None:
+                    nn.init.zeros_(adapter.conv1d.weight)
 
         if self.jepa_ema_blocks is not None:
             k_ema = len(self.jepa_ema_blocks)
@@ -1171,6 +1258,12 @@ class GPT(nn.Module):
         v0: torch.Tensor | None = None
         h_ema_in: torch.Tensor | None = None
         h_jepa_ctx: torch.Tensor | None = None
+        ple_all: torch.Tensor | None = None
+        if self.ple_table is not None and idx is not None:
+            n_slots = self.ple_table.size(1)
+            ple_all = F.embedding(
+                idx, self.ple_table.view(self.cfg.vocab_size, n_slots * self.cfg.ple_dim)
+            ).view(B, T, n_slots, self.cfg.ple_dim)
         if self.cfg.resid_type == "attnres":
             # Block AttnRes: cache normalized keys once per completed depth block
             block_size = max(1, self.cfg.n_layer // max(1, self.cfg.attnres_blocks))
@@ -1241,6 +1334,9 @@ class GPT(nn.Module):
                     x, v0 = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, return_v=True, attn_mask=attn_mask)
                 else:
                     x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, v0=v0, attn_mask=attn_mask)
+                if ple_all is not None and i in self._ple_layer_to_slot:
+                    slot = self._ple_layer_to_slot[i]
+                    x = self.ple_adapters[str(i)](x, ple_all[:, :, slot, :])
                 if i == ctx_tap:
                     h_jepa_ctx = x
 
