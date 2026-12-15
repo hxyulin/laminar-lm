@@ -372,10 +372,10 @@ def main():
 
     os.makedirs(args.out_dir, exist_ok=True)
     save_checkpoint(
-        args.out_dir,
         model,
-        step=args.max_steps,
-        extra_meta={"sft_agent_args": vars(args), "val_history": history},
+        vars(args),
+        args.out_dir,
+        extra_meta={"steps": args.max_steps, "sft_agent_args": vars(args), "val_history": history},
     )
     with open(os.path.join(args.out_dir, "sft_agent_summary.json"), "w") as f:
         json.dump({"args": vars(args), "history": history, "elapsed_s": round(time.time() - t0, 1)}, f, indent=2)

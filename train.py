@@ -198,14 +198,15 @@ def get_wsd_lr_mult(progress: float, cfg: TrainConfig) -> float:
     return 1.0
 
 
-def save_checkpoint(model: GPT, train_cfg: TrainConfig, save_dir: str, extra_meta: dict) -> str:
+def save_checkpoint(model: GPT, train_cfg, save_dir: str, extra_meta: dict) -> str:
     """Atomically save config.json + model weights (safetensors if installed, else .pt)."""
     os.makedirs(save_dir, exist_ok=True)
+    train_blob = train_cfg if isinstance(train_cfg, dict) else asdict(train_cfg)
     with open(os.path.join(save_dir, "config.json"), "w") as f:
         json.dump(
             {
                 "model": model.cfg.to_dict(),
-                "train": asdict(train_cfg),
+                "train": train_blob,
                 "meta": extra_meta,
             },
             f,

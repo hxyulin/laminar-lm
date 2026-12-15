@@ -367,14 +367,14 @@ def main():
         if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
             ckpt_step = os.path.join(args.out_dir, f"step_{step}")
             os.makedirs(ckpt_step, exist_ok=True)
-            save_checkpoint(ckpt_step, policy, step=step, extra_meta={"grpo_step": step})
+            save_checkpoint(policy, vars(args), ckpt_step, extra_meta={"steps": step, "grpo_step": step})
 
     os.makedirs(args.out_dir, exist_ok=True)
     save_checkpoint(
-        args.out_dir,
         policy,
-        step=args.steps,
-        extra_meta={"grpo_args": vars(args)},
+        vars(args),
+        args.out_dir,
+        extra_meta={"steps": args.steps, "grpo_args": vars(args)},
     )
     with open(os.path.join(args.out_dir, "grpo_log.json"), "w") as f:
         json.dump({"args": vars(args), "elapsed_s": round(time.time() - t0, 1), "steps": metrics_log}, f, indent=2)

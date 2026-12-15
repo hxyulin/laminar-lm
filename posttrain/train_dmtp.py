@@ -314,10 +314,10 @@ def main():
 
     os.makedirs(args.out_dir, exist_ok=True)
     save_checkpoint(
-        args.out_dir,
         model,
-        step=step,
-        extra_meta={"dmtp_args": vars(args), "pre_eval": pre_eval, "post_eval": post_eval},
+        vars(args),
+        args.out_dir,
+        extra_meta={"steps": step, "dmtp_args": vars(args), "pre_eval": pre_eval, "post_eval": post_eval},
     )
     with open(os.path.join(args.out_dir, "dmtp_summary.json"), "w") as f:
         json.dump(
