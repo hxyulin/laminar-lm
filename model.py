@@ -90,6 +90,11 @@ class GPTConfig:
     ple_zero_init: bool = False       # Init alpha_ple=0.0 (ideal for continual pretraining on existing ckpt)
     qwen4_ple_dir: str = ""           # Local Qwen4-35B-A3B-NVFP4 dir for RAM-backed 20.5B FP8 n-gram PLE
     qwen4_ple_layer: int = 1          # Student layer index to inject Qwen4 Layer-1 PLE (default: 1)
+    use_mini_engram: bool = False     # Trainable from-scratch GPU-native hashed 2/3-gram Engram table (100% reproducible)
+    engram_rows: int = 262144         # Hash table slots per head (4 heads x 262144 x 64 = 67.1M sparse params)
+    engram_dim: int = 256             # Total concatenated Engram feature dim across all hash heads
+    engram_heads: int = 4             # Number of independent hash heads (half 2-gram, half 3-gram)
+    engram_layer: int = 1             # Layer index to inject trainable Mini-Engram (default: 1)
     use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
     mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
     use_dmtp: bool = False       # Parallel K-slot Masked/Diffusion MTP head (zero extra KV cache, 1-pass K-token draft)
@@ -979,6 +984,98 @@ class GatedPLELayer(nn.Module):
         return x + self.alpha_ple.to(dtype=x.dtype) * v
 
 
+class MiniEngramLayer(nn.Module):
+    """DeepSeek-V4.1 / Qwen4-inspired trainable from-scratch GPU-native hashed n-gram memory.
+
+    100% self-contained & reproducible (zero external donor tables):
+      - Hashes local 2-grams (first H//2 heads) and 3-grams (remaining heads) with distinct
+        64-bit odd multiplicative primes, strictly respecting <|bos|> document boundaries.
+      - Performs ONE fused GPU embedding gather across all H disjoint head tables into
+        (B, T, engram_dim), then injects via context-gated GatedPLELayer + causal depthwise conv.
+    """
+
+    # Distinct 64-bit odd multipliers for up to 8 hash heads (zero power-of-2 aliasing)
+    _M0 = (
+        6364136223846793005,
+        2862933555777941757,
+        3202034522624059733,
+        3935559000370003845,
+        7046029254386353131,
+        11400714819323198485 & 0x7FFFFFFFFFFFFFFF,
+        1442695040888963407,
+        2685821657736338717,
+    )
+    _M1 = (
+        1442695040888963407,
+        3037000493,
+        6364136223846793005,
+        2862933555777941757,
+        3935559000370003845,
+        3202034522624059733,
+        7046029254386353131,
+        1013904223,
+    )
+    _M2 = (
+        2685821657736338717,
+        7046029254386353131,
+        1442695040888963407,
+        6364136223846793005,
+        2862933555777941757,
+        3935559000370003845,
+        3202034522624059733,
+        1664525,
+    )
+
+    def __init__(
+        self,
+        n_embd: int,
+        rows_per_head: int = 262144,
+        engram_dim: int = 256,
+        n_heads: int = 4,
+        conv_k: int = 4,
+        init_alpha: float = 0.15,
+    ):
+        super().__init__()
+        assert engram_dim % n_heads == 0, f"engram_dim ({engram_dim}) must be divisible by engram_heads ({n_heads})"
+        assert 1 <= n_heads <= len(self._M0), f"engram_heads must be in 1..{len(self._M0)}"
+        self.rows_per_head = rows_per_head
+        self.engram_dim = engram_dim
+        self.n_heads = n_heads
+        self.head_dim = engram_dim // n_heads
+        self.n_bigram_heads = max(1, n_heads // 2)
+        # Named `engram_table` so optim.py automatically routes it to AdamW embed_params (excluded from MuonH)
+        self.engram_table = nn.Embedding(rows_per_head * n_heads, self.head_dim)
+        self.adapter = GatedPLELayer(engram_dim, n_embd, conv_k=conv_k, init_alpha=init_alpha)
+
+        m0 = torch.tensor(self._M0[:n_heads], dtype=torch.int64)
+        m1 = torch.tensor(self._M1[:n_heads], dtype=torch.int64)
+        m2 = torch.tensor(self._M2[:n_heads], dtype=torch.int64)
+        # Zero out M2 for bigram heads so all H heads compute in one vectorized op!
+        m2[: self.n_bigram_heads] = 0
+        offsets = torch.arange(n_heads, dtype=torch.int64) * rows_per_head
+        self.register_buffer("m0", m0.view(1, 1, n_heads), persistent=False)
+        self.register_buffer("m1", m1.view(1, 1, n_heads), persistent=False)
+        self.register_buffer("m2", m2.view(1, 1, n_heads), persistent=False)
+        self.register_buffer("head_offsets", offsets.view(1, 1, n_heads), persistent=False)
+
+    def forward(self, x: torch.Tensor, idx: torch.Tensor, bos_token_id: int) -> torch.Tensor:
+        B, T = idx.shape
+        t0 = idx
+        t1 = F.pad(idx[:, :-1], (1, 0), value=bos_token_id) if T > 1 else torch.full_like(t0, bos_token_id)
+        t2 = F.pad(idx[:, :-2], (2, 0), value=bos_token_id) if T > 2 else torch.full_like(t0, bos_token_id)
+        is_bos0 = t0.eq(bos_token_id)
+        is_bos1 = t1.eq(bos_token_id) | is_bos0
+        bos_val = torch.full_like(t0, bos_token_id)
+        t1 = torch.where(is_bos0, bos_val, t1)
+        t2 = torch.where(is_bos1, bos_val, t2)
+
+        # Vectorized multi-head 2-gram + 3-gram hash -> single fused gather (B, T, H, head_dim)
+        h = (t0.unsqueeze(-1) * self.m0) ^ (t1.unsqueeze(-1) * self.m1) ^ (t2.unsqueeze(-1) * self.m2)
+        slots = (h & 0x7FFFFFFFFFFFFFFF) % self.rows_per_head + self.head_offsets
+        e = self.engram_table(slots).reshape(B, T, self.engram_dim)
+        return self.adapter(x, e)
+
+
 class GPT(nn.Module):
     """Vanilla GPT-2 language model."""
 
@@ -1063,6 +1160,22 @@ class GPT(nn.Module):
             self._qwen4_ple = None
             self.qwen4_ple_adapter = None
             self._qwen4_ple_layer = -1
+
+        # Optional Trainable From-Scratch GPU-native Mini-Engram (100% self-contained & reproducible)
+        if cfg.use_mini_engram:
+            init_a = 0.0 if cfg.ple_zero_init else 0.15
+            self.mini_engram = MiniEngramLayer(
+                n_embd=cfg.n_embd,
+                rows_per_head=cfg.engram_rows,
+                engram_dim=cfg.engram_dim,
+                n_heads=cfg.engram_heads,
+                conv_k=cfg.ple_conv_k,
+                init_alpha=init_a,
+            )
+            self._mini_engram_layer = max(0, min(cfg.n_layer - 1, cfg.engram_layer))
+        else:
+            self.mini_engram = None
+            self._mini_engram_layer = -1
 
         self.attnres_final = BlockAttnResMixer(cfg.n_embd) if cfg.resid_type == "attnres" else None
         self.ln_f = _make_norm(cfg.n_embd, cfg)
@@ -1175,6 +1288,8 @@ class GPT(nn.Module):
                     nn.init.zeros_(adapter.conv1d.weight)
         if self.qwen4_ple_adapter is not None and self.qwen4_ple_adapter.conv1d is not None:
             nn.init.zeros_(self.qwen4_ple_adapter.conv1d.weight)
+        if self.mini_engram is not None and self.mini_engram.adapter.conv1d is not None:
+            nn.init.zeros_(self.mini_engram.adapter.conv1d.weight)
 
         if self.jepa_ema_blocks is not None:
             k_ema = len(self.jepa_ema_blocks)
@@ -1220,6 +1335,8 @@ class GPT(nn.Module):
                 total -= self.wpe.weight.numel()
             if self.cfg.tie_weights:
                 total -= self.wte.weight.numel()
+            if self.mini_engram is not None:
+                total -= self.mini_engram.engram_table.weight.numel()
         return total
 
     def active_parameters(self, non_embedding: bool = False) -> int:
@@ -1228,6 +1345,9 @@ class GPT(nn.Module):
         for blk in self.blocks:
             if isinstance(blk.mlp, MoEMLP):
                 inactive += (blk.mlp.n_experts - blk.mlp.top_k) * 2 * blk.mlp.n_embd * blk.mlp.expert_dim
+        if not non_embedding and self.mini_engram is not None:
+            # Sparse O(1) lookup table: only n_heads rows (engram_dim floats) active per token
+            inactive += self.mini_engram.engram_table.weight.numel() - self.mini_engram.engram_dim
         return total - inactive
 
     def forward(
@@ -1371,6 +1491,8 @@ class GPT(nn.Module):
                     x = self.ple_adapters[str(i)](x, ple_all[:, :, slot, :])
                 if qwen4_e is not None and i == self._qwen4_ple_layer:
                     x = self.qwen4_ple_adapter(x, qwen4_e)
+                if self.mini_engram is not None and idx is not None and i == self._mini_engram_layer:
+                    x = self.mini_engram(x, idx, self.cfg.bos_token_id)
                 if i == ctx_tap:
                     h_jepa_ctx = x
 

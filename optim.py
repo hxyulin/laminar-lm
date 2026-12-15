@@ -232,12 +232,33 @@ class MuonAdamW(torch.optim.Optimizer):
         p0 = params[0]
         state = self.state[p0]
         is_3d = p0.dim() == 3
-        mat_shape = p0.shape[-2:]
-        num_mats = (len(params) * p0.shape[0]) if is_3d else len(params)
+        head_split_dim = group.get("head_split_dim", None)
+        head_dim = int(group.get("head_dim", 64))
         device, dtype = p0.device, p0.dtype
 
-        stacked_grads = torch.cat([q.grad for q in params], dim=0) if is_3d else torch.stack([q.grad for q in params])
-        stacked_params = torch.cat(params, dim=0) if is_3d else torch.stack(params)
+        if head_split_dim == 0:
+            # Kimi K3 Per-Head Muon for row-stacked QKV (c_attn): slice into (head_dim, D) per head!
+            n_h_each = p0.shape[0] // head_dim
+            stacked_grads = torch.cat([q.grad.view(n_h_each, head_dim, q.shape[1]) for q in params], dim=0)
+            stacked_params = torch.cat([q.view(n_h_each, head_dim, q.shape[1]) for q in params], dim=0)
+            mat_shape = (head_dim, p0.shape[1])
+            num_mats = len(params) * n_h_each
+        elif head_split_dim == 1:
+            # Kimi K3 Per-Head Muon for col-stacked O-proj (c_proj): slice into (D, head_dim) per head!
+            n_h_each = p0.shape[1] // head_dim
+            stacked_grads = torch.cat(
+                [q.grad.view(q.shape[0], n_h_each, head_dim).transpose(0, 1).contiguous() for q in params], dim=0
+            )
+            stacked_params = torch.cat(
+                [q.view(q.shape[0], n_h_each, head_dim).transpose(0, 1).contiguous() for q in params], dim=0
+            )
+            mat_shape = (p0.shape[0], head_dim)
+            num_mats = len(params) * n_h_each
+        else:
+            mat_shape = p0.shape[-2:]
+            num_mats = (len(params) * p0.shape[0]) if is_3d else len(params)
+            stacked_grads = torch.cat([q.grad for q in params], dim=0) if is_3d else torch.stack([q.grad for q in params])
+            stacked_params = torch.cat(params, dim=0) if is_3d else torch.stack(params)
 
         if "momentum_buffer" not in state:
             state["momentum_buffer"] = torch.zeros(num_mats, *mat_shape, dtype=dtype, device=device)
@@ -245,10 +266,16 @@ class MuonAdamW(torch.optim.Optimizer):
             s_shape = (num_mats, mat_shape[0], 1) if mat_shape[0] >= mat_shape[1] else (num_mats, 1, mat_shape[1])
             state["second_momentum_buffer"] = torch.zeros(s_shape, dtype=dtype, device=device)
         if hyperball and "init_radius" not in state:
-            # Uniform spectral/fan-in Hyperball radius: RMS(W) = scale / sqrt(d_in) <=> ||W||_F = scale * sqrt(d_out)
+            # Uniform spectral/fan-in Hyperball radius: RMS(W) = scale / sqrt(d_in_full)
+            # For row-sliced QKV (head_split_dim=0): d_out_h = head_dim, d_in = full -> R = scale * sqrt(head_dim)
+            # For col-sliced O-proj (head_split_dim=1): d_out = D, d_in_h = D/H, fan-in = full D -> R = scale * sqrt(D / H)
             h_scale = float(group.get("hyperball_scale", 1.0))
             if h_scale > 0.0:
-                target_r = h_scale * (float(mat_shape[0]) ** 0.5)
+                if head_split_dim == 1:
+                    n_h_each = p0.shape[1] // head_dim
+                    target_r = h_scale * (float(mat_shape[0]) / float(n_h_each)) ** 0.5
+                else:
+                    target_r = h_scale * (float(mat_shape[0]) ** 0.5)
                 state["init_radius"] = torch.full((num_mats, 1, 1), target_r, dtype=torch.float32, device=device)
             else:
                 state["init_radius"] = stacked_params.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
@@ -274,7 +301,8 @@ class MuonAdamW(torch.optim.Optimizer):
                 red_dim,
             )
         else:
-            self._muon_lr_t.fill_(group["lr"] * max(1.0, mat_shape[0] / mat_shape[1]) ** 0.5)
+            aspect_m, aspect_n = (p0.shape[0], p0.shape[1]) if head_split_dim is not None else mat_shape
+            self._muon_lr_t.fill_(group["lr"] * max(1.0, aspect_m / aspect_n) ** 0.5)
             self._muon_wd_t.fill_(group["weight_decay"])
             step_fn = _muon_step_fused if self._use_compile else _muon_step_impl
             step_fn(
@@ -289,7 +317,20 @@ class MuonAdamW(torch.optim.Optimizer):
                 group["ns_steps"],
                 red_dim,
             )
-        if is_3d:
+        if head_split_dim == 0:
+            n_h_each = p0.shape[0] // head_dim
+            restored = stacked_params.view(len(params), n_h_each * head_dim, p0.shape[1])
+            torch._foreach_copy_(params, list(restored.unbind(0)))
+        elif head_split_dim == 1:
+            n_h_each = p0.shape[1] // head_dim
+            restored = (
+                stacked_params.view(len(params), n_h_each, p0.shape[0], head_dim)
+                .transpose(1, 2)
+                .contiguous()
+                .view(len(params), p0.shape[0], n_h_each * head_dim)
+            )
+            torch._foreach_copy_(params, list(restored.unbind(0)))
+        elif is_3d:
             torch._foreach_copy_(params, list(stacked_params.split(p0.shape[0], dim=0)))
         else:
             torch._foreach_copy_(params, list(stacked_params.unbind(0)))
@@ -311,8 +352,12 @@ def init_hyperball_weights(
     hyperball_scale: float = 1.0,
     embed_row_pin: bool = False,
     embed_row_radius: float = 1.0,
+    per_head_muon: bool = False,
 ) -> None:
     """Project initial 2D Muon weights onto ||W||_F = scale * sqrt(d_out) and/or embed rows onto r0."""
+    head_dim = 64
+    if hasattr(model, "cfg") and hasattr(model.cfg, "n_embd") and hasattr(model.cfg, "n_head"):
+        head_dim = model.cfg.n_embd // model.cfg.n_head
     seen = set()
     for name, p in model.named_parameters():
         if not p.requires_grad or p.data_ptr() in seen:
@@ -329,15 +374,29 @@ def init_hyperball_weights(
             and "wte" not in name
             and "wpe" not in name
             and "lm_head" not in name
+            and "engram_table" not in name
             and ".c_gate" not in name
             and ".router" not in name
             and ".g_up" not in name
             and ".g_down" not in name
             and ".c_beta" not in name
         ):
-            target_r = hyperball_scale * (float(p.shape[-2]) ** 0.5)
-            cur = p.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
-            p.mul_((target_r / cur).to(p.dtype))
+            if per_head_muon and p.ndim == 2 and ".attn.c_attn.weight" in name and p.shape[0] % head_dim == 0:
+                n_h = p.shape[0] // head_dim
+                w = p.view(n_h, head_dim, p.shape[1])
+                target_r = hyperball_scale * (float(head_dim) ** 0.5)
+                cur = w.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+                w.mul_((target_r / cur).to(p.dtype))
+            elif per_head_muon and p.ndim == 2 and ".attn.c_proj.weight" in name and p.shape[1] % head_dim == 0:
+                n_h = p.shape[1] // head_dim
+                w = p.view(p.shape[0], n_h, head_dim)
+                target_r = hyperball_scale * (float(p.shape[0]) / float(n_h)) ** 0.5
+                cur = w.float().norm(dim=(0, 2), keepdim=True).clamp_min(1e-8)
+                w.mul_((target_r / cur).to(p.dtype))
+            else:
+                target_r = hyperball_scale * (float(p.shape[-2]) ** 0.5)
+                cur = p.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+                p.mul_((target_r / cur).to(p.dtype))
 
 
 def build_muon_adamw(
@@ -352,19 +411,40 @@ def build_muon_adamw(
     hyperball: bool = False,
     hyperball_scale: float = 1.0,
     embed_row_pin: bool = False,
+    per_head_muon: bool = False,
 ) -> MuonAdamW:
-    """Partition model parameters cleanly into shape-batched NorMuon/MuonH vs AdamW groups."""
+    """Partition model parameters cleanly into shape-batched NorMuon/MuonH (optional Per-Head) vs AdamW."""
     muon_params = []
+    qkv_head_params = []
+    oproj_head_params = []
     embed_params = []
     other_params = []
     seen = set()
+
+    head_dim = 64
+    if hasattr(model, "cfg") and hasattr(model.cfg, "n_embd") and hasattr(model.cfg, "n_head"):
+        head_dim = model.cfg.n_embd // model.cfg.n_head
 
     for name, p in model.named_parameters():
         if not p.requires_grad or p.data_ptr() in seen:
             continue
         seen.add(p.data_ptr())
-        if "wte" in name or "wpe" in name or "lm_head" in name:
+        if "wte" in name or "wpe" in name or "lm_head" in name or "engram_table" in name:
             embed_params.append(p)
+        elif (
+            per_head_muon
+            and p.ndim == 2
+            and ".attn.c_attn.weight" in name
+            and p.shape[0] % head_dim == 0
+        ):
+            qkv_head_params.append(p)
+        elif (
+            per_head_muon
+            and p.ndim == 2
+            and ".attn.c_proj.weight" in name
+            and p.shape[1] % head_dim == 0
+        ):
+            oproj_head_params.append(p)
         elif (
             p.ndim in (2, 3)
             and min(p.shape[-2], p.shape[-1]) >= 64
@@ -423,4 +503,25 @@ def build_muon_adamw(
                 hyperball_scale=hyperball_scale,
             )
         )
+    for split_dim, plist in ((0, qkv_head_params), (1, oproj_head_params)):
+        for shape in sorted({p.shape for p in plist}):
+            grp = [p for p in plist if p.shape == shape]
+            eff_wd = 0.0 if hyperball else muon_wd
+            param_groups.append(
+                dict(
+                    kind="muon",
+                    params=grp,
+                    lr=muon_lr,
+                    base_lr=muon_lr,
+                    momentum=muon_momentum,
+                    ns_steps=5,
+                    beta2=0.95,
+                    weight_decay=eff_wd,
+                    base_wd=eff_wd,
+                    hyperball=hyperball,
+                    hyperball_scale=hyperball_scale,
+                    head_split_dim=split_dim,
+                    head_dim=head_dim,
+                )
+            )
     return MuonAdamW(param_groups, use_compile=use_compile)

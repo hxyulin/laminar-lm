@@ -74,6 +74,11 @@ class TrainConfig:
     ple_zero_init: bool = False
     qwen4_ple_dir: str = ""
     qwen4_ple_layer: int = 1
+    use_mini_engram: bool = False
+    engram_rows: int = 262144
+    engram_dim: int = 256
+    engram_heads: int = 4
+    engram_layer: int = 1
     use_mtp: bool = False
     mtp_weight: float = 0.3
     use_dmtp: bool = False
@@ -120,6 +125,7 @@ class TrainConfig:
     muon_momentum: float = 0.95        # Target Muon momentum (warmed 0.85 -> 0.95)
     muon_hyperball: bool = False       # Beam-2 MuonH: pin 2D weights to uniform ||W||_F = scale * sqrt(d_out)
     muon_hyperball_scale: float = 1.0  # Hyperball radius scale c (RMS(W) = c / sqrt(d_in))
+    per_head_muon: bool = False        # Kimi K3 Per-Head Muon: orthogonalize Q/K/V/O attention slices per head
     embed_row_pin: bool = False        # Beam-2: pin embedding/lm_head rows to unit L2 norm (auto enables logit_scale)
     embed_lr: float = 0.008            # AdamW LR for tied wte / lm_head embeddings
     scalar_lr: float = 0.003           # AdamW LR for small gates (c_gate) & 1D params
@@ -169,6 +175,7 @@ def build_optimizer(model: GPT, cfg: TrainConfig, device: torch.device) -> torch
             hyperball=cfg.muon_hyperball,
             hyperball_scale=cfg.muon_hyperball_scale,
             embed_row_pin=cfg.embed_row_pin,
+            per_head_muon=cfg.per_head_muon,
         )
 
     decay_params = []
@@ -366,6 +373,11 @@ def train(cfg: TrainConfig) -> None:
         ple_zero_init=cfg.ple_zero_init,
         qwen4_ple_dir=cfg.qwen4_ple_dir,
         qwen4_ple_layer=cfg.qwen4_ple_layer,
+        use_mini_engram=cfg.use_mini_engram,
+        engram_rows=cfg.engram_rows,
+        engram_dim=cfg.engram_dim,
+        engram_heads=cfg.engram_heads,
+        engram_layer=cfg.engram_layer,
         use_mtp=cfg.use_mtp,
         mtp_weight=cfg.mtp_weight,
         use_dmtp=cfg.use_dmtp,
@@ -438,6 +450,7 @@ def train(cfg: TrainConfig) -> None:
             hyperball_scale=cfg.muon_hyperball_scale,
             embed_row_pin=cfg.embed_row_pin,
             embed_row_radius=1.0,
+            per_head_muon=cfg.per_head_muon,
         )
     total_params = raw_model.num_parameters(non_embedding=False)
     active_params = raw_model.active_parameters(non_embedding=False)
@@ -763,6 +776,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--muon-wd", type=float, default=0.2)
     p.add_argument("--muon-hyperball", action="store_true", help="Beam-2 MuonH Frobenius norm-pinned 2D updates")
     p.add_argument("--muon-hyperball-scale", type=float, default=1.0, help="MuonH radius scale c (RMS=c/sqrt(d_in))")
+    p.add_argument("--per-head-muon", action="store_true", help="Kimi K3 Per-Head Muon on Q/K/V/O attention slices")
     p.add_argument("--embed-row-pin", action="store_true", help="Beam-2 row-norm pinned embeddings/head (+ logit_scale)")
     p.add_argument("--branch-scale", action="store_true", help="Learnable per-sublayer residual branch scalars")
     p.add_argument("--logit-scale", action="store_true", help="Learnable final logit temperature scalar")
@@ -779,6 +793,11 @@ def parse_args() -> TrainConfig:
     p.add_argument("--ple-zero-init", action="store_true", help="Zero-init PLE residual gates for continual pretraining")
     p.add_argument("--qwen4-ple-dir", type=str, default="", help="Local Qwen4-35B-A3B-NVFP4 dir for 20.5B RAM FP8 PLE")
     p.add_argument("--qwen4-ple-layer", type=int, default=1, help="Layer index for Qwen4 PLE injection (default: 1)")
+    p.add_argument("--mini-engram", action="store_true", help="Trainable from-scratch GPU-native hashed 2/3-gram Engram table")
+    p.add_argument("--engram-rows", type=int, default=262144, help="Hash slots per head for Mini-Engram (default: 262144)")
+    p.add_argument("--engram-dim", type=int, default=256, help="Total Mini-Engram feature dim across heads (default: 256)")
+    p.add_argument("--engram-heads", type=int, default=4, help="Number of Mini-Engram hash heads (default: 4)")
+    p.add_argument("--engram-layer", type=int, default=1, help="Layer index for Mini-Engram injection (default: 1)")
     p.add_argument("--embed-lr", type=float, default=0.008)
     p.add_argument("--scalar-lr", type=float, default=0.003)
     p.add_argument("--weight-decay", type=float, default=0.1)
@@ -871,6 +890,7 @@ def parse_args() -> TrainConfig:
         muon_wd=a.muon_wd,
         muon_hyperball=a.muon_hyperball,
         muon_hyperball_scale=a.muon_hyperball_scale,
+        per_head_muon=a.per_head_muon,
         embed_row_pin=a.embed_row_pin,
         use_branch_scale=a.branch_scale,
         use_logit_scale=a.logit_scale,
@@ -887,6 +907,11 @@ def parse_args() -> TrainConfig:
         ple_zero_init=a.ple_zero_init,
         qwen4_ple_dir=a.qwen4_ple_dir,
         qwen4_ple_layer=a.qwen4_ple_layer,
+        use_mini_engram=a.mini_engram,
+        engram_rows=a.engram_rows,
+        engram_dim=a.engram_dim,
+        engram_heads=a.engram_heads,
+        engram_layer=a.engram_layer,
         embed_lr=a.embed_lr,
         scalar_lr=a.scalar_lr,
         weight_decay=a.weight_decay,
