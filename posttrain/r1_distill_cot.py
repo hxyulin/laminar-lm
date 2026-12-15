@@ -296,6 +296,8 @@ def main() -> None:
     model, _ = load_checkpoint(args.ckpt, device=dev)
     seq_len = model.cfg.seq_len
     model.cfg.use_doc_mask = False
+    model.jepa_pred = None
+    model.jepa_horizon_emb = None
     model.cfg.use_jepa = False
 
     # Pre-encode training sequences once
