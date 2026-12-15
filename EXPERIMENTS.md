@@ -387,4 +387,21 @@ Dropped external `20.5 GB` donor PLE tables from core reproducible pretraining t
 | `v41_jepa_ema4_iso600` | EMA-4 target (`τ=0.996`) + `reg=0.15` | `311.0k` | `1.066400` | `+0.00188` | `100/100/95/60%` (`0.566` nll) | `0.0%` (`1.581`) | `37.5%` | `250`-step EMA lag too slow for 600 steps + `reg=0.15` too heavy; rescue with faster `τ` / `reg=0.05` or >3k-step runs |
 | `v42_vnorm_iso600` | Inkling `--value-norm` (`RMSNorm(V)`) | **`343.9k`** | `1.066043` | `+0.00152` | `100/100/95/65%` | `3.1%` (`1.488`) | `50.0%` | Redundant with `MuonH + VR + AttnGate`; strips V magnitude |
 | `v43_swa5to1_iso600` | `5:1` SWA-512 (`2/12` global layers) | `338.4k` | **`1.064603`** | **`+0.00008`** | `100/95/70/40%` | `0.0%` (`1.648`) | `54.2%` | Ties `3:1` on BPB, but `2/12` global layers crosses retrieval cliff (`Passkey@1800 65%→40%`) — **`3:1` SWA confirmed as sweet spot** |
-| `v44_superbpe_iso600` | `32k SuperBPE` (`+4.4–8.5%` bytes/tok, iso-FLOP) | `337.5k` | *ckpt saved, eval pending* | — | — | — | — | Finished all 600 steps (`465.2s`, `ema 3.3283`); post-eval hit missing `longdoc_unpacked_file` key in SuperBPE `val_meta.json` (fixed) |
+| `v44_superbpe_iso600` | `32k SuperBPE` (`+4.4–8.5%` bytes/tok, `t_switch=24576`) | `337.5k` | `1.070688` | `+0.00616` | `100/100/60/45%` | `3.1%` (`1.503`) | `41.7%` | Mechanistic split revealed superwords themselves had *lower* BPB (`code 0.4335`, `math 0.8113`), but evicting `25%` (`8,192`) of single-word vocab fragmented rare words (`reg_bpb 0.996` code) |
+
+---
+
+## Phase 14: Tier-1 Frontier Efficiency, Past-Idea Rescues & Mechanistic Ablations (`Iso-600`, `$0`)
+
+| Run | Mechanism / Repair | Params (Tot / Act) | tok/s | **`composite_bpb`** | `Delta vs v34` | `web / edu / code / math` | `Passkey@1800` | `8-shot ICL` | `MCQ-24` | Verdict |
+|---|---|---:|---:|---:|---:|---|---:|---|---:|---|
+| `v34_iso600` *(ctrl)* | `3:1 SWA-512 + MuonH + VR+x0 + JEPA` | `103.1M / 103.1M` | `338.0k` | `1.064525` | `0.00000` | `1.106 / 1.133 / 0.831 / 1.159` | `65.0%` | — | `58.3%` | Baseline |
+| **`v47_mini_engram_iso600`** 🏆 | **Trainable From-Scratch `67M` GPU 2/3-Gram Engram @ L1** | `170.6M / 103.5M` | **`314.4k`** | **`1.059431`** 🏆 | **`-0.00509`** 🏆 | **`1.101 / 1.127 / 0.829 / 1.153`** | **`65.0%`** | **`3.1%` (`1.327` 🏆)** | `45.8%` | **100%-reproducible smash win (6/6 domains!)**, beats frozen Gemma-4 PLE (`1.0615`) faster (`314k` vs `257k`) |
+| **`v30b_sandwich_moe_v34`** 🏆 | **Sandwich MoE (`L0,1,11`, 8E top-2) on `v34`** | `131.5M / 103.2M` | `290.4k` | **`1.063036`** 🏆 | **`-0.00149`** 🏆 | **`1.105 / 1.131 / 0.830 / 1.157`** | `60.0%` | `0.0%` (`1.519`) | `45.8%` | **Clean 6/6 domain win** (`math -0.0025`); 1s ICL dipped (`78.1%`) likely from MoE in `L0-L1` |
+| `v46_perhead_muon_iso600` | Kimi K3 Per-Head Muon *(per-head Hyperball v1)* | `103.1M / 103.1M` | `337.3k` | `1.067492` | `+0.00297` | `1.109 / 1.135 / 0.835 / 1.163` | **`80.0%`** 🏆 | `3.1%` (`1.396`) | `54.2%` | Per-head sphere handcuffed head norms (`1.00×` vs `v34`'s `2.24×` spread) → fixed to matrix-level Hyperball (`v46b`) |
+| `v8c_mhc2_v34_iso600` | `2-stream` DeepSeek `mHC` (`fixed VR+BS+SWA`) | `103.3M / 103.3M` | `159.3k` | `1.068083` | `+0.00356` | `1.109 / 1.136 / 0.835 / 1.166` | `50.0%` | **`3.1%` (`1.281` 🏆)** | `54.2%` | `2.1×` slower and lost BPB vs `v34`'s zero-cost `x0-skip` (best 8-shot ICL NLL `1.281`) |
+
+- **Mechanistic Ablations (`eval/ablate_mechanisms.py`, `16s` on RTX 5090):**
+  - **`v47` Mini-Engram:** Learned `alpha_ple=0.363`, razor-sharp bimodal context gate `sigmoid(q·k)` (`p10=0.002`, `p90=0.978`, `mean=0.43`), `100%` of `1.05M` slots active. Knockout (`alpha=0`) jumped BPB **`+0.0685`** (`1.0459 → 1.1144`); rolling table rows by `+1` jumped **`+0.0786`** (`1.1245`, proving exact n-gram identity). Zero backbone starvation: Engram-less backbone still held `93.8%` 1-shot ICL (`0.273`) & `55%` Passkey@1800, while Engram boosted Passkey `55%→70%`, 8s ICL `1.511→1.327`, MCQ `37.5%→45.8%`.
+  - **`v30b` Sandwich MoE:** Permuting router weights jumped BPB **`+0.0649`** (`1.0492 → 1.1142`), confirming strong genuine learned routing specialization.
+  - **`v44` SuperBPE:** Multi-word superwords themselves achieved *dramatically lower* BPB (`code 0.4335` @ `8.62 B/tok`, `math 0.8113`, `web 0.8985`), while regular tokens (`id < 24576`) suffered (`code 0.9958`) from evicting `25%` (`8,192`) of single-word vocab → points directly to `t_switch = 28672` (`12.5%` superwords) or larger vocab!

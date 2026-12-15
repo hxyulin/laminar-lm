@@ -31,7 +31,7 @@ import torch.nn.functional as F
 from data.loader import make_domain_val_loader
 from data.mix_config import VAL_DOMAINS
 from data.tokenizer import MultiDomainTokenizer, get_token_bytes
-from eval.downstream import eval_icl_copy, eval_passkey, eval_zero_shot_mcq, load_checkpoint
+from eval.downstream import evaluate_icl_induction, evaluate_mcq, evaluate_passkey, load_checkpoint
 from model import MoEMLP
 
 
@@ -94,22 +94,22 @@ def ablate_engram(ckpt: str, device: torch.device) -> dict:
 
     # B. Normal vs Engram Knockout (alpha=0) vs Corrupted-Hash Knockout
     bpb_normal = _quick_domain_bpb(model, domains, device)
-    pk_norm = eval_passkey(model, tok, device=device, lengths=(1024, 1800), trials=20)
-    icl_norm = eval_icl_copy(model, tok, device=device)
-    mcq_norm = eval_zero_shot_mcq(model, tok, device=device)
+    pk_norm = evaluate_passkey(model, tok, device=device, lengths=(1024, 1800), trials_per_len=20)
+    icl_norm = evaluate_icl_induction(model, tok, device=device)
+    mcq_norm = evaluate_mcq(model, tok, device=device)
 
     model.mini_engram.adapter.alpha_ple.data.zero_()
     bpb_ko = _quick_domain_bpb(model, domains, device)
-    pk_ko = eval_passkey(model, tok, device=device, lengths=(1024, 1800), trials=20)
-    icl_ko = eval_icl_copy(model, tok, device=device)
-    mcq_ko = eval_zero_shot_mcq(model, tok, device=device)
+    pk_ko = evaluate_passkey(model, tok, device=device, lengths=(1024, 1800), trials_per_len=20)
+    icl_ko = evaluate_icl_induction(model, tok, device=device)
+    mcq_ko = evaluate_mcq(model, tok, device=device)
 
-    # Restore alpha, corrupt lookup table indices by +1 offset (tests exact n-gram identity vs norm)
+    # Restore alpha, roll lookup table rows by +1 (tests exact n-gram identity while preserving norm distribution)
     model.mini_engram.adapter.alpha_ple.data.copy_(orig_alpha)
-    orig_off = model.mini_engram.head_offsets.clone()
-    model.mini_engram.head_offsets.add_(1).remainder_(model.mini_engram.engram_table.num_embeddings)
+    orig_w = model.mini_engram.engram_table.weight.data.clone()
+    model.mini_engram.engram_table.weight.data.copy_(torch.roll(orig_w, shifts=1, dims=0))
     bpb_shuf = _quick_domain_bpb(model, domains, device)
-    model.mini_engram.head_offsets.copy_(orig_off)
+    model.mini_engram.engram_table.weight.data.copy_(orig_w)
 
     print(f"  Learned alpha_ple = {orig_alpha.item():.4f}")
     print("  Context gate sigmoid(q.k) by domain:", gate_stats)
