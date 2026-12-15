@@ -230,7 +230,7 @@ def main():
         torch.set_float32_matmul_precision("high")
 
     tok = MultiDomainTokenizer.from_directory(TOKENIZER_DIR)
-    token_bytes = get_token_bytes(TOKENIZER_DIR).to(dev)
+    token_bytes = get_token_bytes(device=dev, tokenizer_dir=TOKENIZER_DIR)
     model, _ = load_checkpoint(args.ckpt, device=dev)
     model.cfg.use_doc_mask = False
     if args.dmtp and model.dmtp_head is None:
