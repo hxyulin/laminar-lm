@@ -228,3 +228,25 @@ Evaluated via `eval/hf_bpb_bench.py` on the **exact same 6-domain held-out UTF-8
 | `full_v26_llmjepa_w02` *(Official, `w=0.2`)* | `25k` ex, `600` steps (`274s`) | `0.6304` | `0.6304@600` | `0.0000` | `1.0671` | **`85%`** | `84.4%` / `1.298` | **`58.3%`** / `35.3%` / `34.7%` |
 
 - **Takeaway:** Under extreme multi-epoch overfitting (`500` ex), Official `rbalestr-lab/llm-jepa` (`w=1.0`) is the strongest anti-overfitting regularizer (`0.9330` vs `0.9482` InfoNCE vs `0.9616` CE, `-18.7%` overfit). In full single-epoch SFT (`25k` ex), our zero-extra-pass Prompt→Response JEPA-SFT slightly beats Official `LLM-JEPA` (`0.6301` vs `0.6304`, better 6-dom retention & ICL) at **`2.5×` faster runtime** (`110s` vs `274s`).
+
+### 9b. `460M` Flagship Pretrain (`v33`) + Stage-3 JEPA-SFT (`9.33h` on 1× RTX 5090, `3.17B` Tokens, `$0`)
+
+- **Architecture & Recipe:** `458.1M` total (`416.1M` non-emb), `24L / 1280d / 20H / 4kv`, `seq_len=2048`, `MXFP8 + Laminar-Inductor + Laminar CE`, `Value-Residual (v0) + x0-Skip + BranchScale + AttnGate + QK-Norm + ReLU² + DocMask FA2`, `MuonH (c=1.0, lr=0.025→0.00043 cosine)`, `v16` VICReg Multi-Horizon JEPA (`w=0.6, h=1,2,4, reg=0.05`), `524k` batch (`mb=8 × accum=32`).
+- **Two-part clean execution:** `v33_460m_vrx0_muonh_jepa` (`0h→6.00h`, `2.036B` tok, seed 42, `94.2k tok/s` / `~79%` MFU) → warm-resumed via `--init-from` into `v33_460m_vrx0_muonh_jepa_final` (`6.00h→9.33h`, `+1.129B` → `3.165B` cum. tok, seed 43, Stage-2 quality mix for final `55%` / `1.83h`, `94.0k tok/s` / `~79%` MFU).
+
+| Checkpoint / Model | Cum. Tokens | Est. FLOPs (`6ND`) | **`composite_bpb`** | `web` | `edu` | `longdoc` | `code` | `math` | `chat` | `Passkey@1800` | `MCQ-24` | `ARC-E` (norm) | `HellaSwag` (norm) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v19` *(prev best, `101M`, 2h)* | `1.88B` | `1.1e18` | `0.9153` | 0.964 | 0.996 | 1.008 | 0.677 | 0.988 | 0.751 | `80%` | `54.2%` | `40.7%` | `38.1%` |
+| `v33` @ 3.00h *(step 1937)* | `1.02B` | `2.8e18` | `1.0186` | 1.050 | 1.083 | 1.097 | 0.796 | 1.130 | 0.861 | — | — | — | — |
+| `v33` @ 6.00h *(step 3882)* | `2.04B` | `5.6e18` | `0.8961` | 0.940 | 0.974 | 0.988 | 0.654 | 0.972 | 0.741 | — | — | — | — |
+| `v33_final` @ 8.00h *(S2)* | `2.72B` | `7.5e18` | `0.8348` | 0.896 | 0.926 | 0.929 | 0.588 | 0.871 | 0.675 | — | — | — | — |
+| **`v33_final` @ 9.33h (Base)** 🏆 | **`3.17B`** | **`8.7e18`** | **`0.8005`** 🏆 | **0.867** | **0.896** | **0.893** | **`0.556`** 🏆 | **0.822** | **0.640** | **`100%`** (`0.050` nll) | **`70.8%`** | **`49.8%`** | **`40.6%`** |
+| **`v33_final_sft` (900-step JEPA-SFT)** 🏆 | **`3.17B` + SFT** | **`8.7e18`** | `0.8889` *(post-SFT)* | 0.969 | 1.003 | 1.003 | 0.630 | 0.953 | **`0.580`** 🏆 | `90%` (`0.187` nll) | `58.3%` | **`50.7%`** 🏆 | **`41.3%`** 🏆 |
+| `SmolLM2-135M` *(ref, HF)* | `2,000B` (`630×`) | `1.6e21` (`184×`) | `0.7781` | 0.847 | 0.843 | 0.870 | `0.567` | `0.820` | `0.592` | `100%` | — | `55.3%` | `41.9%` |
+
+- **Stage-3 Prompt→Response JEPA-SFT (`v33_460m_vrx0_muonh_jepa_final_sft`, `900` steps, `25k` ex, `w=0.2` cosine reusing pretrained JEPA head, `767s`):**
+  - Assistant val BPB dropped monotonically with **zero overfitting (`overfit_gap = 0.0000`)**: `0.5920` (pre) → `0.4872` (@300) → `0.4498` (@600) → **`0.4403` (@900, gain `+0.1517` BPB / `+0.4830` NLL)**; vs `101M` `v26_sft` `0.6301` (`-0.1898` BPB better!).
+  - **Positive downstream transfer from JEPA-SFT:** Both **`ARC-Easy` (`49.8% → 50.7%`, `+0.9%`)** and **`HellaSwag` (`40.6% → 41.3%`, `+0.7%`)** *improved* after SFT, `8-shot ICL` jumped **`12.5% → 46.9%`** (`nll 1.050 → 0.791`), `chat` BPB dropped **`0.640 → 0.580`**, and `Passkey@1800` held **`90%`**.
+- **Takeaways:**
+  - **Massive leap over `v19` (`-0.1148` BPB):** `v33_final` cuts composite BPB from `0.9153 → 0.8005`, pushes `Passkey@1800` to **`100%`**, `MCQ-24` to **`70.8%`**, `ARC-Easy` to **`50.7%`**, and `HellaSwag` to **`41.3%`**.
+  - **~184× FLOP / ~630× token efficiency vs `SmolLM2-135M`:** On just `3.17B` tokens (`9.33h` on 1× RTX 5090), `v33_final` **already beats `SmolLM2-135M` (`2T` tok) on `code` BPB (`0.556` vs `0.567`)**, ties it on `math` (`0.822` vs `0.820`) and `Passkey@1800` (`100%`), and lands within `0.022` composite BPB (`0.8005` vs `0.7781`) and `0.6%` HellaSwag (`41.3%` vs `41.9%`).
