@@ -366,3 +366,8 @@ To separate true architectural gains from unfused kernel overhead, all pretrain 
   - **`composite_bpb` plunged `-0.1417 BPB` total (`1.0311 → 0.8894`)** (`web 0.953`, `edu 1.025`, `code 0.606`, `math 0.969`).
   - **Lifted ALL 6/6 Knowledge Benchmarks simultaneously (`Avg 25.27% → 26.33%`, `+1.06%`):** `SciQ 61.70%` 🏆 (new `v33` record, `ECE 0.172`), `OpenBookQA 28.20%` (`+2.0%`), `MMLU-57 24.37%` (`+1.06%`, `ECE 0.156→0.102`), `TruthfulQA 36.20%` (`+0.61%`), `TriviaQA 5.00%` (`+0.60%`), `GSM8K 4-shot 2.50%` (`5×`!).
   - **Tool Calling improved on 5-axis Agent Eval:** `tool_match 71.3%`, `exact 54.0%`, **`FP 0.0%`**, `MBPP 4.7%` (`94.7%` syntax), `IFEval 42.3% / 31.3%`.
+
+### 12d. DeepSeek-R1 Distilled Self-Checking CoT Cold-Start SFT (`runs/v33_r1_cot`, `450` steps / `3.5m`)
+- Curated **`2,682` genuine DeepSeek-R1 GSM8K traces** (`mean_think=405 tok`, `99.7%` self-check rate, leakage-filtered against `eval_math.jsonl`) + `687` SVAMP traces; evaluated at `max_new_tokens=512` via `1,603 tok/s` `LaminarInferenceEngine` (25s eval!):
+  - **Overall Math (`120`):** `17.50% → 19.17%` (`+1.67%`), **`SVAMP: 25.0% → 30.0%` (`+5.0%`)**, `GSM8K: 10.0% → 8.33%` (pre-RL), `think_valid: 95.0%`, **`self_check_rate: 0.0% → 50.8%`**, `mean_gen_tokens: 56.1 → 230.4` (`4.1×`).
+  - **Genuine "Aha Moment" emerged at `458M`:** On GSM8K's James-sprints problem (`3 × 3 × 60 = 540`), the model first computed `60 × 3 = 180`, wrote `"But wait..."`, caught the missing `× 3`, and self-corrected to **`540`**! Ready for R1 Stage-2 Verifiable DAPO-GRPO (`max_new_tokens=448`) to ground verbose traces and curb prose drift.
