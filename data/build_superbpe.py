@@ -147,7 +147,8 @@ def train_superbpe(
     next_id = t_switch
     sample_superwords: List[str] = []
 
-    for m_idx in range(n_merges):
+    m_idx = 0
+    while len(super_ranks) < target_no_special:
         best_pair = None
         best_cnt = 0
         while heap:
@@ -169,6 +170,8 @@ def train_superbpe(
         if merged_bytes in super_ranks:
             pair_counts[best_pair] = 0
             continue
+
+        m_idx += 1
 
         new_id = next_id
         next_id += 1
