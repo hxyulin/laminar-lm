@@ -35,6 +35,7 @@ from laminar_backend import (
     laminar_varlen_causal_attn,
 )
 from laminar_kernels import (
+    AttnResTape,
     laminar_block_attnres,
     laminar_gated_ple_forward,
     laminar_mhc_mean_rmsnorm,
@@ -43,6 +44,7 @@ from laminar_kernels import (
     laminar_moe_combine,
     laminar_moe_permute,
     laminar_relu2,
+    laminar_scale_add,
 )
 from ops import (
     MXFP8Linear,
@@ -1605,74 +1607,136 @@ class GPT(nn.Module):
                 active_steps = [(i, i, -1, 0, False) for i in range(len(self.blocks))]
                 n_virt = len(self.blocks)
             block_size = max(1, n_virt // max(1, self.cfg.attnres_blocks))
-            use_laminar_ar = (
+            max_slabs = 1 + (n_virt + block_size - 1) // block_size
+            use_laminar_tape = (
                 x.is_cuda
                 and x.dtype == torch.bfloat16
-                and self.cfg.attnres_blocks <= 9
+                and max_slabs <= 10
                 and self.cfg.n_embd <= 1024
                 and (self.cfg.n_embd % 8 == 0)
             )
-            v_hist = x.unsqueeze(0)
-            k_hist: torch.Tensor | None = None if use_laminar_ar else F.rms_norm(x, (self.cfg.n_embd,)).unsqueeze(0)
-            partial: torch.Tensor | None = None
             use_ckpt = bool(self.training and self.cfg.use_grad_checkpoint)
-            for step_pos, (v_idx, p_i, _st_id, it_idx, is_start) in enumerate(active_steps):
-                block = self.blocks[p_i]
-                ar1 = self.v_attnres_1[v_idx] if use_sched else block.attnres_1
-                ar2 = self.v_attnres_2[v_idx] if use_sched else block.attnres_2
-                a_attn = self.v_alpha_attn[v_idx] if (use_sched and self.v_alpha_attn is not None) else block.alpha_attn
-                a_mlp = self.v_alpha_mlp[v_idx] if (use_sched and self.v_alpha_mlp is not None) else block.alpha_mlp
+            if use_laminar_tape:
+                do_fused_rms = self.cfg.norm_type == "rmsnorm"
+                tape = AttnResTape(x, max_slabs=max_slabs)
+                partial: torch.Tensor | None = None
+                for step_pos, (v_idx, p_i, _st_id, it_idx, is_start) in enumerate(active_steps):
+                    block = self.blocks[p_i]
+                    ar1 = self.v_attnres_1[v_idx] if use_sched else block.attnres_1
+                    ar2 = self.v_attnres_2[v_idx] if use_sched else block.attnres_2
+                    a_attn = self.v_alpha_attn[v_idx] if (use_sched and self.v_alpha_attn is not None) else block.alpha_attn
+                    a_mlp = self.v_alpha_mlp[v_idx] if (use_sched and self.v_alpha_mlp is not None) else block.alpha_mlp
+                    iter_e = (
+                        self.v_iter_emb[v_idx]
+                        if (use_sched and is_start and it_idx > 0 and self.v_iter_emb is not None)
+                        else None
+                    )
 
-                h = ar1(v_hist, k_hist, partial)
-                if use_sched and is_start and it_idx > 0 and self.v_iter_emb is not None:
-                    h = h + self.v_iter_emb[v_idx].to(h.dtype)
-                if self.cfg.use_value_residual and step_pos == 0 and block.mixer_kind not in ("D", "K"):
-                    if use_ckpt:
-                        out_attn, v0 = grad_checkpoint(
-                            lambda _h, _c, _s, _cu, _am, _pi, _b=block: _b.attn(
-                                _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, return_v=True, attn_mask=_am, pos_ids=_pi
-                            ),
-                            h, cos, sin, cu_seqlens, attn_mask, pos_ids,
-                            use_reentrant=False,
-                        )
+                    h = tape.mix(partial, ar1.query, iter_emb=iter_e, do_rmsnorm=do_fused_rms)
+                    h_attn_in = h if do_fused_rms else block.ln_1(h)
+                    if self.cfg.use_value_residual and step_pos == 0 and block.mixer_kind not in ("D", "K"):
+                        if use_ckpt:
+                            out_attn, v0 = grad_checkpoint(
+                                lambda _h, _c, _s, _cu, _am, _pi, _b=block: _b.attn(
+                                    _h, cos=_c, sin=_s, cu_seqlens=_cu, return_v=True, attn_mask=_am, pos_ids=_pi
+                                ),
+                                h_attn_in, cos, sin, cu_seqlens, attn_mask, pos_ids,
+                                use_reentrant=False,
+                            )
+                        else:
+                            out_attn, v0 = block.attn(
+                                h_attn_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids
+                            )
                     else:
-                        out_attn, v0 = block.attn(
-                            block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids
-                        )
-                else:
+                        if use_ckpt:
+                            out_attn = grad_checkpoint(
+                                lambda _h, _c, _s, _cu, _v0, _am, _pi, _b=block: _b.attn(
+                                    _h, cos=_c, sin=_s, cu_seqlens=_cu, v0=_v0, attn_mask=_am, pos_ids=_pi
+                                ),
+                                h_attn_in, cos, sin, cu_seqlens, v0, attn_mask, pos_ids,
+                                use_reentrant=False,
+                            )
+                        else:
+                            out_attn = block.attn(
+                                h_attn_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids
+                            )
+                    partial = laminar_scale_add(partial, out_attn, a_attn)
+
+                    h = tape.mix(partial, ar2.query, iter_emb=None, do_rmsnorm=do_fused_rms)
+                    h_mlp_in = h if do_fused_rms else block.ln_2(h)
                     if use_ckpt:
-                        out_attn = grad_checkpoint(
-                            lambda _h, _c, _s, _cu, _v0, _am, _pi, _b=block: _b.attn(
-                                _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, v0=_v0, attn_mask=_am, pos_ids=_pi
-                            ),
-                            h, cos, sin, cu_seqlens, v0, attn_mask, pos_ids,
-                            use_reentrant=False,
-                        )
+                        out_mlp = grad_checkpoint(lambda _h, _b=block: _b.mlp(_h), h_mlp_in, use_reentrant=False)
                     else:
-                        out_attn = block.attn(
-                            block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids
-                        )
-                if a_attn is not None:
-                    out_attn = a_attn.to(out_attn.dtype) * out_attn
-                partial = out_attn if partial is None else (partial + out_attn)
+                        out_mlp = block.mlp(h_mlp_in)
+                    partial = laminar_scale_add(partial, out_mlp, a_mlp)
+                    if self.mini_engram is not None and idx is not None and p_i == self._mini_engram_layer and it_idx == 0:
+                        partial = self.mini_engram(partial, idx, self.cfg.bos_token_id)
 
-                h = ar2(v_hist, k_hist, partial)
-                if use_ckpt:
-                    out_mlp = grad_checkpoint(lambda _h, _b=block: _b.mlp(_b.ln_2(_h)), h, use_reentrant=False)
-                else:
-                    out_mlp = block.mlp(block.ln_2(h))
-                if a_mlp is not None:
-                    out_mlp = a_mlp.to(out_mlp.dtype) * out_mlp
-                partial = partial + out_mlp
-                if self.mini_engram is not None and idx is not None and p_i == self._mini_engram_layer and it_idx == 0:
-                    partial = self.mini_engram(partial, idx, self.cfg.bos_token_id)
+                    if (step_pos + 1) % block_size == 0 or (step_pos + 1) == n_virt:
+                        tape.commit(partial)
+                        partial = None
+                x = tape.mix(None, self.attnres_final.query, iter_emb=None, do_rmsnorm=False)
+            else:
+                v_hist = x.unsqueeze(0)
+                k_hist: torch.Tensor | None = F.rms_norm(x, (self.cfg.n_embd,)).unsqueeze(0)
+                partial = None
+                for step_pos, (v_idx, p_i, _st_id, it_idx, is_start) in enumerate(active_steps):
+                    block = self.blocks[p_i]
+                    ar1 = self.v_attnres_1[v_idx] if use_sched else block.attnres_1
+                    ar2 = self.v_attnres_2[v_idx] if use_sched else block.attnres_2
+                    a_attn = self.v_alpha_attn[v_idx] if (use_sched and self.v_alpha_attn is not None) else block.alpha_attn
+                    a_mlp = self.v_alpha_mlp[v_idx] if (use_sched and self.v_alpha_mlp is not None) else block.alpha_mlp
 
-                if (step_pos + 1) % block_size == 0 or (step_pos + 1) == n_virt:
-                    v_hist = torch.cat((v_hist, partial.unsqueeze(0)), dim=0)
-                    if k_hist is not None:
-                        k_hist = torch.cat((k_hist, F.rms_norm(partial, (self.cfg.n_embd,)).unsqueeze(0)), dim=0)
-                    partial = None
-            x = self.attnres_final(v_hist, k_hist, None)
+                    h = ar1(v_hist, k_hist, partial)
+                    if use_sched and is_start and it_idx > 0 and self.v_iter_emb is not None:
+                        h = h + self.v_iter_emb[v_idx].to(h.dtype)
+                    if self.cfg.use_value_residual and step_pos == 0 and block.mixer_kind not in ("D", "K"):
+                        if use_ckpt:
+                            out_attn, v0 = grad_checkpoint(
+                                lambda _h, _c, _s, _cu, _am, _pi, _b=block: _b.attn(
+                                    _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, return_v=True, attn_mask=_am, pos_ids=_pi
+                                ),
+                                h, cos, sin, cu_seqlens, attn_mask, pos_ids,
+                                use_reentrant=False,
+                            )
+                        else:
+                            out_attn, v0 = block.attn(
+                                block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids
+                            )
+                    else:
+                        if use_ckpt:
+                            out_attn = grad_checkpoint(
+                                lambda _h, _c, _s, _cu, _v0, _am, _pi, _b=block: _b.attn(
+                                    _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, v0=_v0, attn_mask=_am, pos_ids=_pi
+                                ),
+                                h, cos, sin, cu_seqlens, v0, attn_mask, pos_ids,
+                                use_reentrant=False,
+                            )
+                        else:
+                            out_attn = block.attn(
+                                block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids
+                            )
+                    if a_attn is not None:
+                        out_attn = a_attn.to(out_attn.dtype) * out_attn
+                    partial = out_attn if partial is None else (partial + out_attn)
+
+                    h = ar2(v_hist, k_hist, partial)
+                    if use_ckpt:
+                        out_mlp = grad_checkpoint(lambda _h, _b=block: _b.mlp(_b.ln_2(_h)), h, use_reentrant=False)
+                    else:
+                        out_mlp = block.mlp(block.ln_2(h))
+                    if a_mlp is not None:
+                        out_mlp = a_mlp.to(out_mlp.dtype) * out_mlp
+                    partial = partial + out_mlp
+                    if self.mini_engram is not None and idx is not None and p_i == self._mini_engram_layer and it_idx == 0:
+                        partial = self.mini_engram(partial, idx, self.cfg.bos_token_id)
+
+                    if (step_pos + 1) % block_size == 0 or (step_pos + 1) == n_virt:
+                        v_hist = torch.cat((v_hist, partial.unsqueeze(0)), dim=0)
+                        if k_hist is not None:
+                            k_hist = torch.cat((k_hist, F.rms_norm(partial, (self.cfg.n_embd,)).unsqueeze(0)), dim=0)
+                        partial = None
+                x = self.attnres_final(v_hist, k_hist, None)
         elif self.cfg.resid_type == "mhc":
             # DeepSeek mHC: expand into n parallel streams, collapse by mean before ln_f
             x_streams = x.unsqueeze(-2).expand(-1, -1, self.cfg.mhc_streams, -1).contiguous()

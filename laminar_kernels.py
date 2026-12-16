@@ -2669,3 +2669,929 @@ def laminar_gated_ple_forward(
         v_pad = F.pad(v_norm, (conv_k - 1, 0))
         v = v + F.silu(F.conv1d(v_pad, conv_weight.to(v.dtype), groups=D)).transpose(1, 2)
     return x + alpha_ple.to(dtype=x.dtype) * v
+
+
+# ======================================================================
+# 5. ZERO-CAT BLOCK ATTNRES TAPE (+ FUSED ITER_EMB + RMSNORM + INPLACE DV)
+#    & FUSED SCALED RESIDUAL ADD (partial + alpha * out)
+# ======================================================================
+
+_BLOCK_ATTNRES_TAPE_CUDA = r"""
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+static __device__ __forceinline__ float warp_reduce_sum_t(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffff, v, off);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ void unpack_bf16x8_t(uint4 raw, float out[8]) {
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&raw);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = __bfloat1622float2(p[i]);
+        out[2 * i]     = f.x;
+        out[2 * i + 1] = f.y;
+    }
+}
+
+static __device__ __forceinline__ uint4 pack_bf16x8_t(const float in[8]) {
+    uint4 raw;
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&raw);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        p[i] = __float22bfloat162_rn(make_float2(in[2 * i], in[2 * i + 1]));
+    }
+    return raw;
+}
+
+// ----------------------------------------------------------------------
+// Forward: 1-pass register-resident Block AttnRes + optional iter_emb + optional RMSNorm
+// Reads v_buf[0..S-1] + optional partial ONCE into registers, computes weighted mix,
+// optionally adds iter_emb[D], optionally applies parameterless RMSNorm in-register.
+// ----------------------------------------------------------------------
+extern "C" __global__ void laminar_block_attnres_rmsnorm_fwd_bf16(
+    const __nv_bfloat16* __restrict__ v_buf,      // [S_max, N, D]
+    const __nv_bfloat16* __restrict__ partial,    // [N, D] or nullptr
+    const __nv_bfloat16* __restrict__ query,      // [D]
+    const __nv_bfloat16* __restrict__ iter_emb,   // [D] or nullptr
+    __nv_bfloat16* __restrict__ out,              // [N, D]
+    float* __restrict__ w_out,                    // [S_tot, N]
+    float* __restrict__ inv_rms_out,              // [S_tot, N]
+    float* __restrict__ dot_vq_out,               // [S_tot, N]
+    float* __restrict__ inv_rms_h_out,            // [N] or nullptr
+    int S,
+    int has_partial,
+    int has_iter_emb,
+    int do_rmsnorm,
+    int N,
+    int D
+) {
+    const int n = blockIdx.x;
+    if (n >= N) return;
+    const int tid = threadIdx.x;        // 0..127
+    const int lane = tid & 31;
+    const int warp = tid >> 5;          // 0..3
+    const int S_tot = S + has_partial;
+    const int col = tid * 8;
+    const bool valid = (col < D);
+    const float inv_D = 1.0f / (float)D;
+
+    float qf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (valid) {
+        unpack_bf16x8_t(*reinterpret_cast<const uint4*>(query + col), qf);
+    }
+
+    __shared__ float smem_sq[4][12];
+    __shared__ float smem_dot[4][12];
+    __shared__ float smem_w[12];
+    __shared__ float smem_hsq[4];
+    __shared__ float smem_ir_h;
+
+    uint4 v_reg[10];
+    const size_t stride_s = (size_t)N * (size_t)D;
+    const size_t tok_off  = (size_t)n * (size_t)D;
+
+    for (int s = 0; s < S_tot; ++s) {
+        const __nv_bfloat16* src = (s < S) ? (v_buf + (size_t)s * stride_s + tok_off) : (partial + tok_off);
+        uint4 vr = make_uint4(0, 0, 0, 0);
+        float vf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (valid) {
+            vr = *reinterpret_cast<const uint4*>(src + col);
+            unpack_bf16x8_t(vr, vf);
+        }
+        v_reg[s] = vr;
+
+        float l_sq = 0.0f;
+        float l_dot = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            l_sq  += vf[j] * vf[j];
+            l_dot += vf[j] * qf[j];
+        }
+        l_sq  = warp_reduce_sum_t(l_sq);
+        l_dot = warp_reduce_sum_t(l_dot);
+        if (lane == 0) {
+            smem_sq[warp][s]  = l_sq;
+            smem_dot[warp][s] = l_dot;
+        }
+    }
+
+    __syncthreads();
+
+    if (tid == 0) {
+        float logits[10];
+        float max_l = -1e30f;
+        for (int s = 0; s < S_tot; ++s) {
+            float sq = smem_sq[0][s] + smem_sq[1][s] + smem_sq[2][s] + smem_sq[3][s];
+            float dt = smem_dot[0][s] + smem_dot[1][s] + smem_dot[2][s] + smem_dot[3][s];
+            float ir = rsqrtf(sq * inv_D + 1e-6f);
+            float lg = ir * dt;
+            inv_rms_out[(size_t)s * N + n] = ir;
+            dot_vq_out[(size_t)s * N + n]  = dt;
+            logits[s] = lg;
+            if (lg > max_l) max_l = lg;
+        }
+        float sum_e = 0.0f;
+        for (int s = 0; s < S_tot; ++s) {
+            float e = __expf(logits[s] - max_l);
+            logits[s] = e;
+            sum_e += e;
+        }
+        float inv_e = 1.0f / sum_e;
+        for (int s = 0; s < S_tot; ++s) {
+            float ws = logits[s] * inv_e;
+            smem_w[s] = ws;
+            w_out[(size_t)s * N + n] = ws;
+        }
+    }
+
+    __syncthreads();
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (valid) {
+        for (int s = 0; s < S_tot; ++s) {
+            float ws = smem_w[s];
+            float vf[8];
+            unpack_bf16x8_t(v_reg[s], vf);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[j] = fmaf(ws, vf[j], acc[j]);
+            }
+        }
+        if (has_iter_emb) {
+            float ef[8];
+            unpack_bf16x8_t(*reinterpret_cast<const uint4*>(iter_emb + col), ef);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[j] += ef[j];
+            }
+        }
+    }
+
+    if (do_rmsnorm) {
+        float l_hsq = 0.0f;
+        if (valid) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                l_hsq += acc[j] * acc[j];
+            }
+        }
+        l_hsq = warp_reduce_sum_t(l_hsq);
+        if (lane == 0) smem_hsq[warp] = l_hsq;
+        __syncthreads();
+        if (tid == 0) {
+            float tot_hsq = smem_hsq[0] + smem_hsq[1] + smem_hsq[2] + smem_hsq[3];
+            float ir_h = rsqrtf(tot_hsq * inv_D + 1e-6f);
+            smem_ir_h = ir_h;
+            inv_rms_h_out[n] = ir_h;
+        }
+        __syncthreads();
+        if (valid) {
+            float ir_h = smem_ir_h;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[j] *= ir_h;
+            }
+        }
+    }
+
+    if (valid) {
+        *reinterpret_cast<uint4*>(out + tok_off + col) = pack_bf16x8_t(acc);
+    }
+}
+
+// ----------------------------------------------------------------------
+// Backward: Templated persistent CTA kernel (0 local spills!) fusing
+// RMSNorm bwd + optional iter_emb bwd + Block AttnRes bwd + IN-PLACE dv_buf.
+// ----------------------------------------------------------------------
+template <bool DO_RMS, bool HAS_ITER, bool ACCUM_DV>
+static __device__ __forceinline__ void laminar_block_attnres_rmsnorm_bwd_impl(
+    const __nv_bfloat16* __restrict__ grad_out,    // [N, D]
+    const __nv_bfloat16* __restrict__ v_buf,       // [S_max, N, D]
+    const __nv_bfloat16* __restrict__ partial,     // [N, D] or nullptr
+    const __nv_bfloat16* __restrict__ query,       // [D]
+    const __nv_bfloat16* __restrict__ iter_emb,    // [D] or nullptr
+    const float* __restrict__ w_saved,             // [S_tot, N]
+    const float* __restrict__ inv_rms_saved,       // [S_tot, N]
+    const float* __restrict__ dot_vq_saved,        // [S_tot, N]
+    const float* __restrict__ inv_rms_h_saved,     // [N] or nullptr
+    __nv_bfloat16* __restrict__ dv_buf,            // [S_max, N, D]
+    __nv_bfloat16* __restrict__ dpartial,          // [N, D] or nullptr
+    float* __restrict__ dq_fp32,                   // [D] zero-initialized
+    float* __restrict__ diter_fp32,                // [D] zero-initialized or nullptr
+    int S,
+    int has_partial,
+    int N,
+    int D
+) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int S_tot = S + has_partial;
+    const int col = tid * 8;
+    const bool valid = (col < D);
+    const float inv_D = 1.0f / (float)D;
+    const size_t stride_s = (size_t)N * (size_t)D;
+
+    float qf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (valid) {
+        unpack_bf16x8_t(*reinterpret_cast<const uint4*>(query + col), qf);
+    }
+    float dq_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float diter_acc[8];
+    if constexpr (HAS_ITER) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) diter_acc[j] = 0.0f;
+    }
+
+    __shared__ float smem_dw[4][12];
+    __shared__ float smem_w[12];
+    __shared__ float smem_dlogit[12];
+    __shared__ float smem_ir[12];
+    __shared__ float smem_u[12];
+    __shared__ float smem_dot_gy[4];
+    __shared__ float smem_c_rms;
+    __shared__ float smem_ir_h;
+
+    for (int n = blockIdx.x; n < N; n += gridDim.x) {
+        const size_t tok_off = (size_t)n * (size_t)D;
+
+        if (tid < S_tot) {
+            smem_w[tid]  = w_saved[(size_t)tid * N + n];
+            smem_ir[tid] = inv_rms_saved[(size_t)tid * N + n];
+            smem_u[tid]  = dot_vq_saved[(size_t)tid * N + n];
+        }
+        if constexpr (DO_RMS) {
+            if (tid == 0) smem_ir_h = inv_rms_h_saved[n];
+        }
+        __syncthreads();
+
+        float gof[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (valid) {
+            unpack_bf16x8_t(*reinterpret_cast<const uint4*>(grad_out + tok_off + col), gof);
+        }
+
+        uint4 v_reg[10];
+        if constexpr (DO_RMS) {
+            float hf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (int s = 0; s < S_tot; ++s) {
+                const __nv_bfloat16* src = (s < S) ? (v_buf + (size_t)s * stride_s + tok_off) : (partial + tok_off);
+                uint4 vr = make_uint4(0, 0, 0, 0);
+                if (valid) {
+                    vr = *reinterpret_cast<const uint4*>(src + col);
+                    float vf[8];
+                    unpack_bf16x8_t(vr, vf);
+                    float ws = smem_w[s];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        hf[j] = fmaf(ws, vf[j], hf[j]);
+                    }
+                }
+                v_reg[s] = vr;
+            }
+            if constexpr (HAS_ITER) {
+                if (valid) {
+                    float ef[8];
+                    unpack_bf16x8_t(*reinterpret_cast<const uint4*>(iter_emb + col), ef);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) hf[j] += ef[j];
+                }
+            }
+            float l_dot = 0.0f;
+            if (valid) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) l_dot += gof[j] * hf[j];
+            }
+            l_dot = warp_reduce_sum_t(l_dot);
+            if (lane == 0) smem_dot_gy[warp] = l_dot;
+            __syncthreads();
+            if (tid == 0) {
+                float tot = smem_dot_gy[0] + smem_dot_gy[1] + smem_dot_gy[2] + smem_dot_gy[3];
+                float ir_h = smem_ir_h;
+                smem_c_rms = ir_h * ir_h * ir_h * tot * inv_D;
+            }
+            __syncthreads();
+            if (valid) {
+                float ir_h = smem_ir_h;
+                float c_rms = smem_c_rms;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    gof[j] = fmaf(ir_h, gof[j], -c_rms * hf[j]);
+                }
+            }
+            for (int s = 0; s < S_tot; ++s) {
+                float l_dw = 0.0f;
+                if (valid) {
+                    float vf[8];
+                    unpack_bf16x8_t(v_reg[s], vf);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) l_dw += gof[j] * vf[j];
+                }
+                l_dw = warp_reduce_sum_t(l_dw);
+                if (lane == 0) smem_dw[warp][s] = l_dw;
+            }
+        } else {
+            for (int s = 0; s < S_tot; ++s) {
+                const __nv_bfloat16* src = (s < S) ? (v_buf + (size_t)s * stride_s + tok_off) : (partial + tok_off);
+                uint4 vr = make_uint4(0, 0, 0, 0);
+                float vf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (valid) {
+                    vr = *reinterpret_cast<const uint4*>(src + col);
+                    unpack_bf16x8_t(vr, vf);
+                }
+                v_reg[s] = vr;
+                float l_dw = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) l_dw += gof[j] * vf[j];
+                l_dw = warp_reduce_sum_t(l_dw);
+                if (lane == 0) smem_dw[warp][s] = l_dw;
+            }
+        }
+
+        if constexpr (HAS_ITER) {
+            if (valid) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) diter_acc[j] += gof[j];
+            }
+        }
+
+        __syncthreads();
+
+        if (tid == 0) {
+            float dw[10];
+            float dot_w_dw = 0.0f;
+            for (int s = 0; s < S_tot; ++s) {
+                float dws = smem_dw[0][s] + smem_dw[1][s] + smem_dw[2][s] + smem_dw[3][s];
+                dw[s] = dws;
+                dot_w_dw += smem_w[s] * dws;
+            }
+            for (int s = 0; s < S_tot; ++s) {
+                smem_dlogit[s] = smem_w[s] * (dw[s] - dot_w_dw);
+            }
+        }
+
+        __syncthreads();
+
+        if (valid) {
+            for (int s = 0; s < S_tot; ++s) {
+                float ws = smem_w[s];
+                float dl = smem_dlogit[s];
+                float ir = smem_ir[s];
+                float u  = smem_u[s];
+                float dl_ir = dl * ir;
+                float coeff_v = -(dl_ir * u * ir * ir * inv_D);
+
+                float vf[8];
+                unpack_bf16x8_t(v_reg[s], vf);
+                float dvf[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    dq_acc[j] = fmaf(dl_ir, vf[j], dq_acc[j]);
+                    dvf[j] = fmaf(ws, gof[j], fmaf(dl_ir, qf[j], coeff_v * vf[j]));
+                }
+                if (s < S) {
+                    __nv_bfloat16* dst = dv_buf + (size_t)s * stride_s + tok_off + col;
+                    if constexpr (ACCUM_DV) {
+                        float prev[8];
+                        unpack_bf16x8_t(*reinterpret_cast<const uint4*>(dst), prev);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) dvf[j] += prev[j];
+                    }
+                    *reinterpret_cast<uint4*>(dst) = pack_bf16x8_t(dvf);
+                } else {
+                    *reinterpret_cast<uint4*>(dpartial + tok_off + col) = pack_bf16x8_t(dvf);
+                }
+            }
+        }
+
+        __syncthreads();
+    }
+
+    if (valid) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) atomicAdd(dq_fp32 + col + j, dq_acc[j]);
+        if constexpr (HAS_ITER) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) atomicAdd(diter_fp32 + col + j, diter_acc[j]);
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void laminar_block_attnres_rmsnorm_bwd_fast_bf16(
+    const __nv_bfloat16* __restrict__ grad_out,
+    const __nv_bfloat16* __restrict__ v_buf,
+    const __nv_bfloat16* __restrict__ partial,
+    const __nv_bfloat16* __restrict__ query,
+    const __nv_bfloat16* __restrict__ iter_emb,
+    const float* __restrict__ w_saved,
+    const float* __restrict__ inv_rms_saved,
+    const float* __restrict__ dot_vq_saved,
+    const float* __restrict__ inv_rms_h_saved,
+    __nv_bfloat16* __restrict__ dv_buf,
+    __nv_bfloat16* __restrict__ dpartial,
+    float* __restrict__ dq_fp32,
+    float* __restrict__ diter_fp32,
+    int S,
+    int has_partial,
+    int N,
+    int D
+) {
+    laminar_block_attnres_rmsnorm_bwd_impl<true, false, true>(
+        grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved,
+        inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D
+    );
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void laminar_block_attnres_rmsnorm_bwd_gen_bf16(
+    const __nv_bfloat16* __restrict__ grad_out,
+    const __nv_bfloat16* __restrict__ v_buf,
+    const __nv_bfloat16* __restrict__ partial,
+    const __nv_bfloat16* __restrict__ query,
+    const __nv_bfloat16* __restrict__ iter_emb,
+    const float* __restrict__ w_saved,
+    const float* __restrict__ inv_rms_saved,
+    const float* __restrict__ dot_vq_saved,
+    const float* __restrict__ inv_rms_h_saved,
+    __nv_bfloat16* __restrict__ dv_buf,
+    __nv_bfloat16* __restrict__ dpartial,
+    float* __restrict__ dq_fp32,
+    float* __restrict__ diter_fp32,
+    int S,
+    int has_partial,
+    int has_iter_emb,
+    int do_rmsnorm,
+    int accum_dv,
+    int N,
+    int D
+) {
+    if (do_rmsnorm) {
+        if (has_iter_emb) {
+            if (accum_dv) laminar_block_attnres_rmsnorm_bwd_impl<true, true, true>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
+            else          laminar_block_attnres_rmsnorm_bwd_impl<true, true, false>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
+        } else {
+            laminar_block_attnres_rmsnorm_bwd_impl<true, false, false>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
+        }
+    } else {
+        if (accum_dv) laminar_block_attnres_rmsnorm_bwd_impl<false, false, true>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
+        else          laminar_block_attnres_rmsnorm_bwd_impl<false, false, false>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
+    }
+}
+
+// ----------------------------------------------------------------------
+// Fused scaled residual add: out = (has_partial ? partial : 0) + alpha * y
+// ----------------------------------------------------------------------
+extern "C" __global__ void laminar_scale_add_fwd_bf16(
+    const __nv_bfloat16* __restrict__ partial,    // [numel] or nullptr
+    const __nv_bfloat16* __restrict__ y,          // [numel]
+    const float* __restrict__ alpha_ptr,          // [1] FP32
+    __nv_bfloat16* __restrict__ out,              // [numel]
+    int has_partial,
+    int n_vec8
+) {
+    const float a = alpha_ptr[0];
+    const int idx0 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = idx0; i < n_vec8; i += stride) {
+        float yf[8];
+        unpack_bf16x8_t(reinterpret_cast<const uint4*>(y)[i], yf);
+        if (has_partial) {
+            float pf[8];
+            unpack_bf16x8_t(reinterpret_cast<const uint4*>(partial)[i], pf);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                pf[j] = fmaf(a, yf[j], pf[j]);
+            }
+            reinterpret_cast<uint4*>(out)[i] = pack_bf16x8_t(pf);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                yf[j] *= a;
+            }
+            reinterpret_cast<uint4*>(out)[i] = pack_bf16x8_t(yf);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Fused scaled residual add backward:
+//   dy = alpha * grad_out
+//   d_alpha = sum(grad_out * y)   (persistent CTA -> 1 atomicAdd per CTA!)
+//   (d_partial = grad_out passthrough in Python, zero HBM traffic!)
+// ----------------------------------------------------------------------
+extern "C" __global__ void laminar_scale_add_bwd_bf16(
+    const __nv_bfloat16* __restrict__ grad_out,   // [numel]
+    const __nv_bfloat16* __restrict__ y,          // [numel]
+    const float* __restrict__ alpha_ptr,          // [1] FP32
+    __nv_bfloat16* __restrict__ dy,               // [numel]
+    float* __restrict__ dalpha_fp32,              // [1] zero-initialized FP32
+    int n_vec8
+) {
+    const float a = alpha_ptr[0];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int idx0 = blockIdx.x * blockDim.x + tid;
+    const int stride = gridDim.x * blockDim.x;
+
+    float local_da = 0.0f;
+    for (int i = idx0; i < n_vec8; i += stride) {
+        float gof[8];
+        float yf[8];
+        unpack_bf16x8_t(reinterpret_cast<const uint4*>(grad_out)[i], gof);
+        unpack_bf16x8_t(reinterpret_cast<const uint4*>(y)[i], yf);
+        float dyf[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            local_da = fmaf(gof[j], yf[j], local_da);
+            dyf[j] = a * gof[j];
+        }
+        reinterpret_cast<uint4*>(dy)[i] = pack_bf16x8_t(dyf);
+    }
+
+    local_da = warp_reduce_sum_t(local_da);
+    __shared__ float smem_da[8];
+    if (lane == 0) smem_da[warp] = local_da;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        const int n_warps = blockDim.x >> 5;
+        for (int w = 0; w < n_warps; ++w) tot += smem_da[w];
+        atomicAdd(dalpha_fp32, tot);
+    }
+}
+"""
+
+
+@torch.library.custom_op("autoresearch::laminar_scale_add_fwd", mutates_args=())
+def _laminar_scale_add_fwd(
+    partial: torch.Tensor,
+    y: torch.Tensor,
+    alpha: torch.Tensor,
+    has_partial: bool,
+) -> torch.Tensor:
+    y_c = y.contiguous().to(torch.bfloat16)
+    p_c = partial.contiguous().to(torch.bfloat16) if has_partial else y_c
+    a_c = alpha.contiguous().to(torch.float32)
+    out = torch.empty_like(y_c)
+    n_vec8 = int(y_c.numel() // 8)
+    runner, fn = _get_laminar_fn(_BLOCK_ATTNRES_TAPE_CUDA, "laminar_scale_add_fwd_bf16")
+    grid_x = min((n_vec8 + 255) // 256, 2048)
+    c_args = [
+        ctypes.c_uint64(int(p_c.data_ptr()) if has_partial else 0),
+        ctypes.c_uint64(int(y_c.data_ptr())),
+        ctypes.c_uint64(int(a_c.data_ptr())),
+        ctypes.c_uint64(int(out.data_ptr())),
+        ctypes.c_int32(1 if has_partial else 0),
+        ctypes.c_int32(n_vec8),
+    ]
+    stream = int(torch.cuda.current_stream(y.device).cuda_stream)
+    runner.launch(fn, (grid_x, 1, 1), (256, 1, 1), c_args, stream=stream)
+    return out
+
+
+@_laminar_scale_add_fwd.register_fake
+def _(partial: torch.Tensor, y: torch.Tensor, alpha: torch.Tensor, has_partial: bool):
+    return torch.empty_like(y, dtype=torch.bfloat16)
+
+
+@torch.library.custom_op("autoresearch::laminar_scale_add_bwd", mutates_args=())
+def _laminar_scale_add_bwd(
+    grad_out: torch.Tensor,
+    y: torch.Tensor,
+    alpha: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    go_c = grad_out.contiguous().to(torch.bfloat16)
+    y_c = y.contiguous().to(torch.bfloat16)
+    a_c = alpha.contiguous().to(torch.float32)
+    dy = torch.empty_like(y_c)
+    da_fp32 = torch.zeros((1,), device=y.device, dtype=torch.float32)
+    n_vec8 = int(y_c.numel() // 8)
+    runner, fn = _get_laminar_fn(_BLOCK_ATTNRES_TAPE_CUDA, "laminar_scale_add_bwd_bf16")
+    grid_x = min((n_vec8 + 255) // 256, 1024)
+    c_args = [
+        ctypes.c_uint64(int(go_c.data_ptr())),
+        ctypes.c_uint64(int(y_c.data_ptr())),
+        ctypes.c_uint64(int(a_c.data_ptr())),
+        ctypes.c_uint64(int(dy.data_ptr())),
+        ctypes.c_uint64(int(da_fp32.data_ptr())),
+        ctypes.c_int32(n_vec8),
+    ]
+    stream = int(torch.cuda.current_stream(y.device).cuda_stream)
+    runner.launch(fn, (grid_x, 1, 1), (256, 1, 1), c_args, stream=stream)
+    return dy, da_fp32.view_as(alpha).to(alpha.dtype)
+
+
+@_laminar_scale_add_bwd.register_fake
+def _(grad_out: torch.Tensor, y: torch.Tensor, alpha: torch.Tensor):
+    return torch.empty_like(y, dtype=torch.bfloat16), torch.empty_like(alpha)
+
+
+def _scale_add_setup(ctx, inputs, output):
+    partial, y, alpha, has_partial = inputs
+    ctx.has_partial = bool(has_partial)
+    ctx.p_dtype = partial.dtype
+    ctx.y_dtype = y.dtype
+    ctx.save_for_backward(y, alpha)
+
+
+def _scale_add_bwd(ctx, grad_out):
+    y, alpha = ctx.saved_tensors
+    dy, da = _laminar_scale_add_bwd(grad_out, y, alpha)
+    return (
+        grad_out.to(ctx.p_dtype) if ctx.has_partial else None,
+        dy.to(ctx.y_dtype),
+        da,
+        None,
+    )
+
+
+_laminar_scale_add_fwd.register_autograd(_scale_add_bwd, setup_context=_scale_add_setup)
+
+
+def laminar_scale_add(
+    partial: torch.Tensor | None,
+    y: torch.Tensor,
+    alpha: torch.Tensor | None,
+) -> torch.Tensor:
+    """Fused `partial + alpha * y` (or `alpha * y` when partial is None) with zero-copy d_partial."""
+    if alpha is None:
+        return y if partial is None else (partial + y)
+    if (
+        y.is_cuda
+        and y.dtype == torch.bfloat16
+        and (y.numel() % 8 == 0)
+        and (partial is None or partial.dtype == torch.bfloat16)
+    ):
+        has_p = partial is not None
+        p_arg = partial if has_p else y.new_empty(0)
+        return _laminar_scale_add_fwd(p_arg, y, alpha, has_p)
+    scaled = alpha.to(y.dtype) * y
+    return scaled if partial is None else (partial + scaled)
+
+
+class _AttnResCommitFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, slab: torch.Tensor, chain: torch.Tensor, tape: "AttnResTape", slot: int):
+        s_c = slab.contiguous().to(torch.bfloat16).view(tape.N, tape.D)
+        tape.v_buf[slot].copy_(s_c)
+        ctx.tape = tape
+        ctx.slot = slot
+        ctx.orig_shape = slab.shape
+        ctx.orig_dtype = slab.dtype
+        return torch.empty((1,), device=slab.device, dtype=torch.bfloat16)
+
+    @staticmethod
+    def backward(ctx, _grad_chain: torch.Tensor):
+        tape: AttnResTape = ctx.tape
+        slot: int = ctx.slot
+        assert tape.dv_buf is not None
+        if slot == 0:
+            d_slab = tape.dv_buf[0].view(ctx.orig_shape).to(ctx.orig_dtype)
+            # Release tape buffers immediately once the root slab gradient is emitted
+            tape.dv_buf = None
+            tape.v_buf = None
+            return d_slab, None, None, None
+        d_slab = tape.dv_buf[slot].clone().view(ctx.orig_shape).to(ctx.orig_dtype)
+        return d_slab, torch.empty((1,), device=d_slab.device, dtype=torch.bfloat16), None, None
+
+
+class _AttnResMixFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        chain: torch.Tensor,
+        partial: torch.Tensor | None,
+        query: torch.Tensor,
+        iter_emb: torch.Tensor | None,
+        tape: "AttnResTape",
+        S: int,
+        do_rmsnorm: bool,
+    ):
+        has_partial = partial is not None
+        has_iter_emb = iter_emb is not None
+        N, D = tape.N, tape.D
+        S_tot = S + (1 if has_partial else 0)
+
+        p_c = partial.contiguous().to(torch.bfloat16) if has_partial else None
+        q_c = query.contiguous().to(torch.bfloat16)
+        e_c = iter_emb.contiguous().to(torch.bfloat16) if has_iter_emb else None
+
+        out = torch.empty((N, D), device=tape.device, dtype=torch.bfloat16)
+        w_out = torch.empty((S_tot, N), device=tape.device, dtype=torch.float32)
+        ir_out = torch.empty((S_tot, N), device=tape.device, dtype=torch.float32)
+        dot_out = torch.empty((S_tot, N), device=tape.device, dtype=torch.float32)
+        ir_h_out = torch.empty((N,), device=tape.device, dtype=torch.float32) if do_rmsnorm else None
+
+        runner, fn = _get_laminar_fn(_BLOCK_ATTNRES_TAPE_CUDA, "laminar_block_attnres_rmsnorm_fwd_bf16")
+        c_args = [
+            ctypes.c_uint64(int(tape.v_buf.data_ptr())),
+            ctypes.c_uint64(int(p_c.data_ptr()) if p_c is not None else 0),
+            ctypes.c_uint64(int(q_c.data_ptr())),
+            ctypes.c_uint64(int(e_c.data_ptr()) if e_c is not None else 0),
+            ctypes.c_uint64(int(out.data_ptr())),
+            ctypes.c_uint64(int(w_out.data_ptr())),
+            ctypes.c_uint64(int(ir_out.data_ptr())),
+            ctypes.c_uint64(int(dot_out.data_ptr())),
+            ctypes.c_uint64(int(ir_h_out.data_ptr()) if ir_h_out is not None else 0),
+            ctypes.c_int32(S),
+            ctypes.c_int32(1 if has_partial else 0),
+            ctypes.c_int32(1 if has_iter_emb else 0),
+            ctypes.c_int32(1 if do_rmsnorm else 0),
+            ctypes.c_int32(N),
+            ctypes.c_int32(D),
+        ]
+        stream = int(torch.cuda.current_stream(tape.device).cuda_stream)
+        runner.launch(fn, (N, 1, 1), (128, 1, 1), c_args, stream=stream)
+
+        ctx.tape = tape
+        ctx.S = S
+        ctx.has_partial = has_partial
+        ctx.has_iter_emb = has_iter_emb
+        ctx.do_rmsnorm = do_rmsnorm
+        ctx.p_dtype = partial.dtype if has_partial else torch.bfloat16
+        ctx.q_dtype = query.dtype
+        ctx.e_dtype = iter_emb.dtype if has_iter_emb else torch.float32
+        ctx.save_for_backward(
+            p_c if has_partial else torch.empty(0, device=tape.device),
+            q_c,
+            e_c if has_iter_emb else torch.empty(0, device=tape.device),
+            w_out,
+            ir_out,
+            dot_out,
+            ir_h_out if do_rmsnorm else torch.empty(0, device=tape.device),
+        )
+        new_chain = torch.empty((1,), device=tape.device, dtype=torch.bfloat16)
+        return out.view(tape.orig_shape), new_chain
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor, _grad_chain: torch.Tensor):
+        p_c, q_c, e_c, w_out, ir_out, dot_out, ir_h_out = ctx.saved_tensors
+        tape: AttnResTape = ctx.tape
+        S: int = ctx.S
+        has_partial: bool = ctx.has_partial
+        has_iter_emb: bool = ctx.has_iter_emb
+        do_rmsnorm: bool = ctx.do_rmsnorm
+        N, D = tape.N, tape.D
+
+        go_c = grad_out.contiguous().to(torch.bfloat16)
+        if tape.dv_buf is None:
+            # First backward call (attnres_final, where S == S_final): allocate once & overwrite (no memset!)
+            tape.dv_buf = torch.empty((tape.max_slabs, N, D), device=tape.device, dtype=torch.bfloat16)
+            accum_dv = 0
+        else:
+            accum_dv = 1
+
+        dpartial = torch.empty((N, D), device=tape.device, dtype=torch.bfloat16) if has_partial else None
+        dq_fp32 = torch.zeros((D,), device=tape.device, dtype=torch.float32)
+        diter_fp32 = torch.zeros((D,), device=tape.device, dtype=torch.float32) if has_iter_emb else None
+
+        grid_x = min(N, 1024)
+        stream = int(torch.cuda.current_stream(tape.device).cuda_stream)
+        if do_rmsnorm and (not has_iter_emb) and accum_dv == 1:
+            runner, fn = _get_laminar_fn(_BLOCK_ATTNRES_TAPE_CUDA, "laminar_block_attnres_rmsnorm_bwd_fast_bf16")
+            c_args = [
+                ctypes.c_uint64(int(go_c.data_ptr())),
+                ctypes.c_uint64(int(tape.v_buf.data_ptr())),
+                ctypes.c_uint64(int(p_c.data_ptr()) if has_partial else 0),
+                ctypes.c_uint64(int(q_c.data_ptr())),
+                ctypes.c_uint64(0),
+                ctypes.c_uint64(int(w_out.data_ptr())),
+                ctypes.c_uint64(int(ir_out.data_ptr())),
+                ctypes.c_uint64(int(dot_out.data_ptr())),
+                ctypes.c_uint64(int(ir_h_out.data_ptr())),
+                ctypes.c_uint64(int(tape.dv_buf.data_ptr())),
+                ctypes.c_uint64(int(dpartial.data_ptr()) if dpartial is not None else 0),
+                ctypes.c_uint64(int(dq_fp32.data_ptr())),
+                ctypes.c_uint64(0),
+                ctypes.c_int32(S),
+                ctypes.c_int32(1 if has_partial else 0),
+                ctypes.c_int32(N),
+                ctypes.c_int32(D),
+            ]
+            runner.launch(fn, (grid_x, 1, 1), (128, 1, 1), c_args, stream=stream)
+        else:
+            runner, fn = _get_laminar_fn(_BLOCK_ATTNRES_TAPE_CUDA, "laminar_block_attnres_rmsnorm_bwd_gen_bf16")
+            c_args = [
+                ctypes.c_uint64(int(go_c.data_ptr())),
+                ctypes.c_uint64(int(tape.v_buf.data_ptr())),
+                ctypes.c_uint64(int(p_c.data_ptr()) if has_partial else 0),
+                ctypes.c_uint64(int(q_c.data_ptr())),
+                ctypes.c_uint64(int(e_c.data_ptr()) if has_iter_emb else 0),
+                ctypes.c_uint64(int(w_out.data_ptr())),
+                ctypes.c_uint64(int(ir_out.data_ptr())),
+                ctypes.c_uint64(int(dot_out.data_ptr())),
+                ctypes.c_uint64(int(ir_h_out.data_ptr()) if do_rmsnorm else 0),
+                ctypes.c_uint64(int(tape.dv_buf.data_ptr())),
+                ctypes.c_uint64(int(dpartial.data_ptr()) if dpartial is not None else 0),
+                ctypes.c_uint64(int(dq_fp32.data_ptr())),
+                ctypes.c_uint64(int(diter_fp32.data_ptr()) if diter_fp32 is not None else 0),
+                ctypes.c_int32(S),
+                ctypes.c_int32(1 if has_partial else 0),
+                ctypes.c_int32(1 if has_iter_emb else 0),
+                ctypes.c_int32(1 if do_rmsnorm else 0),
+                ctypes.c_int32(accum_dv),
+                ctypes.c_int32(N),
+                ctypes.c_int32(D),
+            ]
+            runner.launch(fn, (grid_x, 1, 1), (128, 1, 1), c_args, stream=stream)
+
+        d_chain = torch.empty((1,), device=tape.device, dtype=torch.bfloat16)
+        dp_ret = dpartial.view(tape.orig_shape).to(ctx.p_dtype) if dpartial is not None else None
+        dq_ret = dq_fp32.to(ctx.q_dtype)
+        de_ret = diter_fp32.to(ctx.e_dtype) if diter_fp32 is not None else None
+        return d_chain, dp_ret, dq_ret, de_ret, None, None, None
+
+
+class AttnResTape:
+    """
+    Zero-Cat, In-Place Backward Accumulation Tape for Kimi Block AttnRes (BF16 CUDA, S_max <= 10, D <= 1024).
+
+    Eliminates:
+      1. All `torch.cat` copies of `v_hist` in forward (single preallocated `[S_max, N, D]` buffer).
+      2. All 48+ autograd `dv_hist` allocations & `add_` accumulation kernels in backward (linear chain
+         accumulates `dv` directly into a single `[S_max, N, D]` buffer inside the fused CUDA bwd kernel).
+      3. All 48+ separate `ln_1` / `ln_2` RMSNorm & `v_iter_emb` HBM round-trips (fused in-register).
+    """
+
+    def __init__(self, x0: torch.Tensor, max_slabs: int):
+        self.orig_shape = x0.shape
+        self.D = int(x0.shape[-1])
+        self.N = int(x0.numel() // self.D)
+        self.max_slabs = int(max_slabs)
+        self.device = x0.device
+        self.v_buf: torch.Tensor | None = torch.empty(
+            (self.max_slabs, self.N, self.D), device=self.device, dtype=torch.bfloat16
+        )
+        self.dv_buf: torch.Tensor | None = None
+        self.cur_S: int = 0
+        self._chain: torch.Tensor = torch.empty((1,), device=self.device, dtype=torch.bfloat16)
+        self.commit(x0)
+
+    @torch._dynamo.disable
+    def commit(self, slab: torch.Tensor) -> None:
+        slot = self.cur_S
+        self.cur_S += 1
+        if torch.is_grad_enabled() and slab.requires_grad:
+            self._chain = _AttnResCommitFn.apply(slab, self._chain, self, slot)
+        else:
+            assert self.v_buf is not None
+            self.v_buf[slot].copy_(slab.contiguous().to(torch.bfloat16).view(self.N, self.D))
+
+    @torch._dynamo.disable
+    def mix(
+        self,
+        partial: torch.Tensor | None,
+        query: torch.Tensor,
+        iter_emb: torch.Tensor | None = None,
+        do_rmsnorm: bool = False,
+    ) -> torch.Tensor:
+        if torch.is_grad_enabled() and (
+            self._chain.requires_grad
+            or query.requires_grad
+            or (partial is not None and partial.requires_grad)
+            or (iter_emb is not None and iter_emb.requires_grad)
+        ):
+            out, self._chain = _AttnResMixFn.apply(
+                self._chain, partial, query, iter_emb, self, self.cur_S, do_rmsnorm
+            )
+            return out
+        # Inference / no_grad fast path (zero autograd overhead)
+        has_partial = partial is not None
+        has_iter_emb = iter_emb is not None
+        S = self.cur_S
+        S_tot = S + (1 if has_partial else 0)
+        p_c = partial.contiguous().to(torch.bfloat16) if has_partial else None
+        q_c = query.contiguous().to(torch.bfloat16)
+        e_c = iter_emb.contiguous().to(torch.bfloat16) if has_iter_emb else None
+        out = torch.empty((self.N, self.D), device=self.device, dtype=torch.bfloat16)
+        w_out = torch.empty((S_tot, self.N), device=self.device, dtype=torch.float32)
+        ir_out = torch.empty((S_tot, self.N), device=self.device, dtype=torch.float32)
+        dot_out = torch.empty((S_tot, self.N), device=self.device, dtype=torch.float32)
+        ir_h_out = torch.empty((self.N,), device=self.device, dtype=torch.float32) if do_rmsnorm else None
+        runner, fn = _get_laminar_fn(_BLOCK_ATTNRES_TAPE_CUDA, "laminar_block_attnres_rmsnorm_fwd_bf16")
+        assert self.v_buf is not None
+        c_args = [
+            ctypes.c_uint64(int(self.v_buf.data_ptr())),
+            ctypes.c_uint64(int(p_c.data_ptr()) if p_c is not None else 0),
+            ctypes.c_uint64(int(q_c.data_ptr())),
+            ctypes.c_uint64(int(e_c.data_ptr()) if e_c is not None else 0),
+            ctypes.c_uint64(int(out.data_ptr())),
+            ctypes.c_uint64(int(w_out.data_ptr())),
+            ctypes.c_uint64(int(ir_out.data_ptr())),
+            ctypes.c_uint64(int(dot_out.data_ptr())),
+            ctypes.c_uint64(int(ir_h_out.data_ptr()) if ir_h_out is not None else 0),
+            ctypes.c_int32(S),
+            ctypes.c_int32(1 if has_partial else 0),
+            ctypes.c_int32(1 if has_iter_emb else 0),
+            ctypes.c_int32(1 if do_rmsnorm else 0),
+            ctypes.c_int32(self.N),
+            ctypes.c_int32(self.D),
+        ]
+        stream = int(torch.cuda.current_stream(self.device).cuda_stream)
+        runner.launch(fn, (self.N, 1, 1), (128, 1, 1), c_args, stream=stream)
+        return out.view(self.orig_shape)
