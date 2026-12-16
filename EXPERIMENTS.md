@@ -604,3 +604,30 @@ Implemented two zero-overhead speed-recovery paths in `model.py`, `train.py`, an
   1. **AttnRes × Looping Synergy is Causal & Mechanistic:** Removing AttnRes completely (`v50k`, `0` calls) achieves **`104.1k tok/s`** (faster than `24L v48`), yet collapses by **`+0.01486` BPB** vs `v50a` (`1.097838` vs `1.082983`, worse than unlooped `16L` `1.093631`). Standard additive residuals cannot cleanly separate Pass 1 vs Pass 2 states when weights are reused.
   2. **Boundary `8-Block AttnRes` (`v50j`, 9 calls) Beats Both `24L v48` and `4-Block All` (`v50f`, 49 calls):** Just 9 boundary/loop-entry AttnRes calls swings BPB by **`-0.01082`** over `v50k` (`1.097838 → 1.087019`), beating `24L v48` (`1.087895`) with `28%` fewer active params and beating full 49-call `4-Block` (`1.092037`) by **`-0.00502` BPB** while running `+3.8k tok/s` faster (`100.4k` vs `96.6k`).
   3. **`15m` Wall-Clock Gap Cut by `83%` (`+0.02539 → +0.00427`):** `v50l` (`346` steps / `90.7M` tok @ `100.3k`) closes nearly the entire short-horizon wall-clock gap to `v50g` (`355` steps / `93.1M` tok @ `102.8k`). Because the loss slope flattens by `>4×` past `~300M` tokens, full **`v50a` (`-0.00491` iso-token lead, `91.4k` Tape v2)** is the clear **long-horizon / multi-billion-token pretrain winner**, while **`v50j` (`100.4k`, `9` calls)** is the best ultra-fast Pareto point.
+
+### Wave 2B — Adaptive Depth (`v50d`), Sequential MTP-2 (`v51`), 3-Layer MoE (`v52`) & `32k` SSMax (`v53`)
+
+#### Part A: `Iso-400` Architecture Probes (`104.86M` SuperBPE tok, `400` steps)
+
+| Run | Config | Active / Total | E2E `tok/s` | **`composite_bpb`** | `Δ vs Ref` | `val_code` | `val_math` | Passkey (`256/512/1k/1.8k`) | `1s ICL` / MCQ | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| *Ref: `v50a_loop_mid_iso400` 🏆* | *`16L→24L` fixed `R=2`, 8-Blk AR* | *235.3M / 333.9M* | *91.4k* | ***1.082983*** | *-0.00491* | ***0.8591*** | ***1.1780*** | *100/100/90/55% (0.880)* | *100% / 41.7%* | 🏆 *Champion* |
+| *Ref: `v48_full_mtp`* | *`24L` unlooped, MTP-1, MoE `2,23`* | *320.2M / 422.0M* | *102.8k* | *1.087895* | *0.00000* | *0.8736* | *1.1875* | *100/100/95/50%* | *100% / 54.2%* | *24L Base* |
+| `v50d_adaptive_r3_iso400` | `16L→32L` 8-Blk AR Adaptive `R∈{1,2,3}` | `235.3M / 333.9M` | `91.9k` *(123/92/74k)* | `1.107428` (`R=3`)<br>`1.108081` (`R=2`)<br>`1.111352` (`R=1`) | `+0.02445` *(vs `v50a`)* | `0.8973` (`R=3`) | `1.2117` (`R=3`) | `R=1`: 90/100/60/40% (`1.385`)<br>`R=2`: 100/100/55/20% (`1.462`)<br>`R=3`: 95/100/50/20% (`1.495`) | `100%` / `45.8%` | ❌ Drop: monotonic BPB (`-0.0039`), but uniform random-exit dilutes depth training & hurts Passkey |
+| `v51_mtp_depth2_iso400` | `24L v48` + Sequential **`MTP-2`** | `336.5M / 435.1M` | `92.1k` *(-10.4%)* | `1.088619` | `+0.00072` *(vs `v48`)* | `0.8740` | `1.1887` | `90/90/65/25%` (`1.099`) | `90.6%` / **`54.2%`** | ❌ Drop: extra CE pass costs `10.4%` speed w/o BPB gain (keep MTP-1) |
+| `v52_moe_3layer_iso400` | `24L v48` + **3-Layer MoE `2,12,23`** | `322.9M / 437.2M` | `97.9k` *(-4.8%)* | `1.089444` | `+0.00155` *(vs `v48`)* | `0.8732` | `1.1894` | `100/95/80/40%` (`1.077`) | `100%` / `41.7%` | ❌ Drop: confirms 2-layer MoE sandwich (`2, last`) is Pareto optimal |
+
+#### Part B: `32k` Scalable Softmax (`SSMax`, `--qk-log-alpha 0.15 --qk-log-floor 2048`) — MASSIVE LONG-CONTEXT BREAKTHROUGH 🏆🏆
+
+Exact apples-to-apples `32k` continual context extension from `v48_300m_90m_flagship` (`450` steps = `59.0M` tok, `rope_base=1M`, `longctx_frac=0.5`), adding **only `96` learnable scalars** (`6 global layers × 16 heads`, zero overhead, `54.1k tok/s` w/ Laminar kernels vs `47.2k` pre-kernels):
+
+| Checkpoint | `2k` BPB | `pos_4k_8k` | `pos_8k_16k` | **`pos_16k_32k`** | **`4k` SK / MK / VT** | **`8k` SK / MK / VT** | **`16k` SK / MK / VT** | **`32k` SK / MK** | `2k` Passkey `1.8k nll` |
+|---|---:|---:|---:|---:|---|---|---|---|---:|
+| `v48_300m_lc32k` *(baseline)* | `0.916337` | `0.9472` | `0.9050` | `0.8897` | `100% / 50% / 40%` | `60% / 50% / 20%` | `20% / 20% / 0%` (`1.59 / 1.60`) | `0% / 0%` (`2.80 / 2.76`) | `100%` (`0.0963`) |
+| **`v53_ssmax_lc32k` (+96 params) 🏆🏆** | **`0.915371`** | **`0.9435`** | **`0.8927`** | **`0.8621` (`-0.0276`!!)** | **`100% / 80% / 40%`** | **`90% / 60% / 50%`** | **`80% / 50% / 0%` (`0.50 / 0.59`)** | **`20% / 20%` (`1.71 / 1.84`)** | **`100%` (`0.0598`)** |
+
+- **Mechanistic Proof:** All 6 global attention layers (`blocks.{3,7,11,15,19,23}`) actively grew their learned `qk_log_alpha` above the `0.15` init, peaking in the middle retrieval layers **`L15` (`mean=0.206, max=0.276`)** and **`L11` (`mean=0.196, max=0.272`)**, directly countering softmax entropy collapse at `8k–32k`.
+- **Headline Results:**
+  1. **`pos_16k_32k` BPB plunged by `-0.0276` (`0.8897 → 0.8621`)** and `pos_8k_16k` dropped `-0.0123`, while `2k` composite BPB (`0.9154`) and `2k` Passkey `1.8k nll` (`0.0963 → 0.0598`) also improved.
+  2. **`16k` SK-NIAH quadrupled (`20% → 80%`, NLL `1.59 → 0.50`), `16k` MK-NIAH jumped `2.5×` (`20% → 50%`), `8k` SK-NIAH hit `90%` (`+30 pts`), `8k` VarTrack jumped `2.5×` (`20% → 50%`), `4k` MK-NIAH jumped `+30 pts` (`50% → 80%`), and `32k` achieved our first-ever nonzero retrieval (`0% → 20%` on both SK & MK, NLL `-1.10` / `-0.92` nats)!**
+  3. **Zero-cost adoption:** Because `qk_log_floor=2048` leaves `seq_len <= 2048` invariant (`scale = 1.0`) and activates automatically on longer contexts, **SSMax (`--qk-log-alpha 0.15 --qk-log-floor 2048`) is now a permanent default for all future long-context extensions.**
