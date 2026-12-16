@@ -80,6 +80,7 @@ class TrainConfig:
     recur_aux_weight: float = 0.0
     qk_log_alpha: float = 0.0
     qk_log_floor: int = 2048
+    qk_log_all_layers: bool = False
     ple_path: str = ""
     ple_layers: str = "all"
     ple_conv_k: int = 4
@@ -409,6 +410,7 @@ def train(cfg: TrainConfig) -> None:
         recur_aux_weight=cfg.recur_aux_weight,
         qk_log_alpha=cfg.qk_log_alpha,
         qk_log_floor=cfg.qk_log_floor,
+        qk_log_all_layers=cfg.qk_log_all_layers,
         ple_path=cfg.ple_path,
         ple_layers=cfg.ple_layers,
         ple_conv_k=cfg.ple_conv_k,
@@ -854,6 +856,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--recur-aux-weight", type=float, default=0.0, help="Pass-1 deep supervision auxiliary CE weight on looped models")
     p.add_argument("--qk-log-alpha", type=float, default=0.0, help="SSMax log-scaling alpha on global attention (e.g. 0.15)")
     p.add_argument("--qk-log-floor", type=int, default=2048, help="Position floor for SSMax log-scaling")
+    p.add_argument("--qk-log-all-layers", action="store_true", help="Apply SSMax to SWA layers too (clamped at swa_window)")
     p.add_argument("--ple-path", type=str, default="", help="Path to frozen donor PLE table (.pt) for Engram/PLE transfer")
     p.add_argument("--ple-layers", type=str, default="all", help="'all' or comma-separated layer indices (e.g. '1' or '1,5,9')")
     p.add_argument("--ple-conv-k", type=int, default=4, help="Causal depthwise conv kernel inside GatedPLELayer (0=off)")
@@ -984,6 +987,7 @@ def parse_args() -> TrainConfig:
         recur_aux_weight=a.recur_aux_weight,
         qk_log_alpha=a.qk_log_alpha,
         qk_log_floor=a.qk_log_floor,
+        qk_log_all_layers=a.qk_log_all_layers,
         ple_path=a.ple_path,
         ple_layers=a.ple_layers,
         ple_conv_k=a.ple_conv_k,

@@ -108,6 +108,7 @@ class GPTConfig:
     recur_aux_weight: float = 0.0     # Pass-1 deep supervision auxiliary CE weight on looped models (>0 enables, e.g. 0.15)
     qk_log_alpha: float = 0.0         # SSMax / Inkling-2-Mini log-scaling alpha on global attn (>0 enables, e.g. 0.15)
     qk_log_floor: int = 2048          # Position floor n_floor for SSMax log(max(pos, n_floor)/n_floor)
+    qk_log_all_layers: bool = False   # Also apply SSMax to SWA layers (clamped at swa_window)
     ple_path: str = ""                # Path to frozen donor PLE table (.pt) for Engram/PLE transfer
     ple_dim: int = 0                  # Donor PLE feature dim (auto-detected from ple_path if 0)
     ple_layers: str = "all"           # "all" or comma-separated layer indices (e.g. "1" or "1,5,9")
@@ -265,11 +266,11 @@ class CausalSelfAttention(nn.Module):
             if (cfg.use_value_residual and layer_idx > 0)
             else None
         )
-        # Optional SSMax / Inkling-2-Mini learnable per-head log-scaling on global layers
+        # Optional SSMax / Inkling-2-Mini learnable per-head log-scaling on global (or all) layers
         self.qk_log_floor = float(max(cfg.qk_log_floor, 1))
         self.qk_log_alpha = (
             nn.Parameter(torch.full((self.n_head,), float(cfg.qk_log_alpha), dtype=torch.float32))
-            if (cfg.qk_log_alpha > 0.0 and self.swa_window <= 0)
+            if (cfg.qk_log_alpha > 0.0 and (self.swa_window <= 0 or cfg.qk_log_all_layers))
             else None
         )
         # Output projection back into the residual stream
@@ -324,9 +325,11 @@ class CausalSelfAttention(nn.Module):
             k = F.rms_norm(k, (self.head_dim,))
         if self.qk_log_alpha is not None:
             if pos_ids is None:
-                p_f = torch.arange(T, device=q.device, dtype=torch.float32).view(1, T, 1, 1)
+                p_f = torch.arange(1, T + 1, device=q.device, dtype=torch.float32).view(1, T, 1, 1)
             else:
-                p_f = pos_ids.to(torch.float32).view(B, T, 1, 1)
+                p_f = (pos_ids.to(torch.float32) + 1.0).view(B, T, 1, 1)
+            if self.swa_window > 0:
+                p_f = p_f.clamp(max=float(self.swa_window))
             log_ratio = torch.log(p_f.clamp(min=self.qk_log_floor) / self.qk_log_floor)
             alpha_h = self.qk_log_alpha.clamp(min=0.0).view(1, 1, self.n_head, 1)
             q = q * (1.0 + alpha_h * log_ratio).to(q.dtype)
