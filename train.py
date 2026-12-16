@@ -71,6 +71,10 @@ class TrainConfig:
     recur_loops: int = 1
     recur_prelude: int = 2
     recur_coda: int = 2
+    recur_spec: str = ""
+    recur_adaptive: bool = False
+    qk_log_alpha: float = 0.0
+    qk_log_floor: int = 2048
     ple_path: str = ""
     ple_layers: str = "all"
     ple_conv_k: int = 4
@@ -87,6 +91,7 @@ class TrainConfig:
     longctx_frac: float = 0.0          # Mix fraction (0..1) of length-filtered longctx_32k shard during long-ctx mid-training
     use_mtp: bool = False
     mtp_weight: float = 0.3
+    mtp_depth: int = 1
     use_dmtp: bool = False
     dmtp_k: int = 4
     dmtp_weight: float = 0.2
@@ -390,6 +395,10 @@ def train(cfg: TrainConfig) -> None:
         recur_loops=cfg.recur_loops,
         recur_prelude=cfg.recur_prelude,
         recur_coda=cfg.recur_coda,
+        recur_spec=cfg.recur_spec,
+        recur_adaptive=cfg.recur_adaptive,
+        qk_log_alpha=cfg.qk_log_alpha,
+        qk_log_floor=cfg.qk_log_floor,
         ple_path=cfg.ple_path,
         ple_layers=cfg.ple_layers,
         ple_conv_k=cfg.ple_conv_k,
@@ -404,6 +413,7 @@ def train(cfg: TrainConfig) -> None:
         engram_dropout=cfg.engram_dropout,
         use_mtp=cfg.use_mtp,
         mtp_weight=cfg.mtp_weight,
+        mtp_depth=cfg.mtp_depth,
         use_dmtp=cfg.use_dmtp,
         dmtp_k=cfg.dmtp_k,
         dmtp_weight=cfg.dmtp_weight,
@@ -448,11 +458,14 @@ def train(cfg: TrainConfig) -> None:
         if model_cfg.tie_weights and "wte.weight" in state and "lm_head.weight" not in state:
             state["lm_head.weight"] = state["wte.weight"]
         missing, unexpected = raw_model.load_state_dict(state, strict=False)
-        non_dmtp_missing = [k for k in missing if not k.startswith("dmtp_head.")]
-        if non_dmtp_missing or unexpected:
+        non_opt_missing = [
+            k for k in missing
+            if not (k.startswith("dmtp_head.") or k.endswith(".qk_log_alpha"))
+        ]
+        if non_opt_missing or unexpected:
             raise RuntimeError(
                 f"Strict checkpoint mismatch on --init-from {cfg.init_from}: "
-                f"missing={non_dmtp_missing}, unexpected={unexpected}"
+                f"missing={non_opt_missing}, unexpected={unexpected}"
             )
         if model_cfg.tie_weights:
             raw_model.lm_head.weight = raw_model.wte.weight
@@ -608,6 +621,8 @@ def train(cfg: TrainConfig) -> None:
 
             if model_cfg.use_dmtp:
                 raw_model._dmtp_enabled = progress >= cfg.dmtp_start_frac
+            if model_cfg.recur_adaptive and raw_model._recur_max_iter > 1:
+                raw_model._active_loop_cap = int(torch.randint(1, raw_model._recur_max_iter + 1, ()).item())
 
             if use_cuda:
                 torch.cuda.synchronize()
@@ -638,6 +653,8 @@ def train(cfg: TrainConfig) -> None:
 
             if model_cfg.use_dmtp:
                 raw_model._dmtp_enabled = progress >= cfg.dmtp_start_frac
+            if model_cfg.recur_adaptive and raw_model._recur_max_iter > 1:
+                raw_model._active_loop_cap = int(torch.randint(1, raw_model._recur_max_iter + 1, ()).item())
 
             if use_cuda:
                 torch.cuda.synchronize()
@@ -743,6 +760,7 @@ def train(cfg: TrainConfig) -> None:
         print(f"Checkpoint saved to {ckpt_path}")
 
         # 7. Run 6-domain + position-bucketed long-context validation BPB suite
+        raw_model._active_loop_cap = 0
         if not cfg.skip_eval:
             if use_cuda:
                 torch.cuda.empty_cache()
@@ -821,6 +839,10 @@ def parse_args() -> TrainConfig:
     p.add_argument("--recur-loops", type=int, default=1, help="Huginn-style recurrent-depth core loops (e.g. 2)")
     p.add_argument("--recur-prelude", type=int, default=2)
     p.add_argument("--recur-coda", type=int, default=2)
+    p.add_argument("--recur-spec", type=str, default="", help="Multi-stage AttnRes looping spans, e.g. '3-10x2' or '3-6x2,11-14x2'")
+    p.add_argument("--recur-adaptive", action="store_true", help="Sample loop depth 1..R during training for test-time scaling")
+    p.add_argument("--qk-log-alpha", type=float, default=0.0, help="SSMax log-scaling alpha on global attention (e.g. 0.15)")
+    p.add_argument("--qk-log-floor", type=int, default=2048, help="Position floor for SSMax log-scaling")
     p.add_argument("--ple-path", type=str, default="", help="Path to frozen donor PLE table (.pt) for Engram/PLE transfer")
     p.add_argument("--ple-layers", type=str, default="all", help="'all' or comma-separated layer indices (e.g. '1' or '1,5,9')")
     p.add_argument("--ple-conv-k", type=int, default=4, help="Causal depthwise conv kernel inside GatedPLELayer (0=off)")
@@ -870,6 +892,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--mhc-streams", type=int, default=4)
     p.add_argument("--mtp", action="store_true")
     p.add_argument("--mtp-weight", type=float, default=0.3)
+    p.add_argument("--mtp-depth", type=int, default=1, help="Sequential MTP depth (1=t+2, 2=t+2+t+3)")
     p.add_argument("--dmtp", action="store_true", help="Attach parallel K-slot Masked/Diffusion MTP drafter")
     p.add_argument("--dmtp-k", type=int, default=4, help="Number of parallel dMTP lookahead slots")
     p.add_argument("--dmtp-weight", type=float, default=0.2)
@@ -941,6 +964,10 @@ def parse_args() -> TrainConfig:
         recur_loops=a.recur_loops,
         recur_prelude=a.recur_prelude,
         recur_coda=a.recur_coda,
+        recur_spec=a.recur_spec,
+        recur_adaptive=a.recur_adaptive,
+        qk_log_alpha=a.qk_log_alpha,
+        qk_log_floor=a.qk_log_floor,
         ple_path=a.ple_path,
         ple_layers=a.ple_layers,
         ple_conv_k=a.ple_conv_k,
@@ -984,6 +1011,7 @@ def parse_args() -> TrainConfig:
         mhc_streams=a.mhc_streams,
         use_mtp=a.mtp,
         mtp_weight=a.mtp_weight,
+        mtp_depth=a.mtp_depth,
         use_dmtp=a.dmtp,
         dmtp_k=a.dmtp_k,
         dmtp_weight=a.dmtp_weight,

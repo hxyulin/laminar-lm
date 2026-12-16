@@ -97,6 +97,10 @@ class GPTConfig:
     recur_loops: int = 1              # Huginn-style Recurrent-Depth loops over middle core blocks (1 = off)
     recur_prelude: int = 2            # Number of non-looped prelude blocks before recurrent core
     recur_coda: int = 2               # Number of non-looped coda blocks after recurrent core
+    recur_spec: str = ""              # Multi-stage AttnRes looping spans, e.g. "3-10x2" or "3-6x2,11-14x2"
+    recur_adaptive: bool = False      # Train with random loop depth 1..R per batch for test-time scaling
+    qk_log_alpha: float = 0.0         # SSMax / Inkling-2-Mini log-scaling alpha on global attn (>0 enables, e.g. 0.15)
+    qk_log_floor: int = 2048          # Position floor n_floor for SSMax log(max(pos, n_floor)/n_floor)
     ple_path: str = ""                # Path to frozen donor PLE table (.pt) for Engram/PLE transfer
     ple_dim: int = 0                  # Donor PLE feature dim (auto-detected from ple_path if 0)
     ple_layers: str = "all"           # "all" or comma-separated layer indices (e.g. "1" or "1,5,9")
@@ -110,8 +114,9 @@ class GPTConfig:
     engram_heads: int = 4             # Number of independent hash heads (half 2-gram, half 3-gram)
     engram_layer: int = 1             # Layer index to inject trainable Mini-Engram (default: 1)
     engram_dropout: float = 0.0       # Feature dropout on Mini-Engram lookup to prevent backbone starvation
-    use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2 during training)
-    mtp_weight: float = 0.3      # Loss weight for auxiliary t+2 prediction head
+    use_mtp: bool = False        # DeepSeek-V3 Multi-Token Prediction (predicts t+2..t+1+D during training)
+    mtp_weight: float = 0.3      # Total loss weight for auxiliary MTP heads
+    mtp_depth: int = 1           # Sequential MTP depth (1 = t+2 only, 2 = t+2 + t+3)
     use_dmtp: bool = False       # Parallel K-slot Masked/Diffusion MTP head (zero extra KV cache, 1-pass K-token draft)
     dmtp_k: int = 4              # Number of parallel lookahead draft slots (predicts t+2 .. t+1+K)
     dmtp_weight: float = 0.2     # Loss weight for parallel dMTP head
@@ -253,6 +258,13 @@ class CausalSelfAttention(nn.Module):
             if (cfg.use_value_residual and layer_idx > 0)
             else None
         )
+        # Optional SSMax / Inkling-2-Mini learnable per-head log-scaling on global layers
+        self.qk_log_floor = float(max(cfg.qk_log_floor, 1))
+        self.qk_log_alpha = (
+            nn.Parameter(torch.full((self.n_head,), float(cfg.qk_log_alpha), dtype=torch.float32))
+            if (cfg.qk_log_alpha > 0.0 and self.swa_window <= 0)
+            else None
+        )
         # Output projection back into the residual stream
         self.c_proj = _make_linear(cfg.n_embd, cfg.n_embd, cfg)
         self.resid_drop = nn.Dropout(cfg.dropout)
@@ -266,6 +278,7 @@ class CausalSelfAttention(nn.Module):
         v0: torch.Tensor | None = None,
         return_v: bool = False,
         attn_mask: torch.Tensor | None = None,
+        pos_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         B, T, C = x.shape
 
@@ -298,10 +311,18 @@ class CausalSelfAttention(nn.Module):
                 q = apply_rope(q, cos, sin)
                 k = apply_rope(k, cos, sin)
 
-        # 1c. Apply QK-Norm (and optional Inkling-2-Mini Value-Norm) per head
+        # 1c. Apply QK-Norm (and optional Inkling-2-Mini Value-Norm + SSMax log-scaling) per head
         if self.use_qk_norm:
             q = F.rms_norm(q, (self.head_dim,))
             k = F.rms_norm(k, (self.head_dim,))
+        if self.qk_log_alpha is not None:
+            if pos_ids is None:
+                p_f = torch.arange(T, device=q.device, dtype=torch.float32).view(1, T, 1, 1)
+            else:
+                p_f = pos_ids.to(torch.float32).view(B, T, 1, 1)
+            log_ratio = torch.log(p_f.clamp(min=self.qk_log_floor) / self.qk_log_floor)
+            alpha_h = self.qk_log_alpha.clamp(min=0.0).view(1, 1, self.n_head, 1)
+            q = q * (1.0 + alpha_h * log_ratio).to(q.dtype)
         if self.use_value_norm:
             v = F.rms_norm(v, (self.head_dim,))
 
@@ -925,16 +946,17 @@ class Block(nn.Module):
         v0: torch.Tensor | None = None,
         return_v: bool = False,
         attn_mask: torch.Tensor | None = None,
+        pos_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self.resid_type == "mhc":
             x_in, h_res, h_post = self.mhc_1.pre_mix(x)
             v_out = None
             if return_v and self.mixer_kind not in ("D", "K"):
                 y, v_out = self.attn(
-                    self.ln_1(x_in), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, return_v=True, attn_mask=attn_mask
+                    self.ln_1(x_in), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids
                 )
             else:
-                y = self.attn(self.ln_1(x_in), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask)
+                y = self.attn(self.ln_1(x_in), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids)
             if self.alpha_attn is not None:
                 y = self.alpha_attn.to(y.dtype) * y
             x = self.mhc_1.post_mix(x, y, h_res, h_post)
@@ -973,6 +995,7 @@ class Block(nn.Module):
                 v0=v0,
                 return_v=True,
                 attn_mask=attn_mask,
+                pos_ids=pos_ids,
             )
         else:
             attn_out = self.attn(
@@ -983,6 +1006,7 @@ class Block(nn.Module):
                 v0=v0,
                 return_v=False,
                 attn_mask=attn_mask,
+                pos_ids=pos_ids,
             )
 
         if self.alpha_attn is not None:
@@ -1234,19 +1258,70 @@ class GPT(nn.Module):
             self._mini_engram_layer = -1
 
         self.attnres_final = BlockAttnResMixer(cfg.n_embd) if cfg.resid_type == "attnres" else None
+        # Optional Multi-Stage Block AttnRes Looping schedule (`--recur-spec "3-10x2"` or `"3-6x2,11-14x2"`)
+        self._recur_schedule: list[tuple[int, int, int, bool]] = []
+        self._recur_max_iter: int = 1
+        self._active_loop_cap: int = 0  # 0 = use full spec; >0 caps iter_idx < cap for adaptive train/eval
+        if cfg.resid_type == "attnres" and cfg.recur_spec.strip():
+            spans: list[tuple[int, int, int]] = []
+            for tok_s in cfg.recur_spec.split(","):
+                tok_s = tok_s.strip()
+                if not tok_s:
+                    continue
+                rng_s, rep_s = tok_s.lower().split("x")
+                lo, hi = (int(v) for v in rng_s.split("-"))
+                rep = int(rep_s)
+                assert 0 <= lo <= hi < cfg.n_layer and rep >= 1, f"Invalid recur_spec span: {tok_s}"
+                spans.append((lo, hi, rep))
+            spans.sort(key=lambda t: t[0])
+            cur = 0
+            stage_id = 0
+            for lo, hi, rep in spans:
+                assert lo >= cur, f"Overlapping recur_spec spans at {lo}"
+                for p_i in range(cur, lo):
+                    self._recur_schedule.append((p_i, -1, 0, False))
+                for it in range(rep):
+                    for idx_in_span, p_i in enumerate(range(lo, hi + 1)):
+                        self._recur_schedule.append((p_i, stage_id, it, idx_in_span == 0))
+                self._recur_max_iter = max(self._recur_max_iter, rep)
+                stage_id += 1
+                cur = hi + 1
+            for p_i in range(cur, cfg.n_layer):
+                self._recur_schedule.append((p_i, -1, 0, False))
+            n_virt = len(self._recur_schedule)
+            self.v_attnres_1 = nn.ModuleList([BlockAttnResMixer(cfg.n_embd) for _ in range(n_virt)])
+            self.v_attnres_2 = nn.ModuleList([BlockAttnResMixer(cfg.n_embd) for _ in range(n_virt)])
+            init_va = 1.0 / math.sqrt(2.0 * n_virt)
+            self.v_alpha_attn = nn.Parameter(torch.full((n_virt,), init_va, dtype=torch.float32)) if cfg.use_branch_scale else None
+            self.v_alpha_mlp = nn.Parameter(torch.full((n_virt,), init_va, dtype=torch.float32)) if cfg.use_branch_scale else None
+            self.v_iter_emb = nn.Parameter(torch.zeros((n_virt, cfg.n_embd), dtype=torch.float32))
+        else:
+            self.v_attnres_1 = None
+            self.v_attnres_2 = None
+            self.v_alpha_attn = None
+            self.v_alpha_mlp = None
+            self.v_iter_emb = None
+
         self.ln_f = _make_norm(cfg.n_embd, cfg)
         self.logit_scale = nn.Parameter(torch.tensor(4.0, dtype=torch.float32)) if cfg.use_logit_scale else None
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
 
-        # Optional DeepSeek-V3 Multi-Token Prediction (MTP) depth-1 auxiliary head (training only)
+        # Optional DeepSeek-V3 Multi-Token Prediction (MTP) sequential auxiliary heads (training only)
         if cfg.use_mtp:
             self.mtp_proj = _make_linear(2 * cfg.n_embd, cfg.n_embd, cfg)
             self.mtp_block = Block(cfg, mixer_kind="A")
             self.mtp_ln = _make_norm(cfg.n_embd, cfg)
+            n_extra = max(0, int(cfg.mtp_depth) - 1)
+            self.mtp_extra_projs = nn.ModuleList([_make_linear(2 * cfg.n_embd, cfg.n_embd, cfg) for _ in range(n_extra)]) if n_extra > 0 else None
+            self.mtp_extra_blocks = nn.ModuleList([Block(cfg, mixer_kind="A") for _ in range(n_extra)]) if n_extra > 0 else None
+            self.mtp_extra_lns = nn.ModuleList([_make_norm(cfg.n_embd, cfg) for _ in range(n_extra)]) if n_extra > 0 else None
         else:
             self.mtp_proj = None
             self.mtp_block = None
             self.mtp_ln = None
+            self.mtp_extra_projs = None
+            self.mtp_extra_blocks = None
+            self.mtp_extra_lns = None
 
         # Optional Parallel K-slot Masked/Diffusion MTP (dMTP) drafter (zero extra KV cache)
         if cfg.use_dmtp:
@@ -1496,6 +1571,16 @@ class GPT(nn.Module):
         v0: torch.Tensor | None = None
         h_ema_in: torch.Tensor | None = None
         h_jepa_ctx: torch.Tensor | None = None
+        # Compute exact intra-document positions once when SSMax log-scaling is active
+        pos_ids: torch.Tensor | None = None
+        if self.cfg.qk_log_alpha > 0.0:
+            t_pos = torch.arange(T, device=x.device).unsqueeze(0).expand(B, T)
+            if idx is not None and self.cfg.use_doc_mask:
+                is_bos = idx.eq(self.cfg.bos_token_id)
+                last_bos = torch.where(is_bos, t_pos, torch.zeros_like(t_pos)).cummax(dim=1).values
+                pos_ids = (t_pos - last_bos).to(torch.float32)
+            else:
+                pos_ids = t_pos.to(torch.float32)
         ple_all: torch.Tensor | None = None
         if self.ple_table is not None and idx is not None:
             n_slots = self.ple_table.size(1)
@@ -1506,8 +1591,20 @@ class GPT(nn.Module):
         if self._qwen4_ple is not None and idx is not None:
             qwen4_e = self._qwen4_ple.lookup(idx, self.cfg.bos_token_id, x.dtype)
         if self.cfg.resid_type == "attnres":
-            # Block AttnRes: when using 1-pass Laminar kernel (S<=9, D<=1024), skip k_hist completely!
-            block_size = max(1, self.cfg.n_layer // max(1, self.cfg.attnres_blocks))
+            # Block AttnRes (supports both standard and multi-stage looped `--recur-spec` schedules!)
+            use_sched = len(self._recur_schedule) > 0 and self.v_attnres_1 is not None
+            if use_sched:
+                cap = self._active_loop_cap
+                active_steps = [
+                    (v_idx, p_i, st_id, it_idx, is_start)
+                    for v_idx, (p_i, st_id, it_idx, is_start) in enumerate(self._recur_schedule)
+                    if cap <= 0 or it_idx < cap
+                ]
+                n_virt = len(active_steps)
+            else:
+                active_steps = [(i, i, -1, 0, False) for i in range(len(self.blocks))]
+                n_virt = len(self.blocks)
+            block_size = max(1, n_virt // max(1, self.cfg.attnres_blocks))
             use_laminar_ar = (
                 x.is_cuda
                 and x.dtype == torch.bfloat16
@@ -1519,50 +1616,58 @@ class GPT(nn.Module):
             k_hist: torch.Tensor | None = None if use_laminar_ar else F.rms_norm(x, (self.cfg.n_embd,)).unsqueeze(0)
             partial: torch.Tensor | None = None
             use_ckpt = bool(self.training and self.cfg.use_grad_checkpoint)
-            for i, block in enumerate(self.blocks):
-                h = block.attnres_1(v_hist, k_hist, partial)
-                if self.cfg.use_value_residual and i == 0 and block.mixer_kind not in ("D", "K"):
+            for step_pos, (v_idx, p_i, _st_id, it_idx, is_start) in enumerate(active_steps):
+                block = self.blocks[p_i]
+                ar1 = self.v_attnres_1[v_idx] if use_sched else block.attnres_1
+                ar2 = self.v_attnres_2[v_idx] if use_sched else block.attnres_2
+                a_attn = self.v_alpha_attn[v_idx] if (use_sched and self.v_alpha_attn is not None) else block.alpha_attn
+                a_mlp = self.v_alpha_mlp[v_idx] if (use_sched and self.v_alpha_mlp is not None) else block.alpha_mlp
+
+                h = ar1(v_hist, k_hist, partial)
+                if use_sched and is_start and it_idx > 0 and self.v_iter_emb is not None:
+                    h = h + self.v_iter_emb[v_idx].to(h.dtype)
+                if self.cfg.use_value_residual and step_pos == 0 and block.mixer_kind not in ("D", "K"):
                     if use_ckpt:
                         out_attn, v0 = grad_checkpoint(
-                            lambda _h, _c, _s, _cu, _am, _b=block: _b.attn(
-                                _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, return_v=True, attn_mask=_am
+                            lambda _h, _c, _s, _cu, _am, _pi, _b=block: _b.attn(
+                                _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, return_v=True, attn_mask=_am, pos_ids=_pi
                             ),
-                            h, cos, sin, cu_seqlens, attn_mask,
+                            h, cos, sin, cu_seqlens, attn_mask, pos_ids,
                             use_reentrant=False,
                         )
                     else:
                         out_attn, v0 = block.attn(
-                            block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask
+                            block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids
                         )
                 else:
                     if use_ckpt:
                         out_attn = grad_checkpoint(
-                            lambda _h, _c, _s, _cu, _v0, _am, _b=block: _b.attn(
-                                _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, v0=_v0, attn_mask=_am
+                            lambda _h, _c, _s, _cu, _v0, _am, _pi, _b=block: _b.attn(
+                                _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, v0=_v0, attn_mask=_am, pos_ids=_pi
                             ),
-                            h, cos, sin, cu_seqlens, v0, attn_mask,
+                            h, cos, sin, cu_seqlens, v0, attn_mask, pos_ids,
                             use_reentrant=False,
                         )
                     else:
                         out_attn = block.attn(
-                            block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask
+                            block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids
                         )
-                if block.alpha_attn is not None:
-                    out_attn = block.alpha_attn.to(out_attn.dtype) * out_attn
+                if a_attn is not None:
+                    out_attn = a_attn.to(out_attn.dtype) * out_attn
                 partial = out_attn if partial is None else (partial + out_attn)
 
-                h = block.attnres_2(v_hist, k_hist, partial)
+                h = ar2(v_hist, k_hist, partial)
                 if use_ckpt:
                     out_mlp = grad_checkpoint(lambda _h, _b=block: _b.mlp(_b.ln_2(_h)), h, use_reentrant=False)
                 else:
                     out_mlp = block.mlp(block.ln_2(h))
-                if block.alpha_mlp is not None:
-                    out_mlp = block.alpha_mlp.to(out_mlp.dtype) * out_mlp
+                if a_mlp is not None:
+                    out_mlp = a_mlp.to(out_mlp.dtype) * out_mlp
                 partial = partial + out_mlp
-                if self.mini_engram is not None and idx is not None and i == self._mini_engram_layer:
+                if self.mini_engram is not None and idx is not None and p_i == self._mini_engram_layer and it_idx == 0:
                     partial = self.mini_engram(partial, idx, self.cfg.bos_token_id)
 
-                if (i + 1) % block_size == 0 or (i + 1) == self.cfg.n_layer:
+                if (step_pos + 1) % block_size == 0 or (step_pos + 1) == n_virt:
                     v_hist = torch.cat((v_hist, partial.unsqueeze(0)), dim=0)
                     if k_hist is not None:
                         k_hist = torch.cat((k_hist, F.rms_norm(partial, (self.cfg.n_embd,)).unsqueeze(0)), dim=0)
@@ -1642,25 +1747,25 @@ class GPT(nn.Module):
                 if self.cfg.use_value_residual and i == 0 and block.mixer_kind not in ("D", "K"):
                     if use_ckpt:
                         x, v0 = grad_checkpoint(
-                            lambda _x, _c, _s, _cu, _x0, _am, _b=block: _b(
-                                _x, cos=_c, sin=_s, cu_seqlens=_cu, x0=_x0, return_v=True, attn_mask=_am
+                            lambda _x, _c, _s, _cu, _x0, _am, _pi, _b=block: _b(
+                                _x, cos=_c, sin=_s, cu_seqlens=_cu, x0=_x0, return_v=True, attn_mask=_am, pos_ids=_pi
                             ),
-                            x, cos, sin, cu_seqlens, x0, attn_mask,
+                            x, cos, sin, cu_seqlens, x0, attn_mask, pos_ids,
                             use_reentrant=False,
                         )
                     else:
-                        x, v0 = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, return_v=True, attn_mask=attn_mask)
+                        x, v0 = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids)
                 else:
                     if use_ckpt:
                         x = grad_checkpoint(
-                            lambda _x, _c, _s, _cu, _x0, _v0, _am, _b=block: _b(
-                                _x, cos=_c, sin=_s, cu_seqlens=_cu, x0=_x0, v0=_v0, attn_mask=_am
+                            lambda _x, _c, _s, _cu, _x0, _v0, _am, _pi, _b=block: _b(
+                                _x, cos=_c, sin=_s, cu_seqlens=_cu, x0=_x0, v0=_v0, attn_mask=_am, pos_ids=_pi
                             ),
-                            x, cos, sin, cu_seqlens, x0, v0, attn_mask,
+                            x, cos, sin, cu_seqlens, x0, v0, attn_mask, pos_ids,
                             use_reentrant=False,
                         )
                     else:
-                        x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, v0=v0, attn_mask=attn_mask)
+                        x = block(x, cos=cos, sin=sin, cu_seqlens=cu_seqlens, x0=x0, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids)
                 if ple_all is not None and i in self._ple_layer_to_slot:
                     slot = self._ple_layer_to_slot[i]
                     x = self.ple_adapters[str(i)](x, ple_all[:, :, slot, :])
@@ -1695,36 +1800,53 @@ class GPT(nn.Module):
                 reduction=reduction,
             )
 
-        # 3b. Optional DeepSeek-V3 Multi-Token Prediction (predict t+2 during training; zero eval cost)
+        # 3b. Optional DeepSeek-V3 Sequential Multi-Token Prediction (t+2..t+1+D during training; 0 eval cost)
         if self.training and self.mtp_block is not None and reduction == "mean" and T > 1:
-            # Pair h_t with embed(y_t) to predict y_{t+1}; pad last col with -100 to keep (B, T) 128-aligned
-            next_emb = self.wte(targets.clamp(min=0)).to(dtype=x.dtype)
-            mtp_in = self.mtp_proj(
-                torch.cat((F.rms_norm(x, (self.cfg.n_embd,)), F.rms_norm(next_emb, (self.cfg.n_embd,))), dim=-1)
-            )
-            h_mtp = self.mtp_ln(self.mtp_block(mtp_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens))
-            targets_t2 = torch.full_like(targets, -100)
-            targets_t2[:, :-1] = targets[:, 1:]
-            # Mask across document boundaries so MTP never predicts across <|bos|>
-            if self.cfg.use_doc_mask:
-                cross_doc = targets[:, :-1].eq(self.cfg.bos_token_id) | targets[:, 1:].eq(self.cfg.bos_token_id)
-                targets_t2[:, :-1] = torch.where(cross_doc, torch.full_like(targets_t2[:, :-1], -100), targets_t2[:, :-1])
-            if self.cfg.use_fused_ce:
-                loss_t2 = fused_linear_cross_entropy(
-                    h_mtp,
-                    self.lm_head.weight,
-                    targets_t2,
-                    reduction="mean",
-                    use_fp8=self.cfg.use_fp8 and self.training,
+            mtp_projs = [self.mtp_proj] + (list(self.mtp_extra_projs) if self.mtp_extra_projs is not None else [])
+            mtp_blocks = [self.mtp_block] + (list(self.mtp_extra_blocks) if self.mtp_extra_blocks is not None else [])
+            mtp_lns = [self.mtp_ln] + (list(self.mtp_extra_lns) if self.mtp_extra_lns is not None else [])
+            n_mtp = min(len(mtp_blocks), T - 1)
+            raw_ws = [0.5 ** k for k in range(n_mtp)]
+            w_norm = self.cfg.mtp_weight / sum(raw_ws)
+            h_prev = x
+            cur_valid_mask = torch.ones_like(targets, dtype=torch.bool)
+            for k in range(n_mtp):
+                shift = k + 1
+                if k == 0:
+                    cond_tok = targets
+                else:
+                    cond_tok = torch.full_like(targets, 0)
+                    cond_tok[:, :-k] = targets[:, k:]
+                next_emb = self.wte(cond_tok.clamp(min=0)).to(dtype=h_prev.dtype)
+                mtp_in = mtp_projs[k](
+                    torch.cat((F.rms_norm(h_prev, (self.cfg.n_embd,)), F.rms_norm(next_emb, (self.cfg.n_embd,))), dim=-1)
                 )
-            else:
-                logits_t2 = self.lm_head(h_mtp)
-                loss_t2 = F.cross_entropy(
-                    logits_t2.float().view(-1, logits_t2.size(-1)),
-                    targets_t2.view(-1),
-                    ignore_index=-100,
-                )
-            loss = loss + self.cfg.mtp_weight * loss_t2
+                h_mtp = mtp_lns[k](mtp_blocks[k](mtp_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens))
+                targets_tk = torch.full_like(targets, -100)
+                targets_tk[:, :-shift] = targets[:, shift:]
+                if self.cfg.use_doc_mask:
+                    cross_doc = cond_tok[:, :-shift].eq(self.cfg.bos_token_id) | targets[:, shift:].eq(self.cfg.bos_token_id)
+                    cur_valid_mask[:, :-shift] = cur_valid_mask[:, :-shift] & (~cross_doc)
+                    targets_tk[:, :-shift] = torch.where(
+                        cur_valid_mask[:, :-shift], targets_tk[:, :-shift], torch.full_like(targets_tk[:, :-shift], -100)
+                    )
+                if self.cfg.use_fused_ce:
+                    loss_tk = fused_linear_cross_entropy(
+                        h_mtp,
+                        self.lm_head.weight,
+                        targets_tk,
+                        reduction="mean",
+                        use_fp8=self.cfg.use_fp8 and self.training,
+                    )
+                else:
+                    logits_tk = self.lm_head(h_mtp)
+                    loss_tk = F.cross_entropy(
+                        logits_tk.float().view(-1, logits_tk.size(-1)),
+                        targets_tk.view(-1),
+                        ignore_index=-100,
+                    )
+                loss = loss + (w_norm * raw_ws[k]) * loss_tk
+                h_prev = h_mtp
 
         # 3b-2. Optional Parallel K-slot dMTP drafter (can activate during mid-train/anneal via _dmtp_enabled)
         if self.training and self.dmtp_head is not None and self._dmtp_enabled and reduction == "mean" and T > self.cfg.dmtp_k + 1:
