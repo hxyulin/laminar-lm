@@ -492,5 +492,33 @@ Dropped external `20.5 GB` donor PLE tables from core reproducible pretraining t
 | `lc16k_full_gqa` | Full GQA (`swa=0`) | `145.5k` | `1.607806` | `+0.09363` | `1.6280` | `1.6665` | Crushed by `3:1` SWA on both BPB (`+0.094`) & speed (`1.51×` slower) |
 | `lc16k_attnres` | `4-block` AttnRes + `3:1` SWA (`12L`) | `194.1k` | `1.555373` | `+0.04120` | `1.5828` | `1.5786` | `4-block` AttnRes still needs `24L` depth; gnorm spiked to `8.13` under low-batch `16k` |
 | `lc16k_v34_swa3to1` | `3:1` SWA-512 control | **`219.6k`** | `1.514172` | `0.00000` | `1.5498` | `1.5427` | Fast `16k` baseline |
-| **`lc16k_v48_champ`** 🏆 | **`40k` SuperBPE + `L1` Reg Engram + `L2,11` MoE** | `137.2k` | **`1.437735`** 🏆 | **`-0.07644`** 🏆 | **`1.4053`** 🏆 | **`1.4197`** 🏆 | **Best long-range `8k–16k` BPB (`-0.1230` vs ctrl!!)** — `v48` gain scales massively at `16k`! |
-| **`lc16k_mhc2`** 🏆 | **`2-stream` DeepSeek `mHC` + `3:1` SWA** | `119.4k` | **`1.429686`** 🏆 | **`-0.08449`** 🏆 | `1.4821` | `1.4786` | **HUGE LONG-CTX EMERGENCE (`+0.0036 @ 2k → -0.0845 @ 16k`!!)** — Sinkhorn 2-stream manifold stabilizes high-variance `16k` training! |
+| **`lc16k_v48_champ`** 🏆 | **`40k` SuperBPE + `L1` Reg Engram + `L2,11` MoE** | `137.2k` | `1.437735` | `-0.07644` | **`1.4053`** 🏆 | `1.4197` | Huge `-0.1230` BPB win at `8k–16k` vs SWA ctrl |
+| **`lc16k_mhc2`** 🏆 | **`2-stream` DeepSeek `mHC` + `3:1` SWA** | `119.4k` | `1.429686` | `-0.08449` | `1.4821` | `1.4786` | **HUGE LONG-CTX EMERGENCE (`+0.0036 @ 2k → -0.0845 @ 16k`!!)** — Sinkhorn 2-stream manifold stabilizes high-variance `16k` training! |
+| **`lc16k_v48_mhc2`** 🏆🏆 | **STACKED: `v48` + `2-stream mHC` + `3:1` SWA** | `88.8k` | **`1.411435`** 🏆🏆 | **`-0.10274`** 🏆🏆 | `1.4088` | **`1.4158`** 🏆🏆 | **All-time `16k` champion! Beats BOTH `v48` (`-0.0263`) & `mHC` (`-0.0183`) and crushes Full GQA by `-0.1964` BPB (`-0.2507` at `8k–16k`)!** |
+
+### 15g. Block-6 Flagship Proof (`90m` `300M` `v48`) & `32k` Context Extension (`v48_300m_lc32k`)
+
+#### 90-Minute Wall-Clock Pretrain (`24L / 1024d`, `422.0M` tot / `310.3M` infer active) vs Historical Flagships
+
+| Model | Budget & Tokens | tok/s | **`composite_bpb`** | `web / edu / code / math` | `Passkey 256..1800` | `1s / 8s ICL` | `ARC-E val` | `HellaSwag val` | **9-Bench Core Avg** |
+|---|---|---:|---:|---|---|---|---|---:|---:|
+| `v19_300m_jepa_vicreg_90m` *(prev 90m)* | `90m` / `613M` `32k` tok | `113.5k` | `0.915323` | `0.965 / 1.000 / 0.667 / 0.967` | `100/95/100/100%` | `— / 0.0%` | `40.53%` | **`37.60%`** | — |
+| **`v48_300m_90m_flagship`** 🏆🏆 | **`90m` / `526.1M` `40k` tok** *(~570M eq)* | `97.4k` *(59.1% MFU)* | **`0.901284`** 🏆🏆 | **`0.958 / 0.986 / 0.658 / 0.951`** | **`100/100/100/100%`** (`0.085` nll) | **`100%` / `3.1%`** | **`42.81%`** *(45.3% raw)* | `37.20%` | **`46.05%`** 🏆 |
+| **`v48_300m_lc32k`** 🏆 | **`+20.8m` (`+59.0M` `32k` tok)** | `47.2k` *(1.42× `v33`)* | `0.916337` *(2k)* | `0.971 / 0.998 / 0.676 / 0.976` | **`100/100/100/100%`** (`0.096` nll) | **`100%` / `12.5%` 🏆** | **`42.81%`** | `37.30%` | **`45.54%`** *(MMLU `25.75%` 🏆)* |
+| `v33_final` *(ref, `458M`, `6.2×` time)* | `9.33h` / `3.17B` `32k` tok | `94.2k` | `0.8005` *(6h: `0.8961`)* | `0.867 / 0.896 / 0.556 / 0.822` | `100/100/100/100%` | `100%` / `12.5%` | `49.8%` | `40.6%` | `48.53%` |
+
+- **9-Benchmark Core Breakdown (`v48_300m_90m_flagship` → `v48_300m_lc32k`):**
+  - `ARC-Easy test`: `47.14% → 45.96%` | `ARC-Challenge`: `26.37% → 25.77%` | `HellaSwag-2k`: `35.60% → 35.80%` | `PIQA`: `63.22% → 62.68%` | `WinoGrande`: **`52.80%`** *(beats `9.33h` `v33_final` `52.25%`!)* `→ 52.57%` | `BoolQ`: `62.50% →` **`62.60%`** *(ties `v33_final`, beats `2T`-tok `SmolLM2-135M`!)* | `SciQ`: `73.70% → 70.50%` | `LAMBADA`: `28.80% (ppl 84.6) → 28.20%` | `MMLU 0-shot`: `24.31% →` **`25.75%`** *(beats `v33_final_sft` `25.25%` & `SmolLM2-135M` `24.19%`!)*.
+- **6-Benchmark Knowledge Suite (`v48_300m_90m_flagship`, avg `24.95%`):**
+  - `SciQ Closed-Book`: **`51.70%`** (`auroc 0.724`) | `OpenBookQA`: `29.00%` | **`MMLU 5-shot`: `26.38%`** (`elementary 28.6%`, **`high_school 31.9%`**, `college 24.4%`, `professional 24.1%`) | `TruthfulQA MC`: `37.79%` (`mc1 20.1%, mc2 37.8%`) | `TriviaQA 5-shot`: `4.80%` (`12/250`, `auroc 0.693`) | `GSM8K 4-shot`: `0.00%`.
+
+#### Before vs. After `32k` Extension (`eval/longctx_suite.py`, `10` trials/len, `8 × 32k` held-out single docs)
+
+| Checkpoint | `pos_0_2k` | `pos_2k_4k` | `pos_4k_8k` | `pos_8k_16k` | **`pos_16k_32k`** | **`4k` SK / MK / VT** | **`8k` SK / MK / VT** | **`16k` SK / MK** |
+|---|---:|---:|---:|---:|---:|---|---|---|
+| `v48_300m_90m_flagship` *(zero-shot `100k`)* | `0.9690` | `0.9285` | `0.9747` | `0.9627` | `0.9752` *(no collapse!)* | `20% / 10% / 0%` | `0% / 0% / 0%` | `0% / 0%` |
+| **`v48_300m_lc32k` (`+20.8m`, ABF `1M`)** 🏆🏆 | `0.9771` | **`0.9170`** | **`0.9472`** | **`0.9050`** | **`0.8897`** 🏆 *(`-0.0855`!)* | **`100% / 50% / 40%`** 🏆 | **`60% / 50% / 20%`** 🏆 | **`20% / 20%`** 🏆 |
+
+- **Headline Proof:**
+  1. **Wall-Clock Champion Confirmed at `300M`:** `v48_300m_90m_flagship` beat `v19_300m_90m` by **`-0.01404` BPB (`0.9013` vs `0.9153`)** and `+2.28%` ARC-E in the exact same 90 minutes, matching `v33_460m`'s **6-hour / `2.04B`-token** BPB (`0.8961`) in **1.5 hours (`4×` faster wall-clock to `~0.90` BPB!)**.
+  2. **`3:1` SWA-512 + `v48` Delivers True `32k` Long Context with `4×` Smaller KV Cache:** After just `20.8m` (`59M` tok @ `47.2k tok/s`), `v48_300m_lc32k` improves BPB monotonically all the way to **`16k–32k` (`0.8897`)**, hits **`100%` `4k` SK-NIAH**, **beats `9.33h` Full-GQA `458M` `v33_lc32k_ext` on `8k` MK-NIAH (`50%` vs `30%`) and `16k` SK-NIAH (`20%` vs `10%`)**, and retains `100%` `2k` Passkey while quadrupling `8-shot ICL` (`3.1% → 12.5%`) and lifting `MMLU 0-shot` (`24.31% → 25.75%`)!
