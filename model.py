@@ -34,6 +34,16 @@ from laminar_backend import (
     laminar_rmsnorm_enabled,
     laminar_varlen_causal_attn,
 )
+from laminar_kernels import (
+    laminar_block_attnres,
+    laminar_gated_ple_forward,
+    laminar_mhc_mean_rmsnorm,
+    laminar_mhc_post_mix,
+    laminar_mhc_pre_mix,
+    laminar_moe_combine,
+    laminar_moe_permute,
+    laminar_relu2,
+)
 from ops import (
     MXFP8Linear,
     build_doc_mask_inputs,
@@ -432,24 +442,26 @@ class MoEMLP(nn.Module):
 
         if x.is_cuda and hasattr(torch, "_grouped_mm"):
             x_bf16 = x_flat.to(torch.bfloat16)
+            N = x_bf16.size(0)
             flat_e = top_idx.reshape(-1)
             order = torch.argsort(flat_e, stable=False)
-            tok_idx = order // self.top_k
+            tok_idx = (order // self.top_k).to(torch.int32)
+            inv_order = torch.empty_like(order)
+            inv_order.scatter_(0, order, torch.arange(N * self.top_k, device=x.device, dtype=order.dtype))
+            inv_order_2d = inv_order.view(N, self.top_k).to(torch.int32)
             counts = torch.bincount(flat_e, minlength=self.n_experts)
             if self.training:
                 self.last_counts.detach().copy_(counts.detach().float())
             offs = counts.cumsum(0, dtype=torch.int32)
 
-            x_sorted = x_bf16.index_select(0, tok_idx)
-            h = F.relu(
-                torch._grouped_mm(x_sorted, self.w1_r.to(torch.bfloat16), offs=offs, out_dtype=torch.bfloat16)
-            ).square().to(torch.bfloat16)
+            x_sorted = laminar_moe_permute(x_bf16, tok_idx, inv_order_2d)
+            z = torch._grouped_mm(x_sorted, self.w1_r.to(torch.bfloat16), offs=offs, out_dtype=torch.bfloat16)
+            h = laminar_relu2(z)
             y_sorted = torch._grouped_mm(h, self.w2_r.to(torch.bfloat16), offs=offs, out_dtype=torch.bfloat16)
 
-            w_sorted = top_w.to(torch.bfloat16).reshape(-1).index_select(0, order).unsqueeze(-1)
-            y_routed = torch.zeros_like(x_bf16)
-            y_routed.index_add_(0, tok_idx, (y_sorted * w_sorted).to(x_bf16.dtype))
-            y_routed = y_routed.to(x.dtype)
+            y_sh_bf16 = y_shared.to(torch.bfloat16) if y_shared is not None else None
+            out = laminar_moe_combine(y_sorted, top_w, inv_order_2d, y_sh_bf16).to(x.dtype)
+            return out.view(B, T, C)
         else:
             # Clean CPU / fallback path for portable eval
             y_routed = torch.zeros_like(x_flat)
@@ -749,13 +761,22 @@ class BlockAttnResMixer(nn.Module):
     def forward(
         self,
         v_hist: torch.Tensor,
-        k_hist: torch.Tensor,
+        k_hist: torch.Tensor | None = None,
         partial: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if partial is None and v_hist.size(0) == 1:
             return v_hist[0]
+        if (
+            v_hist.is_cuda
+            and v_hist.dtype == torch.bfloat16
+            and (v_hist.size(0) + (1 if partial is not None else 0)) <= 10
+            and self.dim <= 1024
+            and (self.dim % 8 == 0)
+        ):
+            return laminar_block_attnres(v_hist, partial, self.query)
         q = self.query.to(v_hist.dtype)
-        logits_h = torch.matmul(k_hist, q)  # (S, B, T)
+        kh = k_hist if k_hist is not None else F.rms_norm(v_hist, (self.dim,))
+        logits_h = torch.matmul(kh, q)  # (S, B, T)
         if partial is None:
             w = F.softmax(logits_h.float(), dim=0).to(v_hist.dtype)
             return (w.unsqueeze(-1) * v_hist).sum(dim=0)
@@ -794,19 +815,13 @@ class MHCSublayerWrapper(nn.Module):
 
     def pre_mix(self, x_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (sublayer_input (B, T, D), H_res (B, T, n, n), H_post (B, T, n))."""
-        u = F.rms_norm(x_streams.mean(dim=-2), (self.dim,))
+        u = laminar_mhc_mean_rmsnorm(x_streams)
         raw = self.phi(u)
-        r_pre, r_post, r_res = raw.split([self.n, self.n, self.n * self.n], dim=-1)
-        h_pre = F.softmax((r_pre + self.b_pre).float(), dim=-1).to(x_streams.dtype)
-        h_post = (2.0 * torch.sigmoid((r_post + self.b_post).float())).to(x_streams.dtype)
-        h_res = self._sinkhorn(r_res.view(*x_streams.shape[:2], self.n, self.n) + self.b_res).to(x_streams.dtype)
-        x_in = torch.einsum("btn,btnd->btd", h_pre, x_streams)
-        return x_in, h_res, h_post
+        return laminar_mhc_pre_mix(x_streams, raw, self.b_pre, self.b_post, self.b_res, self.sinkhorn_iters)
 
     @staticmethod
     def post_mix(x_streams: torch.Tensor, y: torch.Tensor, h_res: torch.Tensor, h_post: torch.Tensor) -> torch.Tensor:
-        mixed = torch.einsum("btnm,btmd->btnd", h_res, x_streams)
-        return mixed + h_post.unsqueeze(-1) * y.unsqueeze(-2)
+        return laminar_mhc_post_mix(x_streams, y, h_res, h_post)
 
 
 class HyperballResidualWrapper(nn.Module):
@@ -1008,15 +1023,10 @@ class GatedPLELayer(nn.Module):
 
     def forward(self, x: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
         e_in = e.to(dtype=x.dtype)
-        k = F.rms_norm(self.w_k(e_in), (self.n_embd,))
-        q = F.rms_norm(x, (self.n_embd,))
-        gate = torch.sigmoid((q * k).sum(dim=-1, keepdim=True) * (self.n_embd ** -0.5))
-        v = gate * self.w_v(e_in)
-        if self.conv1d is not None:
-            v_norm = F.rms_norm(v, (self.n_embd,)).transpose(1, 2)
-            v_pad = F.pad(v_norm, (self.conv_k - 1, 0))
-            v = v + F.silu(self.conv1d(v_pad)).transpose(1, 2)
-        return x + self.alpha_ple.to(dtype=x.dtype) * v
+        wk_e = self.w_k(e_in)
+        wv_e = self.w_v(e_in)
+        w_conv = self.conv1d.weight if self.conv1d is not None else None
+        return laminar_gated_ple_forward(x, wk_e, wv_e, w_conv, self.alpha_ple)
 
 
 class MiniEngramLayer(nn.Module):
@@ -1496,10 +1506,17 @@ class GPT(nn.Module):
         if self._qwen4_ple is not None and idx is not None:
             qwen4_e = self._qwen4_ple.lookup(idx, self.cfg.bos_token_id, x.dtype)
         if self.cfg.resid_type == "attnres":
-            # Block AttnRes: cache normalized keys once per completed depth block
+            # Block AttnRes: when using 1-pass Laminar kernel (S<=9, D<=1024), skip k_hist completely!
             block_size = max(1, self.cfg.n_layer // max(1, self.cfg.attnres_blocks))
+            use_laminar_ar = (
+                x.is_cuda
+                and x.dtype == torch.bfloat16
+                and self.cfg.attnres_blocks <= 9
+                and self.cfg.n_embd <= 1024
+                and (self.cfg.n_embd % 8 == 0)
+            )
             v_hist = x.unsqueeze(0)
-            k_hist = F.rms_norm(x, (self.cfg.n_embd,)).unsqueeze(0)
+            k_hist: torch.Tensor | None = None if use_laminar_ar else F.rms_norm(x, (self.cfg.n_embd,)).unsqueeze(0)
             partial: torch.Tensor | None = None
             use_ckpt = bool(self.training and self.cfg.use_grad_checkpoint)
             for i, block in enumerate(self.blocks):
@@ -1547,7 +1564,8 @@ class GPT(nn.Module):
 
                 if (i + 1) % block_size == 0 or (i + 1) == self.cfg.n_layer:
                     v_hist = torch.cat((v_hist, partial.unsqueeze(0)), dim=0)
-                    k_hist = torch.cat((k_hist, F.rms_norm(partial, (self.cfg.n_embd,)).unsqueeze(0)), dim=0)
+                    if k_hist is not None:
+                        k_hist = torch.cat((k_hist, F.rms_norm(partial, (self.cfg.n_embd,)).unsqueeze(0)), dim=0)
                     partial = None
             x = self.attnres_final(v_hist, k_hist, None)
         elif self.cfg.resid_type == "mhc":

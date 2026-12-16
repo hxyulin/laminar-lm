@@ -540,6 +540,7 @@ def train(cfg: TrainConfig) -> None:
             get_flash_attn()
         if cfg.compile and cfg.backend != "eager" and use_cuda:
             torch._dynamo.config.cache_size_limit = 64
+            torch._dynamo.config.recompile_limit = 64
             model = torch.compile(raw_model, backend=cfg.backend)
         else:
             model = raw_model

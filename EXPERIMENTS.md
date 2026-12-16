@@ -522,3 +522,25 @@ Dropped external `20.5 GB` donor PLE tables from core reproducible pretraining t
 - **Headline Proof:**
   1. **Wall-Clock Champion Confirmed at `300M`:** `v48_300m_90m_flagship` beat `v19_300m_90m` by **`-0.01404` BPB (`0.9013` vs `0.9153`)** and `+2.28%` ARC-E in the exact same 90 minutes, matching `v33_460m`'s **6-hour / `2.04B`-token** BPB (`0.8961`) in **1.5 hours (`4×` faster wall-clock to `~0.90` BPB!)**.
   2. **`3:1` SWA-512 + `v48` Delivers True `32k` Long Context with `4×` Smaller KV Cache:** After just `20.8m` (`59M` tok @ `47.2k tok/s`), `v48_300m_lc32k` improves BPB monotonically all the way to **`16k–32k` (`0.8897`)**, hits **`100%` `4k` SK-NIAH**, **beats `9.33h` Full-GQA `458M` `v33_lc32k_ext` on `8k` MK-NIAH (`50%` vs `30%`) and `16k` SK-NIAH (`20%` vs `10%`)**, and retains `100%` `2k` Passkey while quadrupling `8-shot ICL` (`3.1% → 12.5%`) and lifting `MMLU 0-shot` (`24.31% → 25.75%`)!
+
+---
+
+## Phase 16 — Custom Laminar CUDA Kernel Pass (`laminar_kernels.py`, RTX 5090 `sm_120a`)
+
+Compiled & launched in-process via `liblaminar_runtime` (`rt.compile_cubin` + `CudaKernelRunner`, zero changes to upstream `hxyulin/laminar`) and wrapped as zero-graph-break `@torch.library.custom_op` kernels (`register_autograd` + `register_fake`) + `torch._dynamo.config.recompile_limit = 64`:
+
+1. **`laminar_block_attnres`** — 1-pass register-resident Kimi Block AttnRes Fwd + persistent-CTA Bwd (`dot(RMSNorm(v), q) = inv_rms * dot(v, q)` in registers; eliminates `k_hist` and `(S, B, T, D)` intermediate activation → **`77%` peak HBM bandwidth**, `1.028 → 0.560 ms` **`1.83×` vs compiled / `3.27×` vs eager**).
+2. **`laminar_mhc_{mean_rmsnorm, pre_mix, post_mix}`** — 0-spill `__shared__`-history Sinkhorn-Knopp Fwd + exact reverse-mode VJP + templated `N_S=2,4` BF16×8 stream mixing (`3.621 → 1.441 ms`, **`2.51×` faster**).
+3. **`laminar_gated_ple_forward`** (`Mini-Engram` / `GatedPLELayer`) — single-pass RMSNorm-dot-sigmoid gate + V-RMSNorm + **zero-transpose `(B, T, D)` causal depthwise Conv1d + SiLU + alpha residual** (`2.978 → 1.034 ms`, **`2.88×` faster**).
+4. **`laminar_moe_{permute, relu2, combine}`** — zero-atomic `inv_order` gather-permute & gather-combine (with fused shared-expert residual add) + vectorized BF16×8 `ReLU²` (`7.550 → 5.349 ms`, **`1.41×` faster**).
+
+### Full-Model End-to-End Speedup (`24L/1024d` `40k` vocab, MXFP8 + `torch.compile(backend="laminar-inductor")`)
+
+| Architecture | Before (`tok/s` / Peak VRAM) | **After Laminar Kernels (`tok/s` / Peak VRAM)** | **Speedup** | **VRAM Delta** |
+|---|---:|---:|---:|---:|
+| `v34` + `L1` `67M` Mini-Engram | `122.1k` / `20.59 GB` | **`130.0k` / `18.98 GB`** *(within `0.8%` of `v34` `131.1k`!)* | **`+6.5%`** *(Engram tax `9.2 → 1.1 ms`!)* | **`-1.61 GB`** |
+| **`v48 Full` (`40k`+Engram+MoE+MTP)** | `97.0k` / `22.82 GB` | **`108.1k` / `20.53 GB`** *(~`117k` 32k-text-equiv/s!)* | **`+11.4%`** *(`-17.3 ms/micro`)* | **`-2.29 GB`** |
+| **`8-Block Kimi AttnRes` (`NO ckpt, bs=8`)** | `77.3k` / `24.88 GB` | **`107.8k` / `21.40 GB`** | **`+39.5%` (`1.39×`)** | **`-3.48 GB`** |
+| **`v49` (`v48` + `8-Blk AttnRes`)** 🏆🏆 | `43.1k` *(ckpt `bs=8`)* / `55.9k` *(`bs=4`, `bs=8` OOM)* | **`86.6k` (`NO ckpt, bs=8`!) / `23.50 GB`** | **`2.01×` (`+101%`!!)** | **Eliminates `grad_ckpt`!** |
+| **`2-stream DeepSeek mHC` (`24L`)** | `63.5k` *(`bs=4`)* / `49.5k` *(ckpt)* | **`94.3k` (`bs=4`, `13.6 GB`) / `92.6k` (`bs=8`, `25.1 GB`)** | **`1.49×`** *(**`1.87×`** vs ckpt)* | Fits `bs=8` NO ckpt! |
+| **`16k` Native `lc16k_v48_mhc2`** (`12L`) 🏆 | `88.8k` / — | **`131.0k` / `3.97 GB`** | **`1.48×` (`+47.5%`!!)** | **`3.97 GB`** @ `16k` |
