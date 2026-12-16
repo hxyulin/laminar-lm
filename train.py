@@ -61,6 +61,7 @@ class TrainConfig:
     use_doc_mask: bool = True
     resid_type: str = "standard"
     attnres_blocks: int = 4
+    attnres_mode: str = "all"
     mhc_streams: int = 4
     use_branch_scale: bool = False
     use_logit_scale: bool = False
@@ -385,6 +386,7 @@ def train(cfg: TrainConfig) -> None:
         use_doc_mask=cfg.use_doc_mask,
         resid_type=cfg.resid_type,
         attnres_blocks=cfg.attnres_blocks,
+        attnres_mode=cfg.attnres_mode,
         mhc_streams=cfg.mhc_streams,
         use_branch_scale=cfg.use_branch_scale,
         use_logit_scale=(cfg.use_logit_scale or cfg.embed_row_pin),
@@ -889,6 +891,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--no-doc-mask", action="store_true")
     p.add_argument("--resid-type", type=str, default="standard", choices=["standard", "attnres", "mhc", "hyperball"])
     p.add_argument("--attnres-blocks", type=int, default=4)
+    p.add_argument("--attnres-mode", type=str, default="all", choices=["all", "pre_attn", "boundary"])
     p.add_argument("--mhc-streams", type=int, default=4)
     p.add_argument("--mtp", action="store_true")
     p.add_argument("--mtp-weight", type=float, default=0.3)
@@ -1008,6 +1011,7 @@ def parse_args() -> TrainConfig:
         use_doc_mask=not a.no_doc_mask,
         resid_type=a.resid_type,
         attnres_blocks=a.attnres_blocks,
+        attnres_mode=a.attnres_mode,
         mhc_streams=a.mhc_streams,
         use_mtp=a.mtp,
         mtp_weight=a.mtp_weight,

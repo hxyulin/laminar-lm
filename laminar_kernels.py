@@ -3137,8 +3137,13 @@ extern "C" __global__ __launch_bounds__(128, 4) void laminar_block_attnres_rmsno
             laminar_block_attnres_rmsnorm_bwd_impl<true, false, false>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
         }
     } else {
-        if (accum_dv) laminar_block_attnres_rmsnorm_bwd_impl<false, false, true>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
-        else          laminar_block_attnres_rmsnorm_bwd_impl<false, false, false>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
+        if (has_iter_emb) {
+            if (accum_dv) laminar_block_attnres_rmsnorm_bwd_impl<false, true, true>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
+            else          laminar_block_attnres_rmsnorm_bwd_impl<false, true, false>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
+        } else {
+            if (accum_dv) laminar_block_attnres_rmsnorm_bwd_impl<false, false, true>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
+            else          laminar_block_attnres_rmsnorm_bwd_impl<false, false, false>(grad_out, v_buf, partial, query, iter_emb, w_saved, inv_rms_saved, dot_vq_saved, inv_rms_h_saved, dv_buf, dpartial, dq_fp32, diter_fp32, S, has_partial, N, D);
+        }
     }
 }
 
