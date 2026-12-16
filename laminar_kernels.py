@@ -3374,6 +3374,7 @@ class _AttnResMixFn(torch.autograd.Function):
         query: torch.Tensor,
         iter_emb: torch.Tensor | None,
         tape: "AttnResTape",
+        start: int,
         S: int,
         do_rmsnorm: bool,
     ):
@@ -3394,7 +3395,7 @@ class _AttnResMixFn(torch.autograd.Function):
 
         runner, fn = _get_laminar_fn(_BLOCK_ATTNRES_TAPE_CUDA, "laminar_block_attnres_rmsnorm_fwd_bf16")
         c_args = [
-            ctypes.c_uint64(int(tape.v_buf.data_ptr())),
+            ctypes.c_uint64(int(tape.v_buf[start].data_ptr())),
             ctypes.c_uint64(int(p_c.data_ptr()) if p_c is not None else 0),
             ctypes.c_uint64(int(q_c.data_ptr())),
             ctypes.c_uint64(int(e_c.data_ptr()) if e_c is not None else 0),
@@ -3414,6 +3415,7 @@ class _AttnResMixFn(torch.autograd.Function):
         runner.launch(fn, (N, 1, 1), (128, 1, 1), c_args, stream=stream)
 
         ctx.tape = tape
+        ctx.start = start
         ctx.S = S
         ctx.has_partial = has_partial
         ctx.has_iter_emb = has_iter_emb
@@ -3437,6 +3439,7 @@ class _AttnResMixFn(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor, _grad_chain: torch.Tensor):
         p_c, q_c, e_c, w_out, ir_out, dot_out, ir_h_out = ctx.saved_tensors
         tape: AttnResTape = ctx.tape
+        start: int = ctx.start
         S: int = ctx.S
         has_partial: bool = ctx.has_partial
         has_iter_emb: bool = ctx.has_iter_emb
@@ -3445,8 +3448,11 @@ class _AttnResMixFn(torch.autograd.Function):
 
         go_c = grad_out.contiguous().to(torch.bfloat16)
         if tape.dv_buf is None:
-            # First backward call (attnres_final, where S == S_final): allocate once & overwrite (no memset!)
-            tape.dv_buf = torch.empty((tape.max_slabs, N, D), device=tape.device, dtype=torch.bfloat16)
+            # First backward call (attnres_final): zero-init when windowed (start > 0) so earlier slots start at 0
+            if start > 0:
+                tape.dv_buf = torch.zeros((tape.max_slabs, N, D), device=tape.device, dtype=torch.bfloat16)
+            else:
+                tape.dv_buf = torch.empty((tape.max_slabs, N, D), device=tape.device, dtype=torch.bfloat16)
             accum_dv = 0
         else:
             accum_dv = 1
@@ -3461,7 +3467,7 @@ class _AttnResMixFn(torch.autograd.Function):
             runner, fn = _get_laminar_fn(_BLOCK_ATTNRES_TAPE_CUDA, "laminar_block_attnres_rmsnorm_bwd_fast_bf16")
             c_args = [
                 ctypes.c_uint64(int(go_c.data_ptr())),
-                ctypes.c_uint64(int(tape.v_buf.data_ptr())),
+                ctypes.c_uint64(int(tape.v_buf[start].data_ptr())),
                 ctypes.c_uint64(int(p_c.data_ptr()) if has_partial else 0),
                 ctypes.c_uint64(int(q_c.data_ptr())),
                 ctypes.c_uint64(0),
@@ -3469,7 +3475,7 @@ class _AttnResMixFn(torch.autograd.Function):
                 ctypes.c_uint64(int(ir_out.data_ptr())),
                 ctypes.c_uint64(int(dot_out.data_ptr())),
                 ctypes.c_uint64(int(ir_h_out.data_ptr())),
-                ctypes.c_uint64(int(tape.dv_buf.data_ptr())),
+                ctypes.c_uint64(int(tape.dv_buf[start].data_ptr())),
                 ctypes.c_uint64(int(dpartial.data_ptr()) if dpartial is not None else 0),
                 ctypes.c_uint64(int(dq_fp32.data_ptr())),
                 ctypes.c_uint64(0),
@@ -3483,7 +3489,7 @@ class _AttnResMixFn(torch.autograd.Function):
             runner, fn = _get_laminar_fn(_BLOCK_ATTNRES_TAPE_CUDA, "laminar_block_attnres_rmsnorm_bwd_gen_bf16")
             c_args = [
                 ctypes.c_uint64(int(go_c.data_ptr())),
-                ctypes.c_uint64(int(tape.v_buf.data_ptr())),
+                ctypes.c_uint64(int(tape.v_buf[start].data_ptr())),
                 ctypes.c_uint64(int(p_c.data_ptr()) if has_partial else 0),
                 ctypes.c_uint64(int(q_c.data_ptr())),
                 ctypes.c_uint64(int(e_c.data_ptr()) if has_iter_emb else 0),
@@ -3491,7 +3497,7 @@ class _AttnResMixFn(torch.autograd.Function):
                 ctypes.c_uint64(int(ir_out.data_ptr())),
                 ctypes.c_uint64(int(dot_out.data_ptr())),
                 ctypes.c_uint64(int(ir_h_out.data_ptr()) if do_rmsnorm else 0),
-                ctypes.c_uint64(int(tape.dv_buf.data_ptr())),
+                ctypes.c_uint64(int(tape.dv_buf[start].data_ptr())),
                 ctypes.c_uint64(int(dpartial.data_ptr()) if dpartial is not None else 0),
                 ctypes.c_uint64(int(dq_fp32.data_ptr())),
                 ctypes.c_uint64(int(diter_fp32.data_ptr()) if diter_fp32 is not None else 0),
@@ -3509,7 +3515,7 @@ class _AttnResMixFn(torch.autograd.Function):
         dp_ret = dpartial.view(tape.orig_shape).to(ctx.p_dtype) if dpartial is not None else None
         dq_ret = dq_fp32.to(ctx.q_dtype)
         de_ret = diter_fp32.to(ctx.e_dtype) if diter_fp32 is not None else None
-        return d_chain, dp_ret, dq_ret, de_ret, None, None, None
+        return d_chain, dp_ret, dq_ret, de_ret, None, None, None, None
 
 
 class AttnResTape:
@@ -3523,11 +3529,12 @@ class AttnResTape:
       3. All 48+ separate `ln_1` / `ln_2` RMSNorm & `v_iter_emb` HBM round-trips (fused in-register).
     """
 
-    def __init__(self, x0: torch.Tensor, max_slabs: int):
+    def __init__(self, x0: torch.Tensor, max_slabs: int, window: int = 0):
         self.orig_shape = x0.shape
         self.D = int(x0.shape[-1])
         self.N = int(x0.numel() // self.D)
         self.max_slabs = int(max_slabs)
+        self.window = int(window)
         self.device = x0.device
         self.v_buf: torch.Tensor | None = torch.empty(
             (self.max_slabs, self.N, self.D), device=self.device, dtype=torch.bfloat16
@@ -3555,6 +3562,8 @@ class AttnResTape:
         iter_emb: torch.Tensor | None = None,
         do_rmsnorm: bool = False,
     ) -> torch.Tensor:
+        start = max(0, self.cur_S - self.window) if self.window > 0 else 0
+        S = self.cur_S - start
         if torch.is_grad_enabled() and (
             self._chain.requires_grad
             or query.requires_grad
@@ -3562,13 +3571,12 @@ class AttnResTape:
             or (iter_emb is not None and iter_emb.requires_grad)
         ):
             out, self._chain = _AttnResMixFn.apply(
-                self._chain, partial, query, iter_emb, self, self.cur_S, do_rmsnorm
+                self._chain, partial, query, iter_emb, self, start, S, do_rmsnorm
             )
             return out
         # Inference / no_grad fast path (zero autograd overhead)
         has_partial = partial is not None
         has_iter_emb = iter_emb is not None
-        S = self.cur_S
         S_tot = S + (1 if has_partial else 0)
         p_c = partial.contiguous().to(torch.bfloat16) if has_partial else None
         q_c = query.contiguous().to(torch.bfloat16)
@@ -3581,7 +3589,7 @@ class AttnResTape:
         runner, fn = _get_laminar_fn(_BLOCK_ATTNRES_TAPE_CUDA, "laminar_block_attnres_rmsnorm_fwd_bf16")
         assert self.v_buf is not None
         c_args = [
-            ctypes.c_uint64(int(self.v_buf.data_ptr())),
+            ctypes.c_uint64(int(self.v_buf[start].data_ptr())),
             ctypes.c_uint64(int(p_c.data_ptr()) if p_c is not None else 0),
             ctypes.c_uint64(int(q_c.data_ptr())),
             ctypes.c_uint64(int(e_c.data_ptr()) if e_c is not None else 0),

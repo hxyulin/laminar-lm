@@ -62,6 +62,9 @@ class TrainConfig:
     resid_type: str = "standard"
     attnres_blocks: int = 4
     attnres_mode: str = "all"
+    attnres_window: int = 0
+    canon_layers: str = ""
+    canon_k: int = 4
     mhc_streams: int = 4
     use_branch_scale: bool = False
     use_logit_scale: bool = False
@@ -74,6 +77,7 @@ class TrainConfig:
     recur_coda: int = 2
     recur_spec: str = ""
     recur_adaptive: bool = False
+    recur_aux_weight: float = 0.0
     qk_log_alpha: float = 0.0
     qk_log_floor: int = 2048
     ple_path: str = ""
@@ -387,6 +391,9 @@ def train(cfg: TrainConfig) -> None:
         resid_type=cfg.resid_type,
         attnres_blocks=cfg.attnres_blocks,
         attnres_mode=cfg.attnres_mode,
+        attnres_window=cfg.attnres_window,
+        canon_layers=cfg.canon_layers,
+        canon_k=cfg.canon_k,
         mhc_streams=cfg.mhc_streams,
         use_branch_scale=cfg.use_branch_scale,
         use_logit_scale=(cfg.use_logit_scale or cfg.embed_row_pin),
@@ -399,6 +406,7 @@ def train(cfg: TrainConfig) -> None:
         recur_coda=cfg.recur_coda,
         recur_spec=cfg.recur_spec,
         recur_adaptive=cfg.recur_adaptive,
+        recur_aux_weight=cfg.recur_aux_weight,
         qk_log_alpha=cfg.qk_log_alpha,
         qk_log_floor=cfg.qk_log_floor,
         ple_path=cfg.ple_path,
@@ -843,6 +851,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--recur-coda", type=int, default=2)
     p.add_argument("--recur-spec", type=str, default="", help="Multi-stage AttnRes looping spans, e.g. '3-10x2' or '3-6x2,11-14x2'")
     p.add_argument("--recur-adaptive", action="store_true", help="Sample loop depth 1..R during training for test-time scaling")
+    p.add_argument("--recur-aux-weight", type=float, default=0.0, help="Pass-1 deep supervision auxiliary CE weight on looped models")
     p.add_argument("--qk-log-alpha", type=float, default=0.0, help="SSMax log-scaling alpha on global attention (e.g. 0.15)")
     p.add_argument("--qk-log-floor", type=int, default=2048, help="Position floor for SSMax log-scaling")
     p.add_argument("--ple-path", type=str, default="", help="Path to frozen donor PLE table (.pt) for Engram/PLE transfer")
@@ -892,6 +901,9 @@ def parse_args() -> TrainConfig:
     p.add_argument("--resid-type", type=str, default="standard", choices=["standard", "attnres", "mhc", "hyperball"])
     p.add_argument("--attnres-blocks", type=int, default=4)
     p.add_argument("--attnres-mode", type=str, default="all", choices=["all", "pre_attn", "boundary"])
+    p.add_argument("--attnres-window", type=int, default=0, help="ARLoop sliding-window depth attention (0=full history, >0=last W slabs)")
+    p.add_argument("--canon-layers", type=str, default="", help="Canon layers: '' (off), 'a' (pre-attn), 'ac' (pre-attn + pre-mlp)")
+    p.add_argument("--canon-k", type=int, default=4, help="Causal depthwise conv width for Canon layers")
     p.add_argument("--mhc-streams", type=int, default=4)
     p.add_argument("--mtp", action="store_true")
     p.add_argument("--mtp-weight", type=float, default=0.3)
@@ -969,6 +981,7 @@ def parse_args() -> TrainConfig:
         recur_coda=a.recur_coda,
         recur_spec=a.recur_spec,
         recur_adaptive=a.recur_adaptive,
+        recur_aux_weight=a.recur_aux_weight,
         qk_log_alpha=a.qk_log_alpha,
         qk_log_floor=a.qk_log_floor,
         ple_path=a.ple_path,
@@ -1012,6 +1025,9 @@ def parse_args() -> TrainConfig:
         resid_type=a.resid_type,
         attnres_blocks=a.attnres_blocks,
         attnres_mode=a.attnres_mode,
+        attnres_window=a.attnres_window,
+        canon_layers=a.canon_layers,
+        canon_k=a.canon_k,
         mhc_streams=a.mhc_streams,
         use_mtp=a.mtp,
         mtp_weight=a.mtp_weight,

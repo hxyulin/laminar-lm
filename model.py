@@ -89,6 +89,9 @@ class GPTConfig:
     resid_type: str = "standard" # "standard", "attnres", "mhc" (Sinkhorn), or "hyperball" (Beam 2 4-stream L2-pinned)
     attnres_blocks: int = 4      # Number of depth blocks for Block AttnRes (12L / 4 = 3L/block)
     attnres_mode: str = "all"    # "all" (pre-attn + pre-mlp), "pre_attn" (50% calls), or "boundary" (block/loop boundaries only)
+    attnres_window: int = 0      # ARLoop sliding-window depth attention (0 = full history, >0 = last W slabs)
+    canon_layers: str = ""       # Physics of LMs 4.1 Canon layers: "" (off), "a" (pre-attn), "ac" (pre-attn + pre-mlp)
+    canon_k: int = 4             # Causal depthwise conv kernel width for Canon layers
     mhc_streams: int = 4         # Number of parallel residual streams for DeepSeek mHC
     mhc_sinkhorn_iters: int = 5  # Sinkhorn-Knopp iterations for doubly-stochastic H_res
     use_branch_scale: bool = False  # Learnable per-sublayer residual scalars (pairs with MuonH uniform spheres)
@@ -102,6 +105,7 @@ class GPTConfig:
     recur_coda: int = 2               # Number of non-looped coda blocks after recurrent core
     recur_spec: str = ""              # Multi-stage AttnRes looping spans, e.g. "3-10x2" or "3-6x2,11-14x2"
     recur_adaptive: bool = False      # Train with random loop depth 1..R per batch for test-time scaling
+    recur_aux_weight: float = 0.0     # Pass-1 deep supervision auxiliary CE weight on looped models (>0 enables, e.g. 0.15)
     qk_log_alpha: float = 0.0         # SSMax / Inkling-2-Mini log-scaling alpha on global attn (>0 enables, e.g. 0.15)
     qk_log_floor: int = 2048          # Position floor n_floor for SSMax log(max(pos, n_floor)/n_floor)
     ple_path: str = ""                # Path to frozen donor PLE table (.pt) for Engram/PLE transfer
@@ -774,6 +778,25 @@ class ParallelDMTPHead(nn.Module):
         return total_loss / w_sum
 
 
+class CausalCanon1D(nn.Module):
+    """Physics of LMs 4.1 Canon layer: zero-transpose causal residual depthwise Conv1d(k)."""
+
+    def __init__(self, dim: int, k: int = 4):
+        super().__init__()
+        self.k = max(1, int(k))
+        self.weight = nn.Parameter(torch.zeros(self.k, dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.weight.to(x.dtype)
+        out = x + x * w[0]
+        T = x.size(1)
+        for d in range(1, self.k):
+            if T > d:
+                shifted = F.pad(x[:, :-d, :], (0, 0, d, 0))
+                out = out + shifted * w[d]
+        return out
+
+
 class BlockAttnResMixer(nn.Module):
     """Depth-wise softmax attention over cached block summaries (V_hist, K_hist) + running partial sum."""
 
@@ -938,6 +961,9 @@ class Block(nn.Module):
         else:
             self.x0_lambda_r = None
             self.x0_lambda_0 = None
+        canon_spec = cfg.canon_layers.lower().strip()
+        self.canon_a = CausalCanon1D(cfg.n_embd, cfg.canon_k) if "a" in canon_spec else None
+        self.canon_c = CausalCanon1D(cfg.n_embd, cfg.canon_k) if "c" in canon_spec else None
 
     def forward(
         self,
@@ -992,12 +1018,15 @@ class Block(nn.Module):
         if lam_r is not None and x0 is not None:
             x = lam_r.to(x.dtype) * x + lam_0.to(x.dtype) * x0
 
+        h_attn_in = self.ln_1(x)
+        if self.canon_a is not None:
+            h_attn_in = self.canon_a(h_attn_in)
         v_out = None
         if self.mixer_kind in ("D", "K"):
-            attn_out = self.attn(self.ln_1(x), cos=cos, sin=sin, cu_seqlens=cu_seqlens)
+            attn_out = self.attn(h_attn_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens)
         elif return_v:
             attn_out, v_out = self.attn(
-                self.ln_1(x),
+                h_attn_in,
                 cos=cos,
                 sin=sin,
                 cu_seqlens=cu_seqlens,
@@ -1008,7 +1037,7 @@ class Block(nn.Module):
             )
         else:
             attn_out = self.attn(
-                self.ln_1(x),
+                h_attn_in,
                 cos=cos,
                 sin=sin,
                 cu_seqlens=cu_seqlens,
@@ -1022,10 +1051,16 @@ class Block(nn.Module):
         a_m = a_mlp_ovr if a_mlp_ovr is not None else self.alpha_mlp
         if a_a is not None:
             x = x + a_a.to(x.dtype) * attn_out
-            x = x + a_m.to(x.dtype) * self.mlp(self.ln_2(x))
+            h_mlp_in = self.ln_2(x)
+            if self.canon_c is not None:
+                h_mlp_in = self.canon_c(h_mlp_in)
+            x = x + a_m.to(x.dtype) * self.mlp(h_mlp_in)
         else:
             x = x + attn_out
-            x = x + self.mlp(self.ln_2(x))
+            h_mlp_in = self.ln_2(x)
+            if self.canon_c is not None:
+                h_mlp_in = self.canon_c(h_mlp_in)
+            x = x + self.mlp(h_mlp_in)
         if return_v:
             assert v_out is not None
             return x, v_out
@@ -1341,6 +1376,11 @@ class GPT(nn.Module):
             self.v_x0_lambda_0 = None
             self.v_pre_lambda = None
 
+        self.attnres_pass1_aux = (
+            BlockAttnResMixer(cfg.n_embd)
+            if (cfg.resid_type == "attnres" and len(self._recur_schedule) > 0 and cfg.recur_aux_weight > 0.0)
+            else None
+        )
         self.ln_f = _make_norm(cfg.n_embd, cfg)
         self.logit_scale = nn.Parameter(torch.tensor(4.0, dtype=torch.float32)) if cfg.use_logit_scale else None
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
@@ -1437,6 +1477,10 @@ class GPT(nn.Module):
             if cfg.resid_type == "mhc":
                 nn.init.zeros_(block.mhc_1.phi.weight)
                 nn.init.zeros_(block.mhc_2.phi.weight)
+            if block.canon_a is not None:
+                nn.init.zeros_(block.canon_a.weight)
+            if block.canon_c is not None:
+                nn.init.zeros_(block.canon_c.weight)
         if self.mtp_block is not None:
             nn.init.normal_(self.mtp_block.attn.c_proj.weight, mean=0.0, std=resid_std)
             nn.init.normal_(self.mtp_block.mlp.c_proj.weight, mean=0.0, std=resid_std)
@@ -1610,6 +1654,7 @@ class GPT(nn.Module):
         v0: torch.Tensor | None = None
         h_ema_in: torch.Tensor | None = None
         h_jepa_ctx: torch.Tensor | None = None
+        h_pass1: torch.Tensor | None = None
         # Compute exact intra-document positions once when SSMax log-scaling is active
         pos_ids: torch.Tensor | None = None
         if self.cfg.qk_log_alpha > 0.0:
@@ -1654,11 +1699,21 @@ class GPT(nn.Module):
             )
             use_ckpt = bool(self.training and self.cfg.use_grad_checkpoint)
             ar_mode = self.cfg.attnres_mode
+            ar_win = int(self.cfg.attnres_window)
             if use_laminar_tape:
                 do_fused_rms = self.cfg.norm_type == "rmsnorm"
-                tape = AttnResTape(x, max_slabs=max_slabs)
+                tape = AttnResTape(x, max_slabs=max_slabs, window=ar_win)
                 partial: torch.Tensor | None = None
                 for step_pos, (v_idx, p_i, _st_id, it_idx, is_start) in enumerate(active_steps):
+                    if (
+                        self.training
+                        and targets is not None
+                        and self.attnres_pass1_aux is not None
+                        and h_pass1 is None
+                        and is_start
+                        and it_idx == 1
+                    ):
+                        h_pass1 = tape.mix(partial, self.attnres_pass1_aux.query, iter_emb=None, do_rmsnorm=False)
                     block = self.blocks[p_i]
                     ar1 = self.v_attnres_1[v_idx] if use_sched else block.attnres_1
                     ar2 = (self.v_attnres_2[v_idx] if (use_sched and self.v_attnres_2 is not None) else block.attnres_2)
@@ -1681,6 +1736,8 @@ class GPT(nn.Module):
                         else:
                             x_cur = partial
                         h_attn_in = block.ln_1(x_cur)
+                        if block.canon_a is not None:
+                            h_attn_in = block.canon_a(h_attn_in)
                         if self.cfg.use_value_residual and step_pos == 0 and block.mixer_kind not in ("D", "K"):
                             if use_ckpt:
                                 out_attn, v0 = grad_checkpoint(
@@ -1709,6 +1766,8 @@ class GPT(nn.Module):
                                 )
                         x_cur = x_cur + (a_attn.to(out_attn.dtype) * out_attn if a_attn is not None else out_attn)
                         h_mlp_in = block.ln_2(x_cur)
+                        if block.canon_c is not None:
+                            h_mlp_in = block.canon_c(h_mlp_in)
                         if use_ckpt:
                             out_mlp = grad_checkpoint(lambda _h, _b=block: _b.mlp(_h), h_mlp_in, use_reentrant=False)
                         else:
@@ -1718,6 +1777,8 @@ class GPT(nn.Module):
                         # Mix only before Attention (50% fewer AttnRes calls); plain pre-norm residual before MLP
                         h = tape.mix(partial, ar1.query, iter_emb=iter_e, do_rmsnorm=False)
                         h_attn_in = block.ln_1(h)
+                        if block.canon_a is not None:
+                            h_attn_in = block.canon_a(h_attn_in)
                         if self.cfg.use_value_residual and step_pos == 0 and block.mixer_kind not in ("D", "K"):
                             if use_ckpt:
                                 out_attn, v0 = grad_checkpoint(
@@ -1746,6 +1807,8 @@ class GPT(nn.Module):
                                 )
                         s_attn = a_attn.to(out_attn.dtype) * out_attn if a_attn is not None else out_attn
                         h_mlp_in = block.ln_2(h + s_attn)
+                        if block.canon_c is not None:
+                            h_mlp_in = block.canon_c(h_mlp_in)
                         partial = s_attn if partial is None else (partial + s_attn)
                         if use_ckpt:
                             out_mlp = grad_checkpoint(lambda _h, _b=block: _b.mlp(_h), h_mlp_in, use_reentrant=False)
@@ -1755,6 +1818,8 @@ class GPT(nn.Module):
                     else:
                         h = tape.mix(partial, ar1.query, iter_emb=iter_e, do_rmsnorm=do_fused_rms)
                         h_attn_in = h if do_fused_rms else block.ln_1(h)
+                        if block.canon_a is not None:
+                            h_attn_in = block.canon_a(h_attn_in)
                         if self.cfg.use_value_residual and step_pos == 0 and block.mixer_kind not in ("D", "K"):
                             if use_ckpt:
                                 out_attn, v0 = grad_checkpoint(
@@ -1785,6 +1850,8 @@ class GPT(nn.Module):
 
                         h = tape.mix(partial, ar2.query, iter_emb=None, do_rmsnorm=do_fused_rms)
                         h_mlp_in = h if do_fused_rms else block.ln_2(h)
+                        if block.canon_c is not None:
+                            h_mlp_in = block.canon_c(h_mlp_in)
                         if use_ckpt:
                             out_mlp = grad_checkpoint(lambda _h, _b=block: _b.mlp(_h), h_mlp_in, use_reentrant=False)
                         else:
@@ -1803,6 +1870,17 @@ class GPT(nn.Module):
                 k_hist: torch.Tensor | None = F.rms_norm(x, (self.cfg.n_embd,), eps=1e-6).unsqueeze(0)
                 partial = None
                 for step_pos, (v_idx, p_i, _st_id, it_idx, is_start) in enumerate(active_steps):
+                    vh_cur = v_hist[-ar_win:] if ar_win > 0 else v_hist
+                    kh_cur = (k_hist[-ar_win:] if (k_hist is not None and ar_win > 0) else k_hist)
+                    if (
+                        self.training
+                        and targets is not None
+                        and self.attnres_pass1_aux is not None
+                        and h_pass1 is None
+                        and is_start
+                        and it_idx == 1
+                    ):
+                        h_pass1 = self.attnres_pass1_aux(vh_cur, kh_cur, partial)
                     block = self.blocks[p_i]
                     ar1 = self.v_attnres_1[v_idx] if use_sched else block.attnres_1
                     ar2 = (self.v_attnres_2[v_idx] if (use_sched and self.v_attnres_2 is not None) else block.attnres_2)
@@ -1813,81 +1891,99 @@ class GPT(nn.Module):
                         if step_pos == 0:
                             x_cur = x
                         elif partial is None:
-                            x_cur = ar1(v_hist, k_hist, None)
+                            x_cur = ar1(vh_cur, kh_cur, None)
                             if use_sched and is_start and it_idx > 0 and self.v_iter_emb is not None:
                                 x_cur = x_cur + self.v_iter_emb[v_idx].to(x_cur.dtype)
                         elif use_sched and is_start and it_idx > 0:
-                            x_cur = ar1(v_hist, k_hist, partial)
+                            x_cur = ar1(vh_cur, kh_cur, partial)
                             if self.v_iter_emb is not None:
                                 x_cur = x_cur + self.v_iter_emb[v_idx].to(x_cur.dtype)
                         else:
                             x_cur = partial
+                        h_attn_in = block.ln_1(x_cur)
+                        if block.canon_a is not None:
+                            h_attn_in = block.canon_a(h_attn_in)
                         if self.cfg.use_value_residual and step_pos == 0 and block.mixer_kind not in ("D", "K"):
                             out_attn, v0 = block.attn(
-                                block.ln_1(x_cur), cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids
+                                h_attn_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids
                             )
                         else:
                             out_attn = block.attn(
-                                block.ln_1(x_cur), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids
+                                h_attn_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids
                             )
                         x_cur = x_cur + (a_attn.to(out_attn.dtype) * out_attn if a_attn is not None else out_attn)
-                        out_mlp = block.mlp(block.ln_2(x_cur))
+                        h_mlp_in = block.ln_2(x_cur)
+                        if block.canon_c is not None:
+                            h_mlp_in = block.canon_c(h_mlp_in)
+                        out_mlp = block.mlp(h_mlp_in)
                         partial = x_cur + (a_mlp.to(out_mlp.dtype) * out_mlp if a_mlp is not None else out_mlp)
                     elif ar_mode == "pre_attn":
-                        h = ar1(v_hist, k_hist, partial)
+                        h = ar1(vh_cur, kh_cur, partial)
                         if use_sched and is_start and it_idx > 0 and self.v_iter_emb is not None:
                             h = h + self.v_iter_emb[v_idx].to(h.dtype)
+                        h_attn_in = block.ln_1(h)
+                        if block.canon_a is not None:
+                            h_attn_in = block.canon_a(h_attn_in)
                         if self.cfg.use_value_residual and step_pos == 0 and block.mixer_kind not in ("D", "K"):
                             out_attn, v0 = block.attn(
-                                block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids
+                                h_attn_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids
                             )
                         else:
                             out_attn = block.attn(
-                                block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids
+                                h_attn_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids
                             )
                         s_attn = a_attn.to(out_attn.dtype) * out_attn if a_attn is not None else out_attn
                         partial = s_attn if partial is None else (partial + s_attn)
-                        out_mlp = block.mlp(block.ln_2(h + s_attn))
+                        h_mlp_in = block.ln_2(h + s_attn)
+                        if block.canon_c is not None:
+                            h_mlp_in = block.canon_c(h_mlp_in)
+                        out_mlp = block.mlp(h_mlp_in)
                         partial = partial + (a_mlp.to(out_mlp.dtype) * out_mlp if a_mlp is not None else out_mlp)
                     else:
-                        h = ar1(v_hist, k_hist, partial)
+                        h = ar1(vh_cur, kh_cur, partial)
                         if use_sched and is_start and it_idx > 0 and self.v_iter_emb is not None:
                             h = h + self.v_iter_emb[v_idx].to(h.dtype)
+                        h_attn_in = block.ln_1(h)
+                        if block.canon_a is not None:
+                            h_attn_in = block.canon_a(h_attn_in)
                         if self.cfg.use_value_residual and step_pos == 0 and block.mixer_kind not in ("D", "K"):
                             if use_ckpt:
                                 out_attn, v0 = grad_checkpoint(
                                     lambda _h, _c, _s, _cu, _am, _pi, _b=block: _b.attn(
-                                        _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, return_v=True, attn_mask=_am, pos_ids=_pi
+                                        _h, cos=_c, sin=_s, cu_seqlens=_cu, return_v=True, attn_mask=_am, pos_ids=_pi
                                     ),
-                                    h, cos, sin, cu_seqlens, attn_mask, pos_ids,
+                                    h_attn_in, cos, sin, cu_seqlens, attn_mask, pos_ids,
                                     use_reentrant=False,
                                 )
                             else:
                                 out_attn, v0 = block.attn(
-                                    block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids
+                                    h_attn_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens, return_v=True, attn_mask=attn_mask, pos_ids=pos_ids
                                 )
                         else:
                             if use_ckpt:
                                 out_attn = grad_checkpoint(
                                     lambda _h, _c, _s, _cu, _v0, _am, _pi, _b=block: _b.attn(
-                                        _b.ln_1(_h), cos=_c, sin=_s, cu_seqlens=_cu, v0=_v0, attn_mask=_am, pos_ids=_pi
+                                        _h, cos=_c, sin=_s, cu_seqlens=_cu, v0=_v0, attn_mask=_am, pos_ids=_pi
                                     ),
-                                    h, cos, sin, cu_seqlens, v0, attn_mask, pos_ids,
+                                    h_attn_in, cos, sin, cu_seqlens, v0, attn_mask, pos_ids,
                                     use_reentrant=False,
                                 )
                             else:
                                 out_attn = block.attn(
-                                    block.ln_1(h), cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids
+                                    h_attn_in, cos=cos, sin=sin, cu_seqlens=cu_seqlens, v0=v0, attn_mask=attn_mask, pos_ids=pos_ids
                                 )
                         if a_attn is not None:
                             out_attn = a_attn.to(out_attn.dtype) * out_attn
                         partial = out_attn if partial is None else (partial + out_attn)
 
-                        h = ar2(v_hist, k_hist, partial)
+                        h = ar2(vh_cur, kh_cur, partial)
+                        h_mlp_in = block.ln_2(h)
+                        if block.canon_c is not None:
+                            h_mlp_in = block.canon_c(h_mlp_in)
                         if use_ckpt:
-                            out_mlp = grad_checkpoint(lambda _h, _b=block: _b.mlp(_b.ln_2(_h)), h, use_reentrant=False)
+                            out_mlp = grad_checkpoint(lambda _h, _b=block: _b.mlp(_h), h_mlp_in, use_reentrant=False)
                         else:
-                            out_mlp = block.mlp(block.ln_2(h))
+                            out_mlp = block.mlp(h_mlp_in)
                         if a_mlp is not None:
                             out_mlp = a_mlp.to(out_mlp.dtype) * out_mlp
                         partial = partial + out_mlp
@@ -1900,7 +1996,9 @@ class GPT(nn.Module):
                         if k_hist is not None:
                             k_hist = torch.cat((k_hist, F.rms_norm(partial, (self.cfg.n_embd,), eps=1e-6).unsqueeze(0)), dim=0)
                         partial = None
-                x = self.attnres_final(v_hist, k_hist, None)
+                vh_f = v_hist[-ar_win:] if ar_win > 0 else v_hist
+                kh_f = (k_hist[-ar_win:] if (k_hist is not None and ar_win > 0) else k_hist)
+                x = self.attnres_final(vh_f, kh_f, None)
         elif self.cfg.resid_type == "mhc":
             # DeepSeek mHC: expand into n parallel streams, collapse by mean before ln_f
             x_streams = x.unsqueeze(-2).expand(-1, -1, self.cfg.mhc_streams, -1).contiguous()
@@ -2092,6 +2190,28 @@ class GPT(nn.Module):
                 targets.view(-1),
                 reduction=reduction,
             )
+
+        # 3a-2. Optional Pass-1 Deep Supervision auxiliary CE loss (Ouro/Huginn style; 0 eval cost)
+        if self.training and h_pass1 is not None and self.cfg.recur_aux_weight > 0.0 and reduction == "mean":
+            h_p1 = self.ln_f(h_pass1)
+            if self.logit_scale is not None:
+                h_p1 = h_p1 * self.logit_scale.to(h_p1.dtype)
+            if self.cfg.use_fused_ce:
+                loss_p1 = fused_linear_cross_entropy(
+                    h_p1,
+                    self.lm_head.weight,
+                    targets,
+                    reduction="mean",
+                    use_fp8=self.cfg.use_fp8 and self.training,
+                )
+            else:
+                logits_p1 = self.lm_head(h_p1)
+                loss_p1 = F.cross_entropy(
+                    logits_p1.float().view(-1, logits_p1.size(-1)),
+                    targets.view(-1),
+                    ignore_index=-100,
+                )
+            loss = loss + self.cfg.recur_aux_weight * loss_p1
 
         # 3b. Optional DeepSeek-V3 Sequential Multi-Token Prediction (t+2..t+1+D during training; 0 eval cost)
         if self.training and self.mtp_block is not None and reduction == "mean" and T > 1:
