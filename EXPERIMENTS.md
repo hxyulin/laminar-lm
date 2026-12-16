@@ -631,3 +631,21 @@ Exact apples-to-apples `32k` continual context extension from `v48_300m_90m_flag
   1. **`pos_16k_32k` BPB plunged by `-0.0276` (`0.8897 → 0.8621`)** and `pos_8k_16k` dropped `-0.0123`, while `2k` composite BPB (`0.9154`) and `2k` Passkey `1.8k nll` (`0.0963 → 0.0598`) also improved.
   2. **`16k` SK-NIAH quadrupled (`20% → 80%`, NLL `1.59 → 0.50`), `16k` MK-NIAH jumped `2.5×` (`20% → 50%`), `8k` SK-NIAH hit `90%` (`+30 pts`), `8k` VarTrack jumped `2.5×` (`20% → 50%`), `4k` MK-NIAH jumped `+30 pts` (`50% → 80%`), and `32k` achieved our first-ever nonzero retrieval (`0% → 20%` on both SK & MK, NLL `-1.10` / `-0.92` nats)!**
   3. **Zero-cost adoption:** Because `qk_log_floor=2048` leaves `seq_len <= 2048` invariant (`scale = 1.0`) and activates automatically on longer contexts, **SSMax (`--qk-log-alpha 0.15 --qk-log-floor 2048`) is now a permanent default for all future long-context extensions.**
+
+### Wave 3 — Pretraining Synergies on `v50a` (`Iso-250 = 65.54M` SuperBPE tok, `16L→24L` `8-Blk AttnRes` Tape v2)
+
+Fast `<15m` ablations testing Native `2k` SSMax, `pre_attn` AttnRes, ARLoop sliding-window depth (`W=4`), Physics-of-LMs 4.1 `Canon-A/C` (`k=4`), and Ouro/Huginn-style deterministic `R=2` Pass-1 deep supervision (`w=0.15`):
+
+| Run | Idea | Extra Params | E2E `tok/s` | **`composite_bpb`** | `Δ vs Ctrl` | `val_code` | `val_math` | `long_ctx_gain` | Passkey (`256/512/1k/1.8k`) | `1s / 8s ICL` | MCQ | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---|
+| **`v54a_ssmax_native_iso250` 🏆🏆** | **Native `2k` SSMax (`α=0.15, floor=64`)** | **`+64` floats** | **`91.5k`** *(`0%` tax!)* | **`1.198300`** | **`-0.01613`!!** | **`1.0060`** *(`-0.0376`)* | **`1.3159`** *(`-0.0253`)* | **`+0.1282`** | **`85/75/45/25%` (`1.441`)** | **`100% / 9.4%`** | **`45.8%`** | 🏆 **MASSIVE WIN — Lock in!** |
+| `v54d_canon_ac_iso250` | `Canon-A/C` (`k=4` zero-init depthwise) | `+131k` | `85.4k` *(-6.3%)* | `1.212758` | `-0.00168` | `1.0440` | `1.3414` | `+0.0983` | `45/15/15/0%` (`3.178`) | `84.4% / 0.0%` | `33.3%` | ❌ Drop (marginal BPB, hurts retrieval & `-6%` tok/s) |
+| `v54e_pass1_aux_iso250` | Deterministic `R=2` + Pass-1 Aux CE (`0.15`) | `+1k` | `84.8k` *(-6.9%)* | `1.213426` | `-0.00101` | `1.0347` | `1.3400` | `+0.1047` | `45/15/0/0%` (`2.817`) | `96.9% / 0.0%` | `25.0%` | ❌ Drop (marginal BPB, hurts retrieval & `-7%` tok/s) |
+| `v54_ctrl_v50a_iso250` | `v50a` `Iso-250` Control (`8-Blk all`) | `0` | `91.1k` | `1.214434` | `0.00000` | `1.0436` | `1.3412` | `+0.1031` | `60/30/10/10%` (`2.941`) | `100% / 3.1%` | `33.3%` | Baseline |
+| `v54b_pre_attn_iso250` | `--attnres-mode pre_attn` (`25` calls) | `-25k` | `94.7k` *(+4.0%)* | `1.229143` | `+0.01471` | `1.0752` | `1.3613` | `+0.0920` | `50/15/10/0%` (`2.942`) | `84.4% / 3.1%` | `45.8%` | ❌ Drop (loses `+0.0147` BPB) |
+| `v54c_arloop_win4_iso250` | ARLoop sliding-window depth (`W=4`) | `0` | `93.9k` *(+3.1%)* | `1.236106` | `+0.02167` | `1.0849` | `1.3719` | `+0.0903` | `50/5/5/10%` (`3.216`) | `43.8% / 3.1%` | `29.2%` | ❌ Drop (dropping `block_0` starves Pass 2 & ICL) |
+
+- **3 Clean Scientific Findings (Wave 3):**
+  1. **Native `2k` SSMax (`floor=64`) is our single highest ROI win in the entire project (`-0.01613` BPB, `code -0.0376`, `math -0.0253`, Passkey `1.8k` NLL cut in half `2.941 → 1.441`, `8-shot ICL 3×`, MCQ `+12.5 pts` from just 64 floats at `0.0%` speed cost!):** Because QK-Norm pins `Q·K` norms to $O(1)$ while softmax entropy grows as $\log t$, every global layer actively nearly doubled `qk_log_alpha` from `0.15` (`L3: 0.253`, `L7: 0.258`, `L11: 0.270`, **`L15: 0.287`, max head `0.424`**).
+  2. **Why `Canon-A/C` fizzled after an early lead (step 100 `6.978` vs `7.020`):** Our stack already has `L1` Mini-Engram (hashed 2/3-gram + causal `Conv1d(k=4)`) + `40k` SuperBPE multi-word tokens, so stacking 32 more local conv layers gave only `-0.00168` BPB while blurring crisp Passkey/ICL retrieval and costing `6.3%` throughput.
+  3. **Full `8-Block` history (`all`, 49 calls) is non-negotiable on `v50a`:** Both `pre_attn` (`+0.01471`) and ARLoop `W=4` (`+0.02167`, `1s ICL 100% → 43.8%`) degraded sharply because Pass 2 & the coda rely on direct depth-attention access to `block_0` (embeddings + `L1` Mini-Engram + `L2` MoE).
