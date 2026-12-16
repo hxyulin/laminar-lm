@@ -544,3 +544,41 @@ Compiled & launched in-process via `liblaminar_runtime` (`rt.compile_cubin` + `C
 | **`v49` (`v48` + `8-Blk AttnRes`)** 🏆🏆 | `43.1k` *(ckpt `bs=8`)* / `55.9k` *(`bs=4`, `bs=8` OOM)* | **`86.6k` (`NO ckpt, bs=8`!) / `23.50 GB`** | **`2.01×` (`+101%`!!)** | **Eliminates `grad_ckpt`!** |
 | **`2-stream DeepSeek mHC` (`24L`)** | `63.5k` *(`bs=4`)* / `49.5k` *(ckpt)* | **`94.3k` (`bs=4`, `13.6 GB`) / `92.6k` (`bs=8`, `25.1 GB`)** | **`1.49×`** *(**`1.87×`** vs ckpt)* | Fits `bs=8` NO ckpt! |
 | **`16k` Native `lc16k_v48_mhc2`** (`12L`) 🏆 | `88.8k` / — | **`131.0k` / `3.97 GB`** | **`1.48×` (`+47.5%`!!)** | **`3.97 GB`** @ `16k` |
+
+---
+
+## Phase 17 — Block AttnRes × Recurrent-Depth Looping Ablations, `AttnResTape` v2 Kernel & `15m` Wall-Clock Head-to-Head
+
+### Wave 1 — Looping Placement Ablation (`Iso-400 = 104.86M` SuperBPE tok, `16L→24L` virt / `1024d`, `8-Blk AttnRes`, `L1` Reg Engram, `L2,15` MoE, `MTP t+2`, `JEPA w=0.6`)
+
+| Run | Layers (`Phys→Virt`) | Loop Spec | Active Params | Speed | **`composite_bpb`** | `Δ vs 16L ctrl` | `Δ vs 24L v48` | `val_code` | `val_math` | Passkey (`256/512/1k/1.8k`) | Zero-Shot MCQ |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| **`v50a_loop_mid_iso400` 🏆** | **`16L→24L`** | **`3-10×2`** (Mid-Core) | **`222.2M`** | `83.7k` *(pre-Tape)* | **`1.082983`** | **`-0.01065`** | **`-0.00491` 🏆** | **`0.8591`** | **`1.1780`** | `100/100/90/55%` (`0.880`) | `41.7%` |
+| **`v50b_loop_late_iso400` 🥈** | `16L→24L` | `7-14×2` (Late-Reason) | `222.2M` | `83.8k` *(pre-Tape)* | **`1.085631`** | **`-0.00800`** | **`-0.00226` ✅** | `0.8666` | `1.1833` | `100/100/80/25%` (`1.251`) | `41.7%` |
+| `v48_full_mtp` *(ref)* | `24L` | Unlooped (no AttnRes) | `310.3M` | `102.8k` | `1.087895` | `-0.00574` | `0.00000` | `0.8736` | `1.1875` | `100/100/95/50%` | — |
+| `v49_full_attnres` *(ref)* | `24L` | Unlooped (`8-Blk AR`) | `310.3M` | `86.6k` | `1.088802` | `-0.00483` | `+0.00091` | — | — | — | — |
+| `v50c_loop_dual_iso400` 🥉 | `16L→24L` | `3-6×2, 11-14×2` (Dual) | `222.2M` | `83.7k` *(pre-Tape)* | `1.090657` | `-0.00297` | `+0.00276` | `0.8718` | `1.1885` | **`100/100/100/75%` (`0.681`)** | **`50.0%`** |
+| `v50_ctrl_16L_iso400` | `16L` | Unlooped `16L` ctrl | `222.2M` | `112.8k` | `1.093631` | `0.00000` | `+0.00574` | `0.8768` | `1.1946` | `100/100/80/30%` (`1.110`) | `45.8%` |
+
+- **Headline:** Both single-stage 8-layer loops (`v50a` Mid-Core and `v50b` Late-Reasoning) beat unlooped `24L v48` (`310.3M` active) and `24L v49` with **`28%` fewer active params (`222.2M`)**. Mid-Core `3-10×2` wins decisively (`-0.00265` over Late, `-0.00767` over Dual), driven by retaining a 5-layer unlooped decoding coda (`L11–L15` + `L15` MoE) and 2 global attention layers per loop pass (`code -0.0145`, `math -0.0095` vs `24L v48`).
+
+### Kernel Pass 2 — `AttnResTape` v2 + Fused `BlockAttnRes + IterEmb + RMSNorm` + `laminar_scale_add` (`7ff17a7`)
+
+Eliminated `8×` `torch.cat` (`2.01 ms`), `160` eager autograd `dv_hist` `add_` calls (`17.38 ms → 2.29 ms`), `48×` unfused `RMSNorm` (`~5.3 ms`), and `48×` unfused `alpha * out + partial` + `d_alpha` reductions via a preallocated zero-cat `[S_max, N, D]` tape with in-place backward `dv_buf` accumulation and templated 0-spill persistent CTA kernels. Saved `v50a` checkpoint eval matches FP32 reference to **`0.000002` nats** (`11.945993` vs `11.945992`).
+- `v50a 8-Block`: `188.1 → 171.4 ms/mb` (`87.1k → 95.6k` micro / **`83.7k → 91.4k` e2e**), Peak VRAM **`23.00 → 20.18 GB` (`-2.82 GB`, lower than `24L v48`'s `20.38 GB`)**.
+- `v50a 4-Block`: `174.4 → 162.5 ms/mb` (`93.9k → 100.9k` micro / **`96.6k` e2e**).
+
+### Wave 2A — `4-Block` & `JEPA` Ablations + Strict `15m` Wall-Clock Head-to-Head (`900s`)
+
+| Run | Regime | Config | Active Params | Steps / Tokens | Speed | **`composite_bpb`** | `val_code` | `val_math` | Passkey (`256/512/1k/1.8k`) | Zero-Shot MCQ |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|---:|
+| **`v50a_loop_mid_iso400` 🏆** | `Iso-400` | `8-Blk`, `3-10×2`, **JEPA** | `222.2M` | `400` / `104.9M` | `83.7k` *(91.4k Tape)* | **`1.082983`** | **`0.8591`** | **`1.1780`** | `100/100/90/55%` (`0.880`) | `41.7%` |
+| `v50e_no_jepa_iso400` | `Iso-400` | `8-Blk`, `3-10×2`, **NO JEPA** | `222.2M` | `400` / `104.9M` | `92.0k` | `1.086858` *(`+0.00388`)* | `0.8681` | `1.1848` | `100/100/95/50%` (`0.888`) | `50.0%` |
+| `v50f_4blk_iso400` | `Iso-400` | **`4-Blk`**, `3-10×2`, JEPA | `222.2M` | `400` / `104.9M` | `96.6k` | `1.092037` *(`+0.00905`)* | `0.8747` | `1.1892` | **`100/100/95/85%` (`0.431`)** | `50.0%` |
+| **`v50g_time15m_v48_24L` 🏆** | **Strict `15m`** | Unlooped `24L v48` (`x0`) | `310.3M` | **`355` / `93.1M`** | **`102.8k`** | **`1.116237`** | **`0.9085`** | **`1.2218`** | `100/100/60/35%` (`1.191`) | **`50.0%`** |
+| `v50h_time15m_v50a_tape` | **Strict `15m`** | Looped `v50a` (`8-Blk` Tape v2) | `222.2M` | `315` / `82.6M` | `91.4k` | `1.141626` *(`+0.02539`)* | `0.9379` | `1.2510` | `95/100/60/25%` (`1.504`) | `37.5%` |
+
+- **3 Clean Findings from Wave 2A:**
+  1. **JEPA is a high-leverage win (`-0.00388` BPB, `code -0.0090`, `math -0.0068`) at only `0.6%` speed cost** (`91.4k` vs `92.0k` tok/s) — directly reinforcing the looped latent workspace.
+  2. **`8-Block` (`block_size=3`) beats `4-Block` (`block_size=6`) by `-0.00905` BPB** because Block 0 commits at the exact end of the `L0–L2` prelude (`Engram + L2 MoE`).
+  3. **Wall-Clock Physics at `15m`:** Even though `v50a` beats `24L v48` by `-0.00491` iso-token (and was ahead at step 200: `ema 5.609` vs `5.646`), at `80–100M` tokens the scaling curve is still steep (`~0.0025 BPB / Mtok`), so `v50a`'s `11.1%` lower `tok/s` (`91.4k` vs `102.8k` = `10.5M` fewer tokens in 15m) costs `+0.026` BPB. To beat `24L v48` on **both iso-token AND wall-clock**, we must eliminate the remaining `~11%` AttnRes HBM tax (via **Pre-Attn-Only / Boundary-Only AttnRes** or **Standard+`x0` Looped `3-10×2`** at `103–110k tok/s`).
