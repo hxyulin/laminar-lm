@@ -117,7 +117,7 @@ def evaluate_passkey(
 ) -> Dict[str, dict]:
     """Needle-in-a-haystack passkey retrieval across context lengths and needle depths."""
     rng = random.Random(seed)
-    haystack_arr = load_unpacked_longdoc_val(seq_len=model.cfg.seq_len)
+    haystack_arr = load_unpacked_longdoc_val(seq_len=min(model.cfg.seq_len, 2048))
     depths = [0.1, 0.3, 0.5, 0.7, 0.9]
     results: Dict[str, dict] = {}
 
