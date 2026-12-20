@@ -680,7 +680,7 @@ def main():
     p.add_argument("--ckpt", type=str, default="runs/v33_460m_vrx0_muonh_jepa_final_sft")
     p.add_argument("--backend", type=str, default="auto", choices=["auto", "laminar", "rust", "pytorch"])
     p.add_argument("--device", type=str, default="auto", help="PyTorch device (auto, cuda, mps, cpu)")
-    p.add_argument("--binary", type=str, default="rust-infer/target/release/autoresearch-infer")
+    p.add_argument("--binary", type=str, default="rust-infer/target/release/laminar-infer")
     p.add_argument("--host", type=str, default="127.0.0.1")
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--dtype", type=str, default="f16", choices=["f16", "bf16", "f32"])

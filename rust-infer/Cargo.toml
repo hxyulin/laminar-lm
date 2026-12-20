@@ -1,8 +1,9 @@
 [package]
-name = "autoresearch-infer"
+name = "laminar-infer"
 version = "0.1.0"
 edition = "2021"
-description = "Native Rust + Candle inference engine for Autoresearch Lab v2 safetensors checkpoints"
+license-file = "../LICENSE"
+description = "Native Rust + Candle inference engine for laminar-lm safetensors checkpoints"
 
 [dependencies]
 anyhow = "1.0"

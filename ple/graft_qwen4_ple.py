@@ -16,7 +16,7 @@ Two-stage safe graft:
 Usage:
     python -m ple.graft_qwen4_ple \
       --ckpt runs/v33_iter2_grpo \
-      --qwen4-ple-dir /home/hxyulin/models/qwen4-35b-a3b-nvfp4 \
+      --qwen4-ple-dir /path/to/qwen4-35b-a3b-nvfp4 \
       --out-dir runs/v33_qwen4_ple_graft \
       --stage-a-steps 300 --stage-b-steps 120
 """
@@ -86,7 +86,7 @@ def _sample_sft_batch(seqs, batch_size: int, seq_len: int, pad_id: int, device: 
 def main() -> None:
     p = argparse.ArgumentParser(description="Zero-init graft of Qwen4 20.5B FP8 PLE onto existing checkpoint")
     p.add_argument("--ckpt", type=str, required=True)
-    p.add_argument("--qwen4-ple-dir", type=str, default="/home/hxyulin/models/qwen4-35b-a3b-nvfp4")
+    p.add_argument("--qwen4-ple-dir", type=str, required=True)
     p.add_argument("--qwen4-ple-layer", type=int, default=1)
     p.add_argument("--data-dir", type=str, default="data_posttrain_v2")
     p.add_argument("--out-dir", type=str, default="runs/v33_qwen4_ple_graft")

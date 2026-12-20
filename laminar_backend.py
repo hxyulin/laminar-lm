@@ -95,15 +95,13 @@ def _candidate_laminar_roots(explicit: str | None = None) -> list[Path]:
 
 
 def _ensure_nvcc_on_path() -> None:
-    """Prepend known pixi/CUDA nvcc bin dirs to PATH if nvcc is not already discoverable."""
+    """Prepend CUDA_HOME / standard CUDA nvcc bin dirs to PATH if nvcc is not already discoverable."""
     if shutil.which("nvcc") is not None:
         return
-    home = Path.home()
-    candidates = [
-        home / "dev" / "inkling-engine" / ".pixi" / "envs" / "default" / "bin",
-        home / "siphon-engine" / ".pixi" / "envs" / "default" / "bin",
-        Path("/usr/local/cuda/bin"),
-    ]
+    candidates = []
+    if os.environ.get("CUDA_HOME"):
+        candidates.append(Path(os.environ["CUDA_HOME"]).expanduser() / "bin")
+    candidates.append(Path("/usr/local/cuda/bin"))
     for bindir in candidates:
         if (bindir / "nvcc").is_file():
             os.environ["PATH"] = f"{bindir}:{os.environ.get('PATH', '')}"

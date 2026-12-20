@@ -143,7 +143,7 @@ fn main() -> Result<()> {
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
 
     eprintln!(
-        "[autoresearch-infer] device={:?} dtype={:?} layers={} embd={} heads={}/{} load={:.1}ms",
+        "[laminar-infer] device={:?} dtype={:?} layers={} embd={} heads={}/{} load={:.1}ms",
         device,
         dtype,
         model.cfg.n_layer,

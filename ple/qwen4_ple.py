@@ -4,7 +4,7 @@ RAM-resident Frozen Qwen4-35B-A3B FP8 2/3-gram PLE Provider (Zero GPU VRAM table
 Loads the 128 FP8 (float8_e4m3fn) n-gram embedding shards (~20.48 GB) from a local
 Qwen4-35B-A3B-NVFP4 checkpoint into contiguous CPU RAM, maps our 32k BPE token IDs
 to Qwen4 token IDs via an exact-match LUT (90.6% 1-to-1 match!), hashes bigrams &
-trigrams bit-for-bit identically to Qwen4 / siphon-engine, gathers 16 x 128 FP8 bytes
+trigrams bit-for-bit identically to Qwen4, gathers 16 x 128 FP8 bytes
 per token on CPU, transfers uint8 (2 KB/tok) over PCIe, and dequantizes to BF16 on GPU.
 """
 

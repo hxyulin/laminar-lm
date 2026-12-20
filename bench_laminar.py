@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
 """
 Parity & MFU benchmark comparing PyTorch Inductor vs Laminar (`hxyulin/laminar`)
-on `autoresearch-lab` GPT pretraining workloads.
+on `laminar-lm` GPT pretraining workloads.
 
 Modes:
   1. Dry-run kernel emission audit (runs on macOS/CPU without CUDA or PyTorch):
        python3 bench_laminar.py --dry-run-emit --arch sm_120a
        python3 bench_laminar.py --dry-run-emit --arch sm_89
 
-  2. Live CUDA micro-kernel parity + end-to-end MFU comparison (wrap in gpu-lock!):
-       gpu-lock -t talos -x laminar-bench --check-remote -- \\
-         ssh hxyulin_talos "bash -lc 'cd ~/dev/projects/autoresearch-v2 && \\
-         ~/dev/projects/autoresearch-lab/.venv/bin/python bench_laminar.py --preset 100m'"
+  2. Live CUDA micro-kernel parity + end-to-end MFU comparison:
+       python bench_laminar.py --preset 100m
 """
 
 from __future__ import annotations

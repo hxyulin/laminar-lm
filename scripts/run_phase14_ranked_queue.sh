@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Phase 14 Ranked Iso-600 Queue (Most Promising -> Least Promising)
-# Ready to launch via:
-#   gpu-lock -t talos -x phase14-ranked-queue --check-remote -- ssh hxyulin_talos 'bash ~/dev/projects/autoresearch-v2/scripts/run_phase14_ranked_queue.sh'
+# Usage:
+#   bash scripts/run_phase14_ranked_queue.sh
 # Optional: pass START_AT=1..12 or STOP_AFTER=1..12 via env to run a slice (e.g. Tier 1 only: STOP_AFTER=5).
 set -euo pipefail
 trap '' PIPE HUP
-cd ~/dev/projects/autoresearch-v2
+cd "$(dirname "$0")/.."
 
-PY="env PYTHONUNBUFFERED=1 ~/dev/projects/autoresearch-lab/.venv/bin/python -u"
+PY="${PY:-env PYTHONUNBUFFERED=1 python3 -u}"
 LOG="runs/phase14_ranked_queue.log"
 START_AT="${START_AT:-1}"
 STOP_AFTER="${STOP_AFTER:-12}"

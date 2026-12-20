@@ -1,6 +1,6 @@
-# Autoresearch Lab v2 — Experiment Log
+# laminar-lm — Experiment Log
 
-All Tier-1 runs use a fixed **15-minute (900s)** wall-clock budget on Talos (`1x RTX 5090 32.6 GB`, `sm_120`), `seq_len=2048`, `vocab_size=32768`, `total_batch_tokens=262,144`, 2-stage WSD (`5%` warmup / `75%` Stage 1 / `20%` Stage 2 cooldown), and are evaluated on the pinned 6-domain validation BPB suite + unpacked single-doc position-bucketed `longdoc` BPB.
+All Tier-1 runs use a fixed **15-minute (900s)** wall-clock budget on a single workstation GPU (`1x RTX 5090 32.6 GB`, `sm_120`), `seq_len=2048`, `vocab_size=32768`, `total_batch_tokens=262,144`, 2-stage WSD (`5%` warmup / `75%` Stage 1 / `20%` Stage 2 cooldown), and are evaluated on the pinned 6-domain validation BPB suite + unpacked single-doc position-bucketed `longdoc` BPB.
 
 ## Phase 1 — Systems & Clean-Core Cheap Wins
 
@@ -338,7 +338,7 @@ To separate true architectural gains from unfused kernel overhead, all pretrain 
 ## Phase 12: Local `Qwen4-35B-A3B` `20.5B` RAM FP8 PLE Transfer & `Hybrid CODI` K-Sweep (`1× RTX 5090`, `$0`)
 
 ### 12a. Qwen4 `20.5B` RAM-Resident FP8 N-Gram PLE Transfer (`600` steps = exact `157.29M` tokens)
-- Loaded all **128 local FP8 shards (`160M × 128 = 20.48 GB`)** from `/home/hxyulin/models/qwen4-35b-a3b-nvfp4/` into Talos host RAM in **`1.9s`** (zero downloads, zero GPU VRAM table storage; **`90.6%` exact 1-to-1 `32k → Qwen4` vocab LUT**, bit-exact bigram/trigram hashing matching `siphon-engine`).
+- Loaded all **128 local FP8 shards (`160M × 128 = 20.48 GB`)** from a local `qwen4-35b-a3b-nvfp4` checkpoint into host RAM in **`1.9s`** (zero downloads, zero GPU VRAM table storage; **`90.6%` exact 1-to-1 `32k → Qwen4` vocab LUT**, bit-exact bigram/trigram hashing).
 
 | Run | PLE Source | Params (Trainable + Frozen) | Time (`tok/s`) | **`composite_bpb`** | `Delta vs v34` | `web` | `edu` | `code` | `math` | `Passkey@1800` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|

@@ -1,7 +1,9 @@
 [project]
-name = "autoresearch-lab"
+name = "laminar-lm"
 version = "0.2.0"
-description = "Clean-slate multi-domain LLM pretraining, evaluation, post-training & systems lab"
+description = "Single-GPU Blackwell LLM pretraining, architecture research, custom Laminar CUDA kernels, post-training & Rust inference"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "kernels>=0.11.7",
