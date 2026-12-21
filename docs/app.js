@@ -1,4 +1,4 @@
-import initWasm, { LaminarWebEngine } from './pkg/laminar_web_infer.js?v=4';
+import initWasm, { LaminarWebEngine } from './pkg/laminar_web_infer.js?v=5';
 import {
   TOOL_DEFINITIONS,
   buildSystemPrompt,
@@ -46,6 +46,7 @@ let isGenerating = false;
 let stopRequested = false;
 let history = [];
 let pendingPrompt = null;
+let decodeChunkSize = 4;
 const enabledTools = new Set(TOOL_DEFINITIONS.map((t) => t.name));
 
 // Render sidebar tool checkboxes
@@ -127,7 +128,7 @@ async function loadModel() {
   el.progressBar.style.width = '2%';
 
   try {
-    await initWasm({ module_or_path: './pkg/laminar_web_infer_bg.wasm?v=4' });
+    await initWasm({ module_or_path: './pkg/laminar_web_infer_bg.wasm?v=5' });
 
     setStatus('loading', 'Fetching manifest & tokenizer...');
     const manifestBytes = await fetchCachedBytes(`${WEIGHTS_BASE}/manifest.json`);
@@ -175,18 +176,24 @@ async function loadModel() {
     el.loadBtn.disabled = false;
     el.sendBtn.disabled = false;
 
-    // Quick ~0.3s GPU vs mapAsync diagnostic breakdown in console
+    // Quick GPU vs mapAsync diagnostic -> auto-picks chain chunk size (16 on Firefox 100ms poll, 4 on Chrome!)
     window.laminarBench = async () => {
-      const diag = await engine.bench_breakdown();
+      const raw = await engine.bench_breakdown();
+      const [emptyStr, diag] = raw.split('|');
       console.log(`[laminar-lm] diag: ${diag}`);
       el.progressDetail.textContent = diag;
-      return diag;
+      return { emptyMs: parseFloat(emptyStr), diag };
     };
     try {
-      const diag = await engine.bench_breakdown();
-      console.log(`[laminar-lm] diag: ${diag}`);
-      el.telBackend.title = diag;
-      el.progressDetail.textContent = diag;
+      const raw = await engine.bench_breakdown();
+      const idx = raw.indexOf('|');
+      const emptyMs = parseFloat(raw.slice(0, idx)) || 0;
+      const diag = raw.slice(idx + 1);
+      // Firefox has hardcoded 100ms WebGPU mapAsync polling -> chain 16 tokens per mapAsync!
+      decodeChunkSize = emptyMs > 20 ? 16 : 4;
+      console.log(`[laminar-lm] diag: ${diag} | auto_chain=${decodeChunkSize}`);
+      el.telBackend.title = `${diag} (chain=${decodeChunkSize})`;
+      el.progressDetail.textContent = `${diag} · chain=${decodeChunkSize}`;
     } catch (e) {
       console.warn('[laminar-lm] diag failed:', e);
     }
@@ -256,23 +263,27 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
   const promptIds = engine.encode_chat_prompt(JSON.stringify(messagesForModel), MAX_SEQ - maxNew - 8);
   const stopSet = new Set(Array.from(engine.stop_token_ids()));
 
-  // Prefill all prompt tokens except the last (skip LM head -> pipelined on GPU!)
+  // Prefill all prompt tokens except the last in 16-token batched CommandEncoders
   const tPrefill0 = performance.now();
   let lastYield = tPrefill0;
-  for (let i = 0; i < promptIds.length - 1; i++) {
+  const prefillCount = Math.max(promptIds.length - 1, 0);
+  for (let i = 0; i < prefillCount; i += 16) {
     if (stopRequested) return '';
-    await engine.prefill_token(promptIds[i]);
-    if ((i & 31) === 31 && performance.now() - lastYield > 24) {
-      el.telCtx.textContent = `${i + 1} / ${MAX_SEQ}`;
+    const end = Math.min(i + 16, prefillCount);
+    await engine.prefill_tokens(promptIds.subarray(i, end));
+    if (performance.now() - lastYield > 40) {
+      el.telCtx.textContent = `${end} / ${MAX_SEQ}`;
       await new Promise((r) => requestAnimationFrame(r));
       lastYield = performance.now();
     }
   }
 
-  // Decode loop: yield only via rAF (~60fps) instead of per-token setTimeout(0) (avoids 4ms browser clamp!)
+  // Decode loop: greedy WebGPU chains `decodeChunkSize` tokens per mapAsync (16 on Firefox, 4 on Chrome!)
   const genIds = [];
   let curTok = promptIds[promptIds.length - 1];
   let seed = BigInt(Date.now());
+  const isAsyncGpu = engine.backend_name().startsWith('WebGPU');
+  const useChain = isAsyncGpu && temp <= 1e-5;
 
   // First token drains the prefill queue -> measure true prefill and steady-state decode separately!
   seed += 1n;
@@ -287,27 +298,40 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
     renderAssistantText(bubble, engine.decode_tokens(new Uint32Array(genIds)), existingToolHtml);
     el.telCtx.textContent = `${engine.pos()} / ${MAX_SEQ}`;
 
-    const isAsyncGpu = engine.backend_name().startsWith('WebGPU');
     const tDec0 = performance.now();
     let lastPaint = tDec0;
     let totalGpuMs = 0;
     let totalUiMs = 0;
 
-    for (let step = 1; step < maxNew; step++) {
-      if (stopRequested) break;
-      seed += 1n;
+    while (genIds.length < maxNew && !stopRequested) {
+      const remaining = maxNew - genIds.length;
       const tStep0 = performance.now();
-      const nextTok = await engine.step_sample(curTok, temp, 40, 0.9, seed);
+      let chunk;
+      if (useChain && remaining > 1) {
+        const k = Math.min(decodeChunkSize, remaining);
+        chunk = Array.from(await engine.step_greedy_chunk(curTok, k));
+      } else {
+        seed += 1n;
+        chunk = [await engine.step_sample(curTok, temp, 40, 0.9, seed)];
+      }
       const tStep1 = performance.now();
       totalGpuMs += tStep1 - tStep0;
 
-      if (stopSet.has(nextTok)) break;
-      genIds.push(nextTok);
-      curTok = nextTok;
+      let stopped = false;
+      for (let j = 0; j < chunk.length; j++) {
+        const tok = chunk[j];
+        if (stopSet.has(tok)) {
+          const unused = chunk.length - 1 - j;
+          if (unused > 0) engine.rewind_pos(unused);
+          stopped = true;
+          break;
+        }
+        genIds.push(tok);
+        curTok = tok;
+      }
+      if (stopped) break;
 
-      // Throttle DOM writes (~20fps). For WebGPU, step_sample's mapAsync Promise already
-      // yields to the browser event loop, so NEVER await rAF (which stalls the GPU 16-33ms/tok!).
-      if (tStep1 - lastPaint > 50) {
+      if (tStep1 - lastPaint > 40 || useChain) {
         const tUi0 = performance.now();
         const elapsed = (tStep1 - tDec0) / 1000;
         el.telDecode.textContent = `${((genIds.length - 1) / Math.max(elapsed, 1e-4)).toFixed(1)} tok/s`;
@@ -324,11 +348,12 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
     }
     const decToks = Math.max(genIds.length - 1, 1);
     const totalDecMs = performance.now() - tDec0;
-    el.telDecode.textContent = `${(decToks / Math.max(totalDecMs / 1000, 1e-4)).toFixed(1)} tok/s`;
-    el.telDecode.title = `avg step_sample (GPU+mapAsync): ${(totalGpuMs / decToks).toFixed(1)} ms | UI: ${(totalUiMs / decToks).toFixed(1)} ms`;
+    const decTps = (decToks / Math.max(totalDecMs / 1000, 1e-4)).toFixed(1);
+    el.telDecode.textContent = `${decTps} tok/s`;
+    el.telDecode.title = `avg GPU+sync: ${(totalGpuMs / decToks).toFixed(1)} ms/tok | UI: ${(totalUiMs / decToks).toFixed(1)} ms/tok | chain=${useChain ? decodeChunkSize : 1}`;
     el.telCtx.textContent = `${engine.pos()} / ${MAX_SEQ}`;
     console.log(
-      `[laminar-lm] prefill=${prefillTps} tok/s (${promptIds.length} tok) | decode=${(decToks / Math.max(totalDecMs / 1000, 1e-4)).toFixed(1)} tok/s (${decToks} tok, avg step=${(totalGpuMs / decToks).toFixed(1)}ms, ui=${(totalUiMs / decToks).toFixed(1)}ms, pos=${engine.pos()})`,
+      `[laminar-lm] prefill=${prefillTps} tok/s (${promptIds.length} tok) | decode=${decTps} tok/s (${decToks} tok, avg=${(totalGpuMs / decToks).toFixed(1)}ms/tok, ui=${(totalUiMs / decToks).toFixed(1)}ms/tok, chain=${useChain ? decodeChunkSize : 1}, pos=${engine.pos()})`,
     );
     renderAssistantText(bubble, engine.decode_tokens(new Uint32Array(genIds)), existingToolHtml);
   }

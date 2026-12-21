@@ -431,7 +431,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "laminar-core"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=6ea38d2f4e987fe77ef3afb1ac0ff71330114b5c#6ea38d2f4e987fe77ef3afb1ac0ff71330114b5c"
+source = "git+https://github.com/hxyulin/laminar.git?rev=ac099f12e91e65f58c3280e5158f0d9dfc3babf7#ac099f12e91e65f58c3280e5158f0d9dfc3babf7"
 dependencies = [
  "anyhow",
  "serde",

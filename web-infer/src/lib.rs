@@ -210,23 +210,38 @@ mod wasm_api {
         }
 
         #[wasm_bindgen]
-        pub async fn prefill_token(&mut self, tok_id: u32) -> Result<(), JsValue> {
+        pub fn rewind_pos(&mut self, n: usize) {
+            if let ActiveBackend::Wgpu(b) = &mut self.backend {
+                b.rewind_pos(n);
+            }
+        }
+
+        #[wasm_bindgen]
+        pub async fn prefill_tokens(&mut self, tok_ids: &[u32]) -> Result<(), JsValue> {
             match &mut self.backend {
                 ActiveBackend::Wgpu(b) => {
-                    b.forward(tok_id, false)
-                        .await
+                    b.prefill_batch(tok_ids)
                         .map_err(|e| JsValue::from_str(&e))?;
                 }
                 ActiveBackend::WebGl2(b) => {
-                    b.forward(tok_id, false)
-                        .map_err(|e| JsValue::from_str(&e))?;
+                    for &tok in tok_ids {
+                        b.forward(tok, false)
+                            .map_err(|e| JsValue::from_str(&e))?;
+                    }
                 }
                 ActiveBackend::Cpu(b) => {
-                    b.forward(tok_id, false)
-                        .map_err(|e| JsValue::from_str(&e))?;
+                    for &tok in tok_ids {
+                        b.forward(tok, false)
+                            .map_err(|e| JsValue::from_str(&e))?;
+                    }
                 }
             }
             Ok(())
+        }
+
+        #[wasm_bindgen]
+        pub async fn prefill_token(&mut self, tok_id: u32) -> Result<(), JsValue> {
+            self.prefill_tokens(&[tok_id]).await
         }
 
         #[wasm_bindgen]
@@ -235,11 +250,32 @@ mod wasm_api {
                 js_sys::Date::now()
             }
             match &mut self.backend {
+                ActiveBackend::Wgpu(b) => {
+                    let (empty_ms, msg) = b
+                        .bench_breakdown(now_ms)
+                        .await
+                        .map_err(|e| JsValue::from_str(&e))?;
+                    Ok(format!("{empty_ms:.1}|{msg}"))
+                }
+                _ => Ok("0.0|diag only available on WebGPU backend".to_owned()),
+            }
+        }
+
+        #[wasm_bindgen]
+        pub async fn step_greedy_chunk(
+            &mut self,
+            first_tok: u32,
+            n_steps: usize,
+        ) -> Result<Vec<u32>, JsValue> {
+            match &mut self.backend {
                 ActiveBackend::Wgpu(b) => b
-                    .bench_breakdown(now_ms)
+                    .forward_greedy_chunk(first_tok, n_steps)
                     .await
                     .map_err(|e| JsValue::from_str(&e)),
-                _ => Ok("diag only available on WebGPU backend".to_owned()),
+                _ => {
+                    let t = self.step_sample(first_tok, 0.0, 1, 1.0, 0).await?;
+                    Ok(vec![t])
+                }
             }
         }
 
