@@ -1,4 +1,4 @@
-import initWasm, { LaminarWebEngine } from './pkg/laminar_web_infer.js?v=6';
+import initWasm, { SiphonWebEngine } from './pkg/siphon_web.js?v=7';
 import {
   TOOL_DEFINITIONS,
   buildSystemPrompt,
@@ -45,7 +45,6 @@ let engine = null;
 let isGenerating = false;
 let stopRequested = false;
 let history = [];
-let cachedKvTokens = [];
 let pendingPrompt = null;
 let decodeChunkSize = 4;
 const enabledTools = new Set(TOOL_DEFINITIONS.map((t) => t.name));
@@ -129,7 +128,7 @@ async function loadModel() {
   el.progressBar.style.width = '2%';
 
   try {
-    await initWasm({ module_or_path: './pkg/laminar_web_infer_bg.wasm?v=6' });
+    await initWasm({ module_or_path: './pkg/siphon_web_bg.wasm?v=7' });
 
     setStatus('loading', 'Fetching manifest & tokenizer...');
     const manifestBytes = await fetchCachedBytes(`${WEIGHTS_BASE}/manifest.json`);
@@ -154,10 +153,10 @@ async function loadModel() {
       shards.push(bytes);
     }
 
-    setStatus('loading', 'Compiling Laminar GPU shaders...');
+    setStatus('loading', 'Compiling Siphon/Laminar GPU shaders...');
     el.progressBar.style.width = '98%';
     const pref = el.backendSelect.value;
-    engine = await LaminarWebEngine.create(
+    engine = await SiphonWebEngine.create(
       manifestJson,
       tokenizerJson,
       shards[0],
@@ -169,7 +168,6 @@ async function loadModel() {
     );
 
     const bname = engine.backend_name();
-    cachedKvTokens = [];
     el.telBackend.textContent = bname;
     el.progressBar.style.width = '100%';
     el.progressDetail.textContent = `Ready · ${bname}`;
@@ -264,13 +262,8 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
   const promptIds = engine.encode_chat_prompt(JSON.stringify(messagesForModel), MAX_SEQ - maxNew - 8);
   const stopSet = new Set(Array.from(engine.stop_token_ids()));
 
-  // Siphon-style longest-common-prefix KV cache reuse across chat turns and tool rounds!
-  let lcp = 0;
-  const maxLcp = Math.min(cachedKvTokens.length, Math.max(promptIds.length - 1, 0), engine.pos());
-  while (lcp < maxLcp && cachedKvTokens[lcp] === promptIds[lcp]) {
-    lcp += 1;
-  }
-  engine.truncate_pos(lcp);
+  // Siphon prefix_hash KV cache reuse across chat turns and tool-call rounds!
+  const lcp = engine.prepare_prefix_reuse(promptIds);
 
   // Prefill ONLY the uncached delta prompt tokens (in 16-token batched CommandEncoders)
   const tPrefill0 = performance.now();
@@ -279,7 +272,6 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
   const newPrefillCount = Math.max(prefillEnd - lcp, 0);
   for (let i = lcp; i < prefillEnd; i += 16) {
     if (stopRequested) {
-      cachedKvTokens = [];
       engine.reset();
       return '';
     }
@@ -296,7 +288,7 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
   const genIds = [];
   let curTok = promptIds[promptIds.length - 1];
   let seed = BigInt(Date.now());
-  const isAsyncGpu = engine.backend_name().startsWith('WebGPU');
+  const isAsyncGpu = engine.backend_name().includes('WebGPU');
   const useChain = isAsyncGpu && temp <= 1e-5;
 
   // First token drains the prefill queue -> measure true prefill and steady-state decode separately!
@@ -373,8 +365,11 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
     renderAssistantText(bubble, engine.decode_tokens(new Uint32Array(genIds)), existingToolHtml);
   }
 
-  // Record exact token sequence currently resident in GPU KV cache (up to `engine.pos()`)
-  cachedKvTokens = Array.from(promptIds).concat(genIds).slice(0, engine.pos());
+  // Commit exact resident token sequence into Siphon's prefix_hash KV tracker
+  const resident = new Uint32Array(promptIds.length + genIds.length);
+  resident.set(promptIds, 0);
+  resident.set(genIds, promptIds.length);
+  engine.commit_prefix_tokens(resident);
   return engine.decode_tokens(new Uint32Array(genIds)).trim();
 }
 
@@ -461,7 +456,6 @@ el.stopBtn.addEventListener('click', () => {
 el.resetChatBtn.addEventListener('click', () => {
   if (isGenerating) return;
   history = [];
-  cachedKvTokens = [];
   if (engine) engine.reset();
   el.messages.innerHTML = '';
   if (el.welcome) {
