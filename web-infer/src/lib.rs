@@ -240,11 +240,17 @@ mod wasm_api {
         ) -> Result<u32, JsValue> {
             let next_id = match &mut self.backend {
                 ActiveBackend::Wgpu(b) => {
-                    let logits = b
-                        .forward(tok_id, true)
-                        .await
-                        .map_err(|e| JsValue::from_str(&e))?;
-                    sample_logits(&logits, temperature, top_k, top_p, seed)
+                    if temperature <= 1e-5 {
+                        b.forward_greedy(tok_id)
+                            .await
+                            .map_err(|e| JsValue::from_str(&e))?
+                    } else {
+                        let logits = b
+                            .forward(tok_id, true)
+                            .await
+                            .map_err(|e| JsValue::from_str(&e))?;
+                        sample_logits(&logits, temperature, top_k, top_p, seed)
+                    }
                 }
                 ActiveBackend::WebGl2(b) => {
                     let logits = b

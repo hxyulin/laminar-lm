@@ -1,9 +1,12 @@
-//! Full-GPU `wgpu` inference backend powered by Laminar's WGSL 1.0 shader suite
+//! Full-GPU `wgpu` inference backend powered by Laminar's optimized WGSL 1.0 shader suite
 //! (`laminar_core::dsl::lower_wgsl::emit_webgpu_llm_shaders()`).
 //!
-//! Runs all 24 Transformer layers in a **single CommandEncoder submission per token**
-//! (zero per-layer CPU-GPU syncs!) using dynamic uniform buffer slots (`256`-byte aligned),
-//! working identically on browser WebGPU (`wasm32`) and native Metal / Vulkan / DX12.
+//! Optimizations:
+//!   - 16 rows / 128-thread WG with 5 KiB `x_tile` SMEM (`K_TILE=1280` exact divisor of 1280 & 5120)
+//!   - Fused `Q4_0` epilogues (`ReLU²` on `c_fc`, residual `alpha * out` on `c_proj` / `mlp.c_proj`)
+//!     cutting dispatch count by 72 passes/token and eliminating `attn_out`/`mlp_out` HBM roundtrips
+//!   - 64-token tiled online FlashAttention (`30×` fewer barriers than per-token reductions)
+//!   - Single `CommandEncoder` submission per token + GPU `argmax_f32` (4-byte readback for greedy!)
 
 use wgpu::util::DeviceExt;
 
@@ -15,12 +18,11 @@ struct Pipelines {
     wte_lookup: wgpu::ComputePipeline,
     x0_skip: wgpu::ComputePipeline,
     rmsnorm: wgpu::ComputePipeline,
-    q4_matvec: wgpu::ComputePipeline,
+    q4_matvec_fused: wgpu::ComputePipeline,
     q8_matvec: wgpu::ComputePipeline,
     rope_qknorm_vres_kv: wgpu::ComputePipeline,
     gqa_attn_gate: wgpu::ComputePipeline,
-    relu2: wgpu::ComputePipeline,
-    scale_add: wgpu::ComputePipeline,
+    argmax_f32: wgpu::ComputePipeline,
 }
 
 struct LayerBindGroups {
@@ -28,11 +30,9 @@ struct LayerBindGroups {
     c_attn_bg: wgpu::BindGroup,
     rope_bg: wgpu::BindGroup,
     attn_bg: wgpu::BindGroup,
-    c_proj_bg: wgpu::BindGroup,
-    attn_add_bg: wgpu::BindGroup,
-    c_fc_bg: wgpu::BindGroup,
-    mlp_proj_bg: wgpu::BindGroup,
-    mlp_add_bg: wgpu::BindGroup,
+    c_proj_add_bg: wgpu::BindGroup,
+    c_fc_relu2_bg: wgpu::BindGroup,
+    mlp_proj_add_bg: wgpu::BindGroup,
     rope_u_off: usize,
     attn_u_off: usize,
     v_lam_f32_off: u32,
@@ -48,13 +48,15 @@ pub struct WgpuBackend {
     pipes: Pipelines,
     wte_bg: wgpu::BindGroup,
     rms_bg: wgpu::BindGroup,
-    relu2_bg: wgpu::BindGroup,
     lm_head_bg: wgpu::BindGroup,
+    argmax_bg: wgpu::BindGroup,
     layers: Vec<LayerBindGroups>,
     dyn_uniform_buf: wgpu::Buffer,
     dyn_uniform_cpu: Vec<u8>,
     logits_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
+    argmax_buf: wgpu::Buffer,
+    argmax_staging: wgpu::Buffer,
     wte_q_off: u32,
     wte_s_off: u32,
     pos: usize,
@@ -164,7 +166,6 @@ impl WgpuBackend {
         let hd = d / cfg.n_head;
         let kv_dim = cfg.n_kv_head * hd;
 
-        // Upload 4 weight shards directly to GPU storage buffers (each <= 80 MB)
         let shard_bufs: Vec<wgpu::Buffer> = raw_shards
             .iter()
             .enumerate()
@@ -177,7 +178,6 @@ impl WgpuBackend {
             })
             .collect();
 
-        // Activation & KV-cache buffers
         let mk_storage = |label: &str, f32_len: usize| -> wgpu::Buffer {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -197,9 +197,7 @@ impl WgpuBackend {
         let k_cache = mk_storage("k_cache", cfg.n_layer * max_seq * kv_dim);
         let v_cache = mk_storage("v_cache", cfg.n_layer * max_seq * kv_dim);
         let attn_y_buf = mk_storage("attn_y", d);
-        let attn_out_buf = mk_storage("attn_out", d);
         let mlp_h_buf = mk_storage("mlp_h", cfg.mlp_hidden);
-        let mlp_out_buf = mk_storage("mlp_out", d);
         let logits_buf = mk_storage("logits", cfg.vocab_size);
         let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("logits_staging"),
@@ -207,22 +205,27 @@ impl WgpuBackend {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let argmax_buf = mk_storage("argmax_out", 4);
+        let argmax_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("argmax_staging"),
+            size: 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
-        // Compile all 9 Laminar WGSL 1.0 shaders!
         let sh = laminar_core::dsl::lower_wgsl::emit_webgpu_llm_shaders();
         let (wte_lookup, wte_bgl) = compile_pipe(&device, "wte_lookup_q8_0", sh.wte_lookup_q8_0);
         let (x0_skip, x0_bgl) = compile_pipe(&device, "x0_skip", sh.x0_skip);
         let (rmsnorm, rms_bgl) = compile_pipe(&device, "rmsnorm", sh.rmsnorm);
-        let (q4_matvec, q4_bgl) = compile_pipe(&device, "q4_0_matvec", sh.q4_0_matvec);
+        let (q4_matvec_fused, q4f_bgl) =
+            compile_pipe(&device, "q4_0_matvec_fused", sh.q4_0_matvec_fused);
         let (q8_matvec, q8_bgl) = compile_pipe(&device, "q8_0_matvec", sh.q8_0_matvec);
         let (rope_qknorm_vres_kv, rope_bgl) =
             compile_pipe(&device, "rope_qknorm_vres_kv", sh.rope_qknorm_vres_kv);
         let (gqa_attn_gate, attn_bgl) =
             compile_pipe(&device, "gqa_decode_attn_gate", sh.gqa_decode_attn_gate);
-        let (relu2, relu2_bgl) = compile_pipe(&device, "relu2", sh.relu2);
-        let (scale_add, add_bgl) = compile_pipe(&device, "scale_add", sh.scale_add);
+        let (argmax_f32, argmax_bgl) = compile_pipe(&device, "argmax_f32", sh.argmax_f32);
 
-        // Dynamic per-token uniform table (slot 0 = wte_lookup, slots 1..1+2*L = per-layer rope & attn)
         let n_dyn_slots = 1 + 2 * cfg.n_layer;
         let dyn_uniform_cpu = vec![0_u8; n_dyn_slots * UNIFORM_STRIDE];
         let dyn_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -235,11 +238,13 @@ impl WgpuBackend {
         let (_, wte_q_off) = manifest.u32_offset("wte.quants")?;
         let (_, wte_s_off) = manifest.u32_offset("wte.scales")?;
 
-        let dyn_slice = |slot: usize, byte_size: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-            buffer: &dyn_uniform_buf,
-            offset: (slot * UNIFORM_STRIDE) as u64,
-            size: std::num::NonZeroU64::new(byte_size),
-        });
+        let dyn_slice = |slot: usize, byte_size: u64| {
+            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &dyn_uniform_buf,
+                offset: (slot * UNIFORM_STRIDE) as u64,
+                size: std::num::NonZeroU64::new(byte_size),
+            })
+        };
 
         let wte_bg = make_bg(
             &device,
@@ -265,14 +270,6 @@ impl WgpuBackend {
             ],
         );
 
-        let relu2_u = u32_uniform(&device, "relu2_u", &[cfg.mlp_hidden as u32, 0, 0, 0]);
-        let relu2_bg = make_bg(
-            &device,
-            "relu2_bg",
-            &relu2_bgl,
-            &[mlp_h_buf.as_entire_binding(), relu2_u.as_entire_binding()],
-        );
-
         let lm_u = u32_uniform(
             &device,
             "lm_head_u",
@@ -290,7 +287,18 @@ impl WgpuBackend {
             ],
         );
 
-        // Pre-build per-layer static uniform buffers & bind groups
+        let argmax_u = u32_uniform(&device, "argmax_u", &[cfg.vocab_size as u32, 0, 0, 0]);
+        let argmax_bg = make_bg(
+            &device,
+            "argmax_bg",
+            &argmax_bgl,
+            &[
+                logits_buf.as_entire_binding(),
+                argmax_buf.as_entire_binding(),
+                argmax_u.as_entire_binding(),
+            ],
+        );
+
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let x0_skip_bg = if i > 0 && cfg.use_x0_skip {
@@ -317,11 +325,16 @@ impl WgpuBackend {
 
             let (s_idx, ca_q) = manifest.u32_offset(&format!("blocks.{i}.attn.c_attn.weight.quants"))?;
             let (_, ca_s) = manifest.u32_offset(&format!("blocks.{i}.attn.c_attn.weight.scales"))?;
-            let ca_u = u32_uniform(&device, &format!("ca_u_{i}"), &[(d + 2 * kv_dim) as u32, d as u32, ca_q, ca_s]);
+            // mode=0: direct store into qkv_buf
+            let ca_u = u32_uniform(
+                &device,
+                &format!("ca_u_{i}"),
+                &[(d + 2 * kv_dim) as u32, d as u32, ca_q, ca_s, 0, 0, 0, 1.0_f32.to_bits()],
+            );
             let c_attn_bg = make_bg(
                 &device,
                 &format!("ca_bg_{i}"),
-                &q4_bgl,
+                &q4f_bgl,
                 &[
                     shard_bufs[s_idx].as_entire_binding(),
                     h_buf.as_entire_binding(),
@@ -332,7 +345,6 @@ impl WgpuBackend {
 
             let rope_slot = 1 + 2 * i;
             let attn_slot = 1 + 2 * i + 1;
-
             let v_lam_f32_off = if i > 0 && cfg.use_value_residual {
                 manifest.u32_offset(&format!("blocks.{i}.attn.v_lambda_logit"))?.1
             } else {
@@ -369,41 +381,39 @@ impl WgpuBackend {
                 ],
             );
 
+            // Fused c_proj + residual add: x += alpha_attn * c_proj(attn_y) (mode=2!)
             let (_, cp_q) = manifest.u32_offset(&format!("blocks.{i}.attn.c_proj.weight.quants"))?;
             let (_, cp_s) = manifest.u32_offset(&format!("blocks.{i}.attn.c_proj.weight.scales"))?;
-            let cp_u = u32_uniform(&device, &format!("cp_u_{i}"), &[d as u32, d as u32, cp_q, cp_s]);
-            let c_proj_bg = make_bg(
+            let alpha_attn = manifest.f32_scalar(raw_shards, &format!("blocks.{i}.alpha_attn"))?;
+            let cp_u = u32_uniform(
                 &device,
-                &format!("cp_bg_{i}"),
-                &q4_bgl,
+                &format!("cp_u_{i}"),
+                &[d as u32, d as u32, cp_q, cp_s, 2, 0, 0, alpha_attn.to_bits()],
+            );
+            let c_proj_add_bg = make_bg(
+                &device,
+                &format!("cp_add_bg_{i}"),
+                &q4f_bgl,
                 &[
                     shard_bufs[s_idx].as_entire_binding(),
                     attn_y_buf.as_entire_binding(),
-                    attn_out_buf.as_entire_binding(),
+                    x_buf.as_entire_binding(),
                     cp_u.as_entire_binding(),
                 ],
             );
 
-            let alpha_attn = manifest.f32_scalar(raw_shards, &format!("blocks.{i}.alpha_attn"))?;
-            let aa_u = u32_uniform(&device, &format!("aa_u_{i}"), &[d as u32, 0, 0, alpha_attn.to_bits()]);
-            let attn_add_bg = make_bg(
-                &device,
-                &format!("aa_bg_{i}"),
-                &add_bgl,
-                &[
-                    x_buf.as_entire_binding(),
-                    attn_out_buf.as_entire_binding(),
-                    aa_u.as_entire_binding(),
-                ],
-            );
-
+            // Fused c_fc + ReLU^2 (mode=1!)
             let (_, fc_q) = manifest.u32_offset(&format!("blocks.{i}.mlp.c_fc.weight.quants"))?;
             let (_, fc_s) = manifest.u32_offset(&format!("blocks.{i}.mlp.c_fc.weight.scales"))?;
-            let fc_u = u32_uniform(&device, &format!("fc_u_{i}"), &[cfg.mlp_hidden as u32, d as u32, fc_q, fc_s]);
-            let c_fc_bg = make_bg(
+            let fc_u = u32_uniform(
                 &device,
-                &format!("fc_bg_{i}"),
-                &q4_bgl,
+                &format!("fc_u_{i}"),
+                &[cfg.mlp_hidden as u32, d as u32, fc_q, fc_s, 1, 0, 0, 1.0_f32.to_bits()],
+            );
+            let c_fc_relu2_bg = make_bg(
+                &device,
+                &format!("fc_r2_bg_{i}"),
+                &q4f_bgl,
                 &[
                     shard_bufs[s_idx].as_entire_binding(),
                     h_buf.as_entire_binding(),
@@ -412,31 +422,24 @@ impl WgpuBackend {
                 ],
             );
 
+            // Fused mlp.c_proj + residual add: x += alpha_mlp * mlp.c_proj(mlp_h) (mode=2!)
             let (_, mp_q) = manifest.u32_offset(&format!("blocks.{i}.mlp.c_proj.weight.quants"))?;
             let (_, mp_s) = manifest.u32_offset(&format!("blocks.{i}.mlp.c_proj.weight.scales"))?;
-            let mp_u = u32_uniform(&device, &format!("mp_u_{i}"), &[d as u32, cfg.mlp_hidden as u32, mp_q, mp_s]);
-            let mlp_proj_bg = make_bg(
+            let alpha_mlp = manifest.f32_scalar(raw_shards, &format!("blocks.{i}.alpha_mlp"))?;
+            let mp_u = u32_uniform(
                 &device,
-                &format!("mp_bg_{i}"),
-                &q4_bgl,
+                &format!("mp_u_{i}"),
+                &[d as u32, cfg.mlp_hidden as u32, mp_q, mp_s, 2, 0, 0, alpha_mlp.to_bits()],
+            );
+            let mlp_proj_add_bg = make_bg(
+                &device,
+                &format!("mp_add_bg_{i}"),
+                &q4f_bgl,
                 &[
                     shard_bufs[s_idx].as_entire_binding(),
                     mlp_h_buf.as_entire_binding(),
-                    mlp_out_buf.as_entire_binding(),
-                    mp_u.as_entire_binding(),
-                ],
-            );
-
-            let alpha_mlp = manifest.f32_scalar(raw_shards, &format!("blocks.{i}.alpha_mlp"))?;
-            let am_u = u32_uniform(&device, &format!("am_u_{i}"), &[d as u32, 0, 0, alpha_mlp.to_bits()]);
-            let mlp_add_bg = make_bg(
-                &device,
-                &format!("am_bg_{i}"),
-                &add_bgl,
-                &[
                     x_buf.as_entire_binding(),
-                    mlp_out_buf.as_entire_binding(),
-                    am_u.as_entire_binding(),
+                    mp_u.as_entire_binding(),
                 ],
             );
 
@@ -445,11 +448,9 @@ impl WgpuBackend {
                 c_attn_bg,
                 rope_bg,
                 attn_bg,
-                c_proj_bg,
-                attn_add_bg,
-                c_fc_bg,
-                mlp_proj_bg,
-                mlp_add_bg,
+                c_proj_add_bg,
+                c_fc_relu2_bg,
+                mlp_proj_add_bg,
                 rope_u_off: rope_slot * UNIFORM_STRIDE,
                 attn_u_off: attn_slot * UNIFORM_STRIDE,
                 v_lam_f32_off,
@@ -467,22 +468,23 @@ impl WgpuBackend {
                 wte_lookup,
                 x0_skip,
                 rmsnorm,
-                q4_matvec,
+                q4_matvec_fused,
                 q8_matvec,
                 rope_qknorm_vres_kv,
                 gqa_attn_gate,
-                relu2,
-                scale_add,
+                argmax_f32,
             },
             wte_bg,
             rms_bg,
-            relu2_bg,
             lm_head_bg,
+            argmax_bg,
             layers,
             dyn_uniform_buf,
             dyn_uniform_cpu,
             logits_buf,
             staging_buf,
+            argmax_buf,
+            argmax_staging,
             wte_q_off,
             wte_s_off,
             pos: 0,
@@ -497,10 +499,7 @@ impl WgpuBackend {
         self.pos
     }
 
-    /// Runs one token through all 24 layers in a single GPU command submission.
-    /// When `compute_logits == false` (prompt prefill tokens `0..N-2`), skips the LM head
-    /// and returns an empty Vec with zero GPU->CPU readback!
-    pub async fn forward(&mut self, tok_id: u32, compute_logits: bool) -> Result<Vec<f32>, String> {
+    fn encode_step(&mut self, tok_id: u32, run_lm_head: bool, run_argmax: bool) -> Result<wgpu::CommandEncoder, String> {
         let cfg = &self.manifest.config;
         if self.pos >= self.max_seq {
             return Err(format!("sequence length limit ({}) reached", self.max_seq));
@@ -510,7 +509,6 @@ impl WgpuBackend {
         let kv_dim = (cfg.n_kv_head as u32) * hd;
         let pos = self.pos as u32;
 
-        // Pack all dynamic uniform slots for this token in ONE host write -> ONE queue.write_buffer!
         let wte_params: [u32; 4] = [tok_id, d, self.wte_q_off, self.wte_s_off];
         self.dyn_uniform_cpu[0..16].copy_from_slice(bytemuck::cast_slice(&wte_params));
 
@@ -563,7 +561,7 @@ impl WgpuBackend {
             let qkv_m = d + 2 * kv_dim;
             let mlp_m = cfg.mlp_hidden as u32;
 
-            // 2. 24 Transformer layers
+            // 2. 24 fused Transformer layers (16 rows/WG matvecs, 9 dispatches/layer!)
             for lyr in &self.layers {
                 if let Some(ref x0_bg) = lyr.x0_skip_bg {
                     pass.set_pipeline(&self.pipes.x0_skip);
@@ -576,88 +574,75 @@ impl WgpuBackend {
                 pass.set_bind_group(0, &self.rms_bg, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
 
-                // c_attn
-                pass.set_pipeline(&self.pipes.q4_matvec);
+                // c_attn (16 rows/WG)
+                pass.set_pipeline(&self.pipes.q4_matvec_fused);
                 pass.set_bind_group(0, &lyr.c_attn_bg, &[]);
-                pass.dispatch_workgroups(qkv_m.div_ceil(2), 1, 1);
+                pass.dispatch_workgroups(qkv_m.div_ceil(16), 1, 1);
 
                 // RoPE + QK-Norm + Value Residual + KV write
                 pass.set_pipeline(&self.pipes.rope_qknorm_vres_kv);
                 pass.set_bind_group(0, &lyr.rope_bg, &[]);
                 pass.dispatch_workgroups((cfg.n_head + cfg.n_kv_head) as u32, 1, 1);
 
-                // GQA causal attention + AttnGate
+                // 64-token tiled GQA causal attention + AttnGate
                 pass.set_pipeline(&self.pipes.gqa_attn_gate);
                 pass.set_bind_group(0, &lyr.attn_bg, &[]);
                 pass.dispatch_workgroups(cfg.n_head as u32, 1, 1);
 
-                // c_proj
-                pass.set_pipeline(&self.pipes.q4_matvec);
-                pass.set_bind_group(0, &lyr.c_proj_bg, &[]);
-                pass.dispatch_workgroups(d.div_ceil(2), 1, 1);
-
-                // x += alpha_attn * attn_out
-                pass.set_pipeline(&self.pipes.scale_add);
-                pass.set_bind_group(0, &lyr.attn_add_bg, &[]);
-                pass.dispatch_workgroups(d.div_ceil(64), 1, 1);
+                // Fused c_proj + x += alpha_attn * out
+                pass.set_pipeline(&self.pipes.q4_matvec_fused);
+                pass.set_bind_group(0, &lyr.c_proj_add_bg, &[]);
+                pass.dispatch_workgroups(d.div_ceil(16), 1, 1);
 
                 // ln_2
                 pass.set_pipeline(&self.pipes.rmsnorm);
                 pass.set_bind_group(0, &self.rms_bg, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
 
-                // c_fc
-                pass.set_pipeline(&self.pipes.q4_matvec);
-                pass.set_bind_group(0, &lyr.c_fc_bg, &[]);
-                pass.dispatch_workgroups(mlp_m.div_ceil(2), 1, 1);
+                // Fused c_fc + ReLU^2
+                pass.set_pipeline(&self.pipes.q4_matvec_fused);
+                pass.set_bind_group(0, &lyr.c_fc_relu2_bg, &[]);
+                pass.dispatch_workgroups(mlp_m.div_ceil(16), 1, 1);
 
-                // ReLU^2
-                pass.set_pipeline(&self.pipes.relu2);
-                pass.set_bind_group(0, &self.relu2_bg, &[]);
-                pass.dispatch_workgroups(mlp_m.div_ceil(64), 1, 1);
-
-                // mlp.c_proj
-                pass.set_pipeline(&self.pipes.q4_matvec);
-                pass.set_bind_group(0, &lyr.mlp_proj_bg, &[]);
-                pass.dispatch_workgroups(d.div_ceil(2), 1, 1);
-
-                // x += alpha_mlp * mlp_out
-                pass.set_pipeline(&self.pipes.scale_add);
-                pass.set_bind_group(0, &lyr.mlp_add_bg, &[]);
-                pass.dispatch_workgroups(d.div_ceil(64), 1, 1);
+                // Fused mlp.c_proj + x += alpha_mlp * out
+                pass.set_pipeline(&self.pipes.q4_matvec_fused);
+                pass.set_bind_group(0, &lyr.mlp_proj_add_bg, &[]);
+                pass.dispatch_workgroups(d.div_ceil(16), 1, 1);
             }
 
-            if compute_logits {
-                // ln_f
+            if run_lm_head {
                 pass.set_pipeline(&self.pipes.rmsnorm);
                 pass.set_bind_group(0, &self.rms_bg, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
 
-                // tied lm_head (Q8_0)
                 pass.set_pipeline(&self.pipes.q8_matvec);
                 pass.set_bind_group(0, &self.lm_head_bg, &[]);
-                pass.dispatch_workgroups((cfg.vocab_size as u32).div_ceil(2), 1, 1);
+                pass.dispatch_workgroups((cfg.vocab_size as u32).div_ceil(16), 1, 1);
+
+                if run_argmax {
+                    pass.set_pipeline(&self.pipes.argmax_f32);
+                    pass.set_bind_group(0, &self.argmax_bg, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
             }
         }
-
-        if compute_logits {
-            enc.copy_buffer_to_buffer(
-                &self.logits_buf,
-                0,
-                &self.staging_buf,
-                0,
-                (cfg.vocab_size * 4) as u64,
-            );
-        }
-
-        self.queue.submit(Some(enc.finish()));
         self.pos += 1;
+        Ok(enc)
+    }
+
+    /// Runs one token through all 24 layers and returns full logits (or empty Vec for prefill).
+    pub async fn forward(&mut self, tok_id: u32, compute_logits: bool) -> Result<Vec<f32>, String> {
+        let vocab_bytes = (self.manifest.config.vocab_size * 4) as u64;
+        let mut enc = self.encode_step(tok_id, compute_logits, false)?;
+        if compute_logits {
+            enc.copy_buffer_to_buffer(&self.logits_buf, 0, &self.staging_buf, 0, vocab_bytes);
+        }
+        self.queue.submit(Some(enc.finish()));
 
         if !compute_logits {
             return Ok(Vec::new());
         }
 
-        // Async readback (works on both wasm32 Promises and native pollster!)
         let slice = self.staging_buf.slice(..);
         let (tx, rx) = futures_channel::oneshot::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -674,5 +659,29 @@ impl WgpuBackend {
         drop(mapped);
         self.staging_buf.unmap();
         Ok(logits)
+    }
+
+    /// Ultra-low-overhead greedy decode step: computes `argmax` on GPU and reads back just 4 bytes!
+    pub async fn forward_greedy(&mut self, tok_id: u32) -> Result<u32, String> {
+        let mut enc = self.encode_step(tok_id, true, true)?;
+        enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.argmax_staging, 0, 4);
+        self.queue.submit(Some(enc.finish()));
+
+        let slice = self.argmax_staging.slice(0..4);
+        let (tx, rx) = futures_channel::oneshot::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.await
+            .map_err(|_| "wgpu argmax readback channel dropped".to_owned())?
+            .map_err(|e| format!("wgpu argmax map_async error: {e:?}"))?;
+
+        let mapped = slice.get_mapped_range();
+        let tok: u32 = u32::from_le_bytes([mapped[0], mapped[1], mapped[2], mapped[3]]);
+        drop(mapped);
+        self.argmax_staging.unmap();
+        Ok(tok)
     }
 }

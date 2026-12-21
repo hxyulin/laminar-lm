@@ -240,41 +240,61 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
   const promptIds = engine.encode_chat_prompt(JSON.stringify(messagesForModel), MAX_SEQ - maxNew - 8);
   const stopSet = new Set(Array.from(engine.stop_token_ids()));
 
-  // Prefill all prompt tokens except the last (skip LM head -> fast!)
+  // Prefill all prompt tokens except the last (skip LM head -> pipelined on GPU!)
   const tPrefill0 = performance.now();
+  let lastYield = tPrefill0;
   for (let i = 0; i < promptIds.length - 1; i++) {
     if (stopRequested) return '';
     await engine.prefill_token(promptIds[i]);
-    if (i % 16 === 0) {
+    if ((i & 31) === 31 && performance.now() - lastYield > 24) {
       el.telCtx.textContent = `${i + 1} / ${MAX_SEQ}`;
-      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => requestAnimationFrame(r));
+      lastYield = performance.now();
     }
   }
-  const tPrefill1 = performance.now();
-  const prefillTps = ((promptIds.length - 1) / Math.max((tPrefill1 - tPrefill0) / 1000, 1e-4)).toFixed(1);
-  el.telPrefill.textContent = `${prefillTps} tok/s`;
 
-  // Decode loop
+  // Decode loop: yield only via rAF (~60fps) instead of per-token setTimeout(0) (avoids 4ms browser clamp!)
   const genIds = [];
   let curTok = promptIds[promptIds.length - 1];
-  const tDec0 = performance.now();
   let seed = BigInt(Date.now());
 
-  for (let step = 0; step < maxNew; step++) {
-    if (stopRequested) break;
-    seed += 1n;
-    const nextTok = await engine.step_sample(curTok, temp, 40, 0.9, seed);
-    if (stopSet.has(nextTok)) break;
-    genIds.push(nextTok);
-    curTok = nextTok;
+  // First token drains the prefill queue -> measure true prefill and steady-state decode separately!
+  seed += 1n;
+  const firstTok = await engine.step_sample(curTok, temp, 40, 0.9, seed);
+  const tPrefill1 = performance.now();
+  const prefillTps = (promptIds.length / Math.max((tPrefill1 - tPrefill0) / 1000, 1e-4)).toFixed(1);
+  el.telPrefill.textContent = `${prefillTps} tok/s`;
 
-    const text = engine.decode_tokens(new Uint32Array(genIds));
-    renderAssistantText(bubble, text, existingToolHtml);
-
-    const elapsed = (performance.now() - tDec0) / 1000;
-    el.telDecode.textContent = `${(genIds.length / Math.max(elapsed, 1e-4)).toFixed(1)} tok/s`;
+  if (!stopSet.has(firstTok) && !stopRequested) {
+    genIds.push(firstTok);
+    curTok = firstTok;
+    renderAssistantText(bubble, engine.decode_tokens(new Uint32Array(genIds)), existingToolHtml);
     el.telCtx.textContent = `${engine.pos()} / ${MAX_SEQ}`;
-    await new Promise((r) => setTimeout(r, 0));
+
+    const tDec0 = performance.now();
+    lastYield = tDec0;
+
+    for (let step = 1; step < maxNew; step++) {
+      if (stopRequested) break;
+      seed += 1n;
+      const nextTok = await engine.step_sample(curTok, temp, 40, 0.9, seed);
+      if (stopSet.has(nextTok)) break;
+      genIds.push(nextTok);
+      curTok = nextTok;
+
+      const now = performance.now();
+      const elapsed = (now - tDec0) / 1000;
+      el.telDecode.textContent = `${((genIds.length - 1) / Math.max(elapsed, 1e-4)).toFixed(1)} tok/s`;
+      el.telCtx.textContent = `${engine.pos()} / ${MAX_SEQ}`;
+
+      if (now - lastYield > 16) {
+        const text = engine.decode_tokens(new Uint32Array(genIds));
+        renderAssistantText(bubble, text, existingToolHtml);
+        await new Promise((r) => requestAnimationFrame(r));
+        lastYield = performance.now();
+      }
+    }
+    renderAssistantText(bubble, engine.decode_tokens(new Uint32Array(genIds)), existingToolHtml);
   }
 
   return engine.decode_tokens(new Uint32Array(genIds)).trim();

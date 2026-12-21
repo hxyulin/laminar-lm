@@ -134,17 +134,15 @@ fn main() {
             pollster::block_on(gpu.forward(tid, false)).expect("prefill");
         }
         // First decode token drains prefill queue -> measure true prefill + steady-state decode separately!
-        let first_logits = pollster::block_on(gpu.forward(*p_ids.last().unwrap(), true)).expect("first decode");
+        let mut cur = pollster::block_on(gpu.forward_greedy(*p_ids.last().unwrap())).expect("first decode");
         let prefill_tps = p_ids.len() as f64 / t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
-        let mut cur = sample_logits(&first_logits, 0.0, 1, 1.0, 0);
         let mut out_ids = Vec::new();
         if cur != tok.turn_end_id && cur != tok.eos_id {
             out_ids.push(cur);
             for _ in 0..71 {
-                let logits = pollster::block_on(gpu.forward(cur, true)).expect("decode");
-                let nxt = sample_logits(&logits, 0.0, 1, 1.0, 0);
+                let nxt = pollster::block_on(gpu.forward_greedy(cur)).expect("decode");
                 if nxt == tok.turn_end_id || nxt == tok.eos_id {
                     break;
                 }
