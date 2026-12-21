@@ -2,7 +2,10 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-Single-GPU Blackwell (`RTX 5090`, `sm_120a`) LLM pretraining, architecture research, custom [`laminar`](https://github.com/hxyulin/laminar) CUDA kernels, long-context (`32k`), post-training, and native Rust inference lab.
+Single-GPU Blackwell (`RTX 5090`, `sm_120a`) LLM pretraining, architecture research, custom [`laminar`](https://github.com/hxyulin/laminar) CUDA/WebGPU/WebGL2 kernels, long-context (`32k`), post-training, and native Rust/WASM inference lab.
+
+- **Live In-Browser Demo (100% Local Rust/WASM + WebGPU/WebGL2 + Live Tools):** [https://hxyulin.github.io/laminar-lm/](https://hxyulin.github.io/laminar-lm/)
+- **Open-Weights 458M Tool-Calling Checkpoint (`v33_iter2_grpo`, BF16 + 264 MB Q4_0):** [https://huggingface.co/hxyulin/laminar-lm-458m-agent](https://huggingface.co/hxyulin/laminar-lm-458m-agent)
 
 Built from a clean slate to systematically isolate architecture, optimizer, tokenizer, objective, and kernel wins under strict iso-token and wall-clock budgets across **17 experimental phases** (logged in full in [`EXPERIMENTS.md`](EXPERIMENTS.md)).
 

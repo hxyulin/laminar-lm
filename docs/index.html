@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>laminar-lm · 458M Local WebGPU Agent</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <h1>laminar-lm <span class="pill">458M · Q4_0</span></h1>
+        <p>100% local in-browser Rust/WASM inference powered by <strong>Laminar</strong> WebGPU WGSL &amp; WebGL2 shaders. Zero server.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Model &amp; Runtime</span>
+          <span class="mono-sm">264 MB</span>
+        </div>
+        <div class="status-row">
+          <span id="status-dot" class="dot"></span>
+          <span id="status-text">Not loaded</span>
+        </div>
+        <div class="progress-wrap">
+          <div id="progress-bar" class="progress-bar"></div>
+        </div>
+        <div id="progress-detail" class="mono-sm" style="margin-bottom:8px;">Cached in browser after first download.</div>
+        <button id="load-btn" class="btn primary">Load 458M Model</button>
+        <button id="clear-cache-btn" class="btn subtle">Clear Cached Weights</button>
+
+        <div class="control-group">
+          <label for="backend-select"><span>Backend</span></label>
+          <select id="backend-select">
+            <option value="auto" selected>Auto (WebGPU → WebGL2 → CPU)</option>
+            <option value="webgpu">WebGPU (Laminar WGSL 1.0)</option>
+            <option value="webgl2">WebGL2 (Laminar GLSL ES 3.00)</option>
+            <option value="cpu">Rust WASM CPU</option>
+          </select>
+        </div>
+
+        <div class="control-group">
+          <label for="temp-slider"><span>Temperature</span><span id="temp-val" class="mono-sm">0.00 (greedy)</span></label>
+          <input id="temp-slider" type="range" min="0" max="1" step="0.05" value="0" />
+        </div>
+
+        <div class="control-group">
+          <label for="max-tok-slider"><span>Max Tokens / Turn</span><span id="max-tok-val" class="mono-sm">192</span></label>
+          <input id="max-tok-slider" type="range" min="64" max="384" step="32" value="192" />
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Live Browser Tools</span>
+          <span class="mono-sm">Client-side</span>
+        </div>
+        <label class="tool-toggle" style="border-bottom:1px solid var(--border);padding-bottom:6px;margin-bottom:4px;">
+          <input id="auto-narrow-tools" type="checkbox" checked />
+          <span style="font-size:11.5px;color:var(--muted);">Auto-narrow tools (best for 458M)</span>
+        </label>
+        <div id="tool-list"></div>
+      </div>
+
+      <div class="links">
+        <a href="https://github.com/hxyulin/laminar-lm" target="_blank" rel="noopener">laminar-lm</a>
+        <a href="https://github.com/hxyulin/laminar" target="_blank" rel="noopener">laminar</a>
+        <a href="https://huggingface.co/hxyulin/laminar-lm-458m-agent" target="_blank" rel="noopener">HF Weights</a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="telemetry">
+          <span>Backend: <strong id="tel-backend">—</strong></span>
+          <span>Prefill: <strong id="tel-prefill">—</strong></span>
+          <span>Decode: <strong id="tel-decode">—</strong></span>
+          <span>Context: <strong id="tel-ctx">0 / 1536</strong></span>
+        </div>
+        <button id="reset-chat-btn" class="btn">New Chat</button>
+      </header>
+
+      <section id="messages" class="messages">
+        <div id="welcome" class="welcome">
+          <h2>458M Tool-Calling LLM — Right in Your Browser</h2>
+          <p>
+            Pretrained from scratch on a single RTX 5090 (<code>3.17B</code> tokens) and post-trained with 5-axis verifiable DAPO-GRPO
+            (<code>97%</code> tool JSON accuracy, <code>100%</code> calibrated honesty). Click <strong>Load 458M Model</strong> or pick a prompt below:
+          </p>
+          <div class="presets">
+            <button class="preset" data-prompt="Calculate (347 * 28) + sqrt(144)">
+              <div class="p-tag">tool: calculate</div>
+              <div class="p-text">Calculate (347 * 28) + sqrt(144)</div>
+            </button>
+            <button class="preset" data-prompt="What is the current weather in Tokyo?">
+              <div class="p-tag">tool: get_weather (live Open-Meteo)</div>
+              <div class="p-text">What is the current weather in Tokyo?</div>
+            </button>
+            <button class="preset" data-prompt="Convert 72 fahrenheit to celsius.">
+              <div class="p-tag">tool: convert_units</div>
+              <div class="p-text">Convert 72 fahrenheit to celsius.</div>
+            </button>
+            <button class="preset" data-prompt="Generate a random number between 1 and 100.">
+              <div class="p-tag">tool: generate_random_number</div>
+              <div class="p-text">Generate a random number between 1 and 100.</div>
+            </button>
+            <button class="preset" data-prompt="Look up Alan Turing on Wikipedia and summarize his work.">
+              <div class="p-tag">tool: wikipedia_search (live API)</div>
+              <div class="p-text">Look up Alan Turing on Wikipedia and summarize his work.</div>
+            </button>
+            <button class="preset" data-prompt="Who won the 2029 Zorgland World Cup?">
+              <div class="p-tag">calibrated honesty (abstention)</div>
+              <div class="p-text">Who won the 2029 Zorgland World Cup?</div>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <div class="composer-wrap">
+        <form id="chat-form" class="composer">
+          <textarea id="prompt-input" rows="1" placeholder="Ask anything or trigger a tool (Enter to send, Shift+Enter for newline)..."></textarea>
+          <button id="send-btn" type="submit" class="btn primary" style="width:auto;padding:0 18px;" disabled>Send</button>
+          <button id="stop-btn" type="button" class="btn" style="display:none;">Stop</button>
+        </form>
+      </div>
+    </main>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
