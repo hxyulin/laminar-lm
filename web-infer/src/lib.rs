@@ -230,6 +230,20 @@ mod wasm_api {
         }
 
         #[wasm_bindgen]
+        pub async fn bench_breakdown(&mut self) -> Result<String, JsValue> {
+            fn now_ms() -> f64 {
+                js_sys::Date::now()
+            }
+            match &mut self.backend {
+                ActiveBackend::Wgpu(b) => b
+                    .bench_breakdown(now_ms)
+                    .await
+                    .map_err(|e| JsValue::from_str(&e)),
+                _ => Ok("diag only available on WebGPU backend".to_owned()),
+            }
+        }
+
+        #[wasm_bindgen]
         pub async fn step_sample(
             &mut self,
             tok_id: u32,

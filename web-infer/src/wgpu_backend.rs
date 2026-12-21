@@ -688,4 +688,107 @@ impl WgpuBackend {
         self.argmax_staging.unmap();
         Ok(tok)
     }
+
+    async fn readback_4b(&self) -> Result<u32, String> {
+        let slice = self.argmax_staging.slice(0..4);
+        let (tx, rx) = futures_channel::oneshot::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.await
+            .map_err(|_| "wgpu diag readback dropped".to_owned())?
+            .map_err(|e| format!("wgpu diag map_async error: {e:?}"))?;
+        let mapped = slice.get_mapped_range();
+        let tok: u32 = u32::from_le_bytes([mapped[0], mapped[1], mapped[2], mapped[3]]);
+        drop(mapped);
+        self.argmax_staging.unmap();
+        Ok(tok)
+    }
+
+    /// Runs a quick 3-part latency diagnostic:
+    ///   (1) empty submit + 4B mapAsync
+    ///   (2) 24 layers only (no lm_head) + 4B mapAsync
+    ///   (3) lm_head (Q8_0) + argmax only + 4B mapAsync
+    /// Returns a JSON string with per-part average milliseconds.
+    pub async fn bench_breakdown(&mut self, now_ms: fn() -> f64) -> Result<String, String> {
+        let saved_pos = self.pos;
+        let lm_gx = (self.manifest.config.vocab_size as u32).div_ceil(4);
+        let reps = 4usize;
+
+        // 1. Empty copy + mapAsync
+        let mut empty_ms = 0.0;
+        for r in 0..=reps {
+            let t0 = now_ms();
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.argmax_staging, 0, 4);
+            self.queue.submit(Some(enc.finish()));
+            let _ = self.readback_4b().await?;
+            if r > 0 {
+                empty_ms += now_ms() - t0;
+            }
+        }
+        empty_ms /= reps as f64;
+
+        // 2. 24 layers only (no lm_head) + 4B mapAsync
+        let mut layers_ms = 0.0;
+        for r in 0..=reps {
+            self.pos = 0;
+            let t0 = now_ms();
+            let mut enc = self.encode_step(0, false, false)?;
+            enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.argmax_staging, 0, 4);
+            self.queue.submit(Some(enc.finish()));
+            let _ = self.readback_4b().await?;
+            if r > 0 {
+                layers_ms += now_ms() - t0;
+            }
+        }
+        layers_ms /= reps as f64;
+
+        // 3. lm_head (Q8_0) + argmax only + 4B mapAsync
+        let mut lm_ms = 0.0;
+        for r in 0..=reps {
+            let t0 = now_ms();
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.pipes.rmsnorm);
+                pass.set_bind_group(0, &self.rms_bg, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+
+                pass.set_pipeline(&self.pipes.q8_matvec);
+                pass.set_bind_group(0, &self.lm_head_bg, &[]);
+                pass.dispatch_workgroups(lm_gx, 1, 1);
+
+                pass.set_pipeline(&self.pipes.argmax_f32);
+                pass.set_bind_group(0, &self.argmax_bg, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.argmax_staging, 0, 4);
+            self.queue.submit(Some(enc.finish()));
+            let _ = self.readback_4b().await?;
+            if r > 0 {
+                lm_ms += now_ms() - t0;
+            }
+        }
+        lm_ms /= reps as f64;
+
+        // 4. Full greedy decode step (24L + lm_head + argmax + 4B mapAsync)
+        let mut full_ms = 0.0;
+        for r in 0..=reps {
+            self.pos = 0;
+            let t0 = now_ms();
+            let _ = self.forward_greedy(0).await?;
+            if r > 0 {
+                full_ms += now_ms() - t0;
+            }
+        }
+        full_ms /= reps as f64;
+
+        self.pos = saved_pos;
+        Ok(format!(
+            "empty_sync={empty_ms:.1}ms | 24L+sync={layers_ms:.1}ms | lm_head+sync={lm_ms:.1}ms | full_step={full_ms:.1}ms"
+        ))
+    }
 }

@@ -1,4 +1,4 @@
-import initWasm, { LaminarWebEngine } from './pkg/laminar_web_infer.js';
+import initWasm, { LaminarWebEngine } from './pkg/laminar_web_infer.js?v=4';
 import {
   TOOL_DEFINITIONS,
   buildSystemPrompt,
@@ -127,7 +127,7 @@ async function loadModel() {
   el.progressBar.style.width = '2%';
 
   try {
-    await initWasm();
+    await initWasm({ module_or_path: './pkg/laminar_web_infer_bg.wasm?v=4' });
 
     setStatus('loading', 'Fetching manifest & tokenizer...');
     const manifestBytes = await fetchCachedBytes(`${WEIGHTS_BASE}/manifest.json`);
@@ -174,6 +174,22 @@ async function loadModel() {
     el.loadBtn.textContent = 'Reload Backend';
     el.loadBtn.disabled = false;
     el.sendBtn.disabled = false;
+
+    // Quick ~0.3s GPU vs mapAsync diagnostic breakdown in console
+    window.laminarBench = async () => {
+      const diag = await engine.bench_breakdown();
+      console.log(`[laminar-lm] diag: ${diag}`);
+      el.progressDetail.textContent = diag;
+      return diag;
+    };
+    try {
+      const diag = await engine.bench_breakdown();
+      console.log(`[laminar-lm] diag: ${diag}`);
+      el.telBackend.title = diag;
+      el.progressDetail.textContent = diag;
+    } catch (e) {
+      console.warn('[laminar-lm] diag failed:', e);
+    }
 
     if (pendingPrompt) {
       const p = pendingPrompt;
