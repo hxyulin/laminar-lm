@@ -1,5 +1,3 @@
-/* @ts-self-types="./laminar_web_infer.d.ts" */
-
 export class LaminarWebEngine {
     static __wrap(ptr) {
         const obj = Object.create(LaminarWebEngine.prototype);

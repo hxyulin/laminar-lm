@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 base64 = "0.22"
 bytemuck = { version = "1.21", features = ["derive"] }
 futures-channel = "0.3"
-laminar-core = { git = "https://github.com/hxyulin/laminar.git", rev = "8c46af507ef0bc92169052040b814e5b504796f0", default-features = false, features = ["backend-wgsl", "backend-webgl"] }
+laminar-core = { git = "https://github.com/hxyulin/laminar.git", rev = "6ea38d2f4e987fe77ef3afb1ac0ff71330114b5c", default-features = false, features = ["backend-wgsl", "backend-webgl"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

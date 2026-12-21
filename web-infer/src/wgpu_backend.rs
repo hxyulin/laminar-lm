@@ -137,7 +137,11 @@ impl WgpuBackend {
             .ok_or_else(|| "WebGPU adapter unavailable".to_owned())?;
 
         let info = adapter.get_info();
-        let adapter_name = format!("{} ({:?})", info.name, info.backend);
+        let adapter_name = if info.name.trim().is_empty() {
+            format!("{:?}", info.backend)
+        } else {
+            format!("{} ({:?})", info.name, info.backend)
+        };
         let lim = adapter.limits();
 
         let (device, queue) = adapter
@@ -574,17 +578,17 @@ impl WgpuBackend {
                 pass.set_bind_group(0, &self.rms_bg, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
 
-                // c_attn (16 rows/WG)
+                // c_attn (4 rows/WG, 32-lane coalesced SIMD)
                 pass.set_pipeline(&self.pipes.q4_matvec_fused);
                 pass.set_bind_group(0, &lyr.c_attn_bg, &[]);
-                pass.dispatch_workgroups(qkv_m.div_ceil(16), 1, 1);
+                pass.dispatch_workgroups(qkv_m.div_ceil(4), 1, 1);
 
                 // RoPE + QK-Norm + Value Residual + KV write
                 pass.set_pipeline(&self.pipes.rope_qknorm_vres_kv);
                 pass.set_bind_group(0, &lyr.rope_bg, &[]);
                 pass.dispatch_workgroups((cfg.n_head + cfg.n_kv_head) as u32, 1, 1);
 
-                // 64-token tiled GQA causal attention + AttnGate
+                // 16x16 coalesced head-major GQA causal attention + AttnGate
                 pass.set_pipeline(&self.pipes.gqa_attn_gate);
                 pass.set_bind_group(0, &lyr.attn_bg, &[]);
                 pass.dispatch_workgroups(cfg.n_head as u32, 1, 1);
@@ -592,7 +596,7 @@ impl WgpuBackend {
                 // Fused c_proj + x += alpha_attn * out
                 pass.set_pipeline(&self.pipes.q4_matvec_fused);
                 pass.set_bind_group(0, &lyr.c_proj_add_bg, &[]);
-                pass.dispatch_workgroups(d.div_ceil(16), 1, 1);
+                pass.dispatch_workgroups(d.div_ceil(4), 1, 1);
 
                 // ln_2
                 pass.set_pipeline(&self.pipes.rmsnorm);
@@ -602,12 +606,12 @@ impl WgpuBackend {
                 // Fused c_fc + ReLU^2
                 pass.set_pipeline(&self.pipes.q4_matvec_fused);
                 pass.set_bind_group(0, &lyr.c_fc_relu2_bg, &[]);
-                pass.dispatch_workgroups(mlp_m.div_ceil(16), 1, 1);
+                pass.dispatch_workgroups(mlp_m.div_ceil(4), 1, 1);
 
                 // Fused mlp.c_proj + x += alpha_mlp * out
                 pass.set_pipeline(&self.pipes.q4_matvec_fused);
                 pass.set_bind_group(0, &lyr.mlp_proj_add_bg, &[]);
-                pass.dispatch_workgroups(d.div_ceil(16), 1, 1);
+                pass.dispatch_workgroups(d.div_ceil(4), 1, 1);
             }
 
             if run_lm_head {
@@ -617,7 +621,7 @@ impl WgpuBackend {
 
                 pass.set_pipeline(&self.pipes.q8_matvec);
                 pass.set_bind_group(0, &self.lm_head_bg, &[]);
-                pass.dispatch_workgroups((cfg.vocab_size as u32).div_ceil(16), 1, 1);
+                pass.dispatch_workgroups((cfg.vocab_size as u32).div_ceil(4), 1, 1);
 
                 if run_argmax {
                     pass.set_pipeline(&self.pipes.argmax_f32);

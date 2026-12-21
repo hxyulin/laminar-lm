@@ -271,29 +271,49 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
     renderAssistantText(bubble, engine.decode_tokens(new Uint32Array(genIds)), existingToolHtml);
     el.telCtx.textContent = `${engine.pos()} / ${MAX_SEQ}`;
 
+    const isAsyncGpu = engine.backend_name().startsWith('WebGPU');
     const tDec0 = performance.now();
-    lastYield = tDec0;
+    let lastPaint = tDec0;
+    let totalGpuMs = 0;
+    let totalUiMs = 0;
 
     for (let step = 1; step < maxNew; step++) {
       if (stopRequested) break;
       seed += 1n;
+      const tStep0 = performance.now();
       const nextTok = await engine.step_sample(curTok, temp, 40, 0.9, seed);
+      const tStep1 = performance.now();
+      totalGpuMs += tStep1 - tStep0;
+
       if (stopSet.has(nextTok)) break;
       genIds.push(nextTok);
       curTok = nextTok;
 
-      const now = performance.now();
-      const elapsed = (now - tDec0) / 1000;
-      el.telDecode.textContent = `${((genIds.length - 1) / Math.max(elapsed, 1e-4)).toFixed(1)} tok/s`;
-      el.telCtx.textContent = `${engine.pos()} / ${MAX_SEQ}`;
-
-      if (now - lastYield > 16) {
+      // Throttle DOM writes (~20fps). For WebGPU, step_sample's mapAsync Promise already
+      // yields to the browser event loop, so NEVER await rAF (which stalls the GPU 16-33ms/tok!).
+      if (tStep1 - lastPaint > 50) {
+        const tUi0 = performance.now();
+        const elapsed = (tStep1 - tDec0) / 1000;
+        el.telDecode.textContent = `${((genIds.length - 1) / Math.max(elapsed, 1e-4)).toFixed(1)} tok/s`;
+        el.telCtx.textContent = `${engine.pos()} / ${MAX_SEQ}`;
         const text = engine.decode_tokens(new Uint32Array(genIds));
         renderAssistantText(bubble, text, existingToolHtml);
-        await new Promise((r) => requestAnimationFrame(r));
-        lastYield = performance.now();
+        if (!isAsyncGpu) {
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        const tUi1 = performance.now();
+        totalUiMs += tUi1 - tUi0;
+        lastPaint = tUi1;
       }
     }
+    const decToks = Math.max(genIds.length - 1, 1);
+    const totalDecMs = performance.now() - tDec0;
+    el.telDecode.textContent = `${(decToks / Math.max(totalDecMs / 1000, 1e-4)).toFixed(1)} tok/s`;
+    el.telDecode.title = `avg step_sample (GPU+mapAsync): ${(totalGpuMs / decToks).toFixed(1)} ms | UI: ${(totalUiMs / decToks).toFixed(1)} ms`;
+    el.telCtx.textContent = `${engine.pos()} / ${MAX_SEQ}`;
+    console.log(
+      `[laminar-lm] prefill=${prefillTps} tok/s (${promptIds.length} tok) | decode=${(decToks / Math.max(totalDecMs / 1000, 1e-4)).toFixed(1)} tok/s (${decToks} tok, avg step=${(totalGpuMs / decToks).toFixed(1)}ms, ui=${(totalUiMs / decToks).toFixed(1)}ms, pos=${engine.pos()})`,
+    );
     renderAssistantText(bubble, engine.decode_tokens(new Uint32Array(genIds)), existingToolHtml);
   }
 
