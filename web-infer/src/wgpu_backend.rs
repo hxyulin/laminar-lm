@@ -63,6 +63,7 @@ pub struct WgpuBackend {
     wte_q_off: u32,
     wte_s_off: u32,
     pos: usize,
+    firefox_kick: bool,
 }
 
 fn compile_pipe(
@@ -572,6 +573,7 @@ impl WgpuBackend {
             wte_q_off,
             wte_s_off,
             pos: 0,
+            firefox_kick: false,
         })
     }
 
@@ -585,6 +587,13 @@ impl WgpuBackend {
 
     pub fn rewind_pos(&mut self, n: usize) {
         self.pos = self.pos.saturating_sub(n);
+    }
+
+    /// Truncates the KV cache cursor to `new_pos` (<= current `pos`) for prefix KV cache reuse.
+    pub fn truncate_pos(&mut self, new_pos: usize) {
+        if new_pos < self.pos {
+            self.pos = new_pos;
+        }
     }
 
     fn fill_step_uniforms(&mut self, step_idx: usize, pos: u32, tok_slot: u32, argmax_out_slot: u32) {
@@ -800,6 +809,42 @@ impl WgpuBackend {
         Ok(logits)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    async fn await_map_with_optional_kick(
+        &self,
+        mut rx: futures_channel::oneshot::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    ) -> Result<(), String> {
+        if !self.firefox_kick {
+            return rx
+                .await
+                .map_err(|_| "wgpu readback channel dropped".to_owned())?
+                .map_err(|e| format!("wgpu map_async error: {e:?}"));
+        }
+        // Firefox Bug 1870699 workaround: empty `queue.submit([])` triggers `WebGPUParent::RecvQueueSubmit`
+        // to poll `wgpu-core` immediately instead of waiting for the hardcoded 100ms `POLL_TIME_MS` timer!
+        let mut delay_ms = 1i32;
+        loop {
+            match rx.try_recv() {
+                Ok(Some(res)) => return res.map_err(|e| format!("wgpu map_async error: {e:?}")),
+                Ok(None) => {
+                    self.queue.submit(std::iter::empty());
+                    let promise = js_sys::Promise::new(&mut |resolve, _| {
+                        if let Some(win) = web_sys::window() {
+                            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                                &resolve, delay_ms,
+                            );
+                        } else {
+                            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+                        }
+                    });
+                    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                    delay_ms = (delay_ms * 2).min(4);
+                }
+                Err(_) => return Err("wgpu readback channel dropped".to_owned()),
+            }
+        }
+    }
+
     async fn readback_u32s(&self, count: usize) -> Result<Vec<u32>, String> {
         let byte_len = (count * 4) as u64;
         let slice = self.tok_staging.slice(0..byte_len);
@@ -808,10 +853,14 @@ impl WgpuBackend {
             let _ = tx.send(res);
         });
         #[cfg(not(target_arch = "wasm32"))]
-        self.device.poll(wgpu::Maintain::Wait);
-        rx.await
-            .map_err(|_| "wgpu readback channel dropped".to_owned())?
-            .map_err(|e| format!("wgpu map_async error: {e:?}"))?;
+        {
+            self.device.poll(wgpu::Maintain::Wait);
+            rx.await
+                .map_err(|_| "wgpu readback channel dropped".to_owned())?
+                .map_err(|e| format!("wgpu map_async error: {e:?}"))?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.await_map_with_optional_kick(rx).await?;
         let mapped = slice.get_mapped_range();
         let vals: Vec<u32> = bytemuck::cast_slice(&mapped).to_vec();
         drop(mapped);
@@ -879,6 +928,7 @@ impl WgpuBackend {
         let reps = 3usize;
 
         // 1. Empty copy + 4B mapAsync (detects Firefox's 100ms POLL_TIME_MS vs Chrome's ~1ms!)
+        self.firefox_kick = false;
         let mut empty_ms = 0.0;
         for r in 0..=reps {
             let t0 = now_ms();
@@ -891,6 +941,33 @@ impl WgpuBackend {
             }
         }
         empty_ms /= reps as f64;
+
+        // 1b. If slow timer detected (e.g. Firefox 100ms poll), test empty `queue.submit([])` kick!
+        let mut eff_sync_ms = empty_ms;
+        let mut kick_note = String::new();
+        #[cfg(target_arch = "wasm32")]
+        if empty_ms > 20.0 {
+            self.firefox_kick = true;
+            let mut kick_ms = 0.0;
+            for r in 0..=reps {
+                let t0 = now_ms();
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                enc.copy_buffer_to_buffer(&self.tok_buf, 0, &self.tok_staging, 0, 4);
+                self.queue.submit(Some(enc.finish()));
+                let _ = self.readback_u32s(1).await?;
+                if r > 0 {
+                    kick_ms += now_ms() - t0;
+                }
+            }
+            kick_ms /= reps as f64;
+            if kick_ms < empty_ms * 0.5 {
+                eff_sync_ms = kick_ms;
+                kick_note = format!(" | kick={kick_ms:.1}ms(ON)");
+            } else {
+                self.firefox_kick = false;
+                kick_note = format!(" | kick={kick_ms:.1}ms(OFF)");
+            }
+        }
 
         // 2. Single greedy step
         let mut step1_ms = 0.0;
@@ -915,8 +992,8 @@ impl WgpuBackend {
 
         self.pos = saved_pos;
         let msg = format!(
-            "empty_sync={empty_ms:.1}ms | step1={step1_ms:.1}ms | chain16={chain16_total:.1}ms ({chain16_tps:.1} tok/s)"
+            "empty_sync={empty_ms:.1}ms{kick_note} | step1={step1_ms:.1}ms | chain16={chain16_total:.1}ms ({chain16_tps:.1} tok/s)"
         );
-        Ok((empty_ms, msg))
+        Ok((eff_sync_ms, msg))
     }
 }

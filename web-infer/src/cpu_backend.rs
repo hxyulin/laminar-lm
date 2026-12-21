@@ -259,6 +259,12 @@ impl CpuBackend {
         self.pos
     }
 
+    pub fn truncate_pos(&mut self, new_pos: usize) {
+        if new_pos < self.pos {
+            self.pos = new_pos;
+        }
+    }
+
     pub fn forward(&mut self, tok_id: u32, compute_logits: bool) -> Result<&[f32], String> {
         let cfg = &self.manifest.config;
         if self.pos >= self.max_seq {

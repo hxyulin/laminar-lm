@@ -1,4 +1,4 @@
-import initWasm, { LaminarWebEngine } from './pkg/laminar_web_infer.js?v=5';
+import initWasm, { LaminarWebEngine } from './pkg/laminar_web_infer.js?v=6';
 import {
   TOOL_DEFINITIONS,
   buildSystemPrompt,
@@ -45,6 +45,7 @@ let engine = null;
 let isGenerating = false;
 let stopRequested = false;
 let history = [];
+let cachedKvTokens = [];
 let pendingPrompt = null;
 let decodeChunkSize = 4;
 const enabledTools = new Set(TOOL_DEFINITIONS.map((t) => t.name));
@@ -128,7 +129,7 @@ async function loadModel() {
   el.progressBar.style.width = '2%';
 
   try {
-    await initWasm({ module_or_path: './pkg/laminar_web_infer_bg.wasm?v=5' });
+    await initWasm({ module_or_path: './pkg/laminar_web_infer_bg.wasm?v=6' });
 
     setStatus('loading', 'Fetching manifest & tokenizer...');
     const manifestBytes = await fetchCachedBytes(`${WEIGHTS_BASE}/manifest.json`);
@@ -168,6 +169,7 @@ async function loadModel() {
     );
 
     const bname = engine.backend_name();
+    cachedKvTokens = [];
     el.telBackend.textContent = bname;
     el.progressBar.style.width = '100%';
     el.progressDetail.textContent = `Ready · ${bname}`;
@@ -259,17 +261,29 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
   const maxNew = parseInt(el.maxTokSlider.value, 10) || 192;
   const temp = parseFloat(el.tempSlider.value) || 0.0;
 
-  engine.reset();
   const promptIds = engine.encode_chat_prompt(JSON.stringify(messagesForModel), MAX_SEQ - maxNew - 8);
   const stopSet = new Set(Array.from(engine.stop_token_ids()));
 
-  // Prefill all prompt tokens except the last in 16-token batched CommandEncoders
+  // Siphon-style longest-common-prefix KV cache reuse across chat turns and tool rounds!
+  let lcp = 0;
+  const maxLcp = Math.min(cachedKvTokens.length, Math.max(promptIds.length - 1, 0), engine.pos());
+  while (lcp < maxLcp && cachedKvTokens[lcp] === promptIds[lcp]) {
+    lcp += 1;
+  }
+  engine.truncate_pos(lcp);
+
+  // Prefill ONLY the uncached delta prompt tokens (in 16-token batched CommandEncoders)
   const tPrefill0 = performance.now();
   let lastYield = tPrefill0;
-  const prefillCount = Math.max(promptIds.length - 1, 0);
-  for (let i = 0; i < prefillCount; i += 16) {
-    if (stopRequested) return '';
-    const end = Math.min(i + 16, prefillCount);
+  const prefillEnd = Math.max(promptIds.length - 1, 0);
+  const newPrefillCount = Math.max(prefillEnd - lcp, 0);
+  for (let i = lcp; i < prefillEnd; i += 16) {
+    if (stopRequested) {
+      cachedKvTokens = [];
+      engine.reset();
+      return '';
+    }
+    const end = Math.min(i + 16, prefillEnd);
     await engine.prefill_tokens(promptIds.subarray(i, end));
     if (performance.now() - lastYield > 40) {
       el.telCtx.textContent = `${end} / ${MAX_SEQ}`;
@@ -278,7 +292,7 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
     }
   }
 
-  // Decode loop: greedy WebGPU chains `decodeChunkSize` tokens per mapAsync (16 on Firefox, 4 on Chrome!)
+  // Decode loop: greedy WebGPU chains `decodeChunkSize` tokens per mapAsync (with Firefox queue-kick!)
   const genIds = [];
   let curTok = promptIds[promptIds.length - 1];
   let seed = BigInt(Date.now());
@@ -289,8 +303,9 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
   seed += 1n;
   const firstTok = await engine.step_sample(curTok, temp, 40, 0.9, seed);
   const tPrefill1 = performance.now();
-  const prefillTps = (promptIds.length / Math.max((tPrefill1 - tPrefill0) / 1000, 1e-4)).toFixed(1);
-  el.telPrefill.textContent = `${prefillTps} tok/s`;
+  const actualPrefillToks = newPrefillCount + 1;
+  const prefillTps = (actualPrefillToks / Math.max((tPrefill1 - tPrefill0) / 1000, 1e-4)).toFixed(1);
+  el.telPrefill.textContent = lcp > 0 ? `${prefillTps} tok/s (${lcp} cached)` : `${prefillTps} tok/s`;
 
   if (!stopSet.has(firstTok) && !stopRequested) {
     genIds.push(firstTok);
@@ -353,11 +368,13 @@ async function generateOneTurn(messagesForModel, bubble, existingToolHtml = '') 
     el.telDecode.title = `avg GPU+sync: ${(totalGpuMs / decToks).toFixed(1)} ms/tok | UI: ${(totalUiMs / decToks).toFixed(1)} ms/tok | chain=${useChain ? decodeChunkSize : 1}`;
     el.telCtx.textContent = `${engine.pos()} / ${MAX_SEQ}`;
     console.log(
-      `[laminar-lm] prefill=${prefillTps} tok/s (${promptIds.length} tok) | decode=${decTps} tok/s (${decToks} tok, avg=${(totalGpuMs / decToks).toFixed(1)}ms/tok, ui=${(totalUiMs / decToks).toFixed(1)}ms/tok, chain=${useChain ? decodeChunkSize : 1}, pos=${engine.pos()})`,
+      `[laminar-lm] prefill=${prefillTps} tok/s (${actualPrefillToks} new, ${lcp} cached / ${promptIds.length} tok) | decode=${decTps} tok/s (${decToks} tok, avg=${(totalGpuMs / decToks).toFixed(1)}ms/tok, ui=${(totalUiMs / decToks).toFixed(1)}ms/tok, chain=${useChain ? decodeChunkSize : 1}, pos=${engine.pos()})`,
     );
     renderAssistantText(bubble, engine.decode_tokens(new Uint32Array(genIds)), existingToolHtml);
   }
 
+  // Record exact token sequence currently resident in GPU KV cache (up to `engine.pos()`)
+  cachedKvTokens = Array.from(promptIds).concat(genIds).slice(0, engine.pos());
   return engine.decode_tokens(new Uint32Array(genIds)).trim();
 }
 
@@ -444,6 +461,7 @@ el.stopBtn.addEventListener('click', () => {
 el.resetChatBtn.addEventListener('click', () => {
   if (isGenerating) return;
   history = [];
+  cachedKvTokens = [];
   if (engine) engine.reset();
   el.messages.innerHTML = '';
   if (el.welcome) {

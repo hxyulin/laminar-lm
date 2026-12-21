@@ -342,6 +342,12 @@ impl WebGl2Backend {
         self.pos
     }
 
+    pub fn truncate_pos(&mut self, new_pos: usize) {
+        if new_pos < self.pos {
+            self.pos = new_pos;
+        }
+    }
+
     fn run_q4_matvec(&self, tex: &Q4Tex, x: &[f32], y: &mut [f32]) -> Result<(), String> {
         let gl = &self.gl;
         gl.use_program(Some(&self.prog_q4));

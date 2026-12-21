@@ -217,6 +217,15 @@ mod wasm_api {
         }
 
         #[wasm_bindgen]
+        pub fn truncate_pos(&mut self, new_pos: usize) {
+            match &mut self.backend {
+                ActiveBackend::Wgpu(b) => b.truncate_pos(new_pos),
+                ActiveBackend::WebGl2(b) => b.truncate_pos(new_pos),
+                ActiveBackend::Cpu(b) => b.truncate_pos(new_pos),
+            }
+        }
+
+        #[wasm_bindgen]
         pub async fn prefill_tokens(&mut self, tok_ids: &[u32]) -> Result<(), JsValue> {
             match &mut self.backend {
                 ActiveBackend::Wgpu(b) => {
