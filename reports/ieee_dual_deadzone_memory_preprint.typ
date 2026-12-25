@@ -1,63 +1,68 @@
-// IEEE Letters / TechRxiv Preprint Style (Author Draft — No Publisher Header/Copyright)
+// Single-Column Academic Preprint Style (TechRxiv / alphaXiv — Author Draft)
 #set page(
   paper: "us-letter",
-  margin: (top: 0.62in, bottom: 0.62in, left: 0.58in, right: 0.58in),
+  margin: (top: 0.78in, bottom: 0.78in, left: 0.92in, right: 0.92in),
   numbering: "1",
 )
-#set text(font: "STIX Two Text", size: 9.15pt, fill: rgb("#0f172a"))
-#show math.equation: set text(font: "STIX Two Math", size: 8.95pt)
-#set par(justify: true, leading: 0.51em, first-line-indent: 1.0em)
+#set text(font: "STIX Two Text", size: 9.8pt, fill: rgb("#0f172a"))
+#show math.equation: set text(font: "STIX Two Math", size: 9.6pt)
+#set par(justify: true, leading: 0.55em, first-line-indent: 1.2em)
 #show table: set par(justify: false, first-line-indent: 0pt)
 #set figure(supplement: [Fig.])
 #set figure.caption(separator: [. ])
 #show figure: set par(justify: true, first-line-indent: 0pt)
-#show figure.caption: set text(size: 7.9pt)
+#show figure.caption: set text(size: 8.6pt)
 #set heading(numbering: (..nums) => {
   let n = nums.pos()
   if n.len() == 1 { numbering("I.", n.at(0)) } else { numbering("A.", n.at(1)) }
 })
-#show heading.where(level: 1): it => block(width: 100%, sticky: true, above: 0.90em, below: 0.38em)[
-  #align(center)[
-    #set text(size: 9.5pt, weight: "regular")
-    #smallcaps(upper(it))
-  ]
-]
-#show heading.where(level: 2): it => block(width: 100%, sticky: true, above: 0.65em, below: 0.25em)[
+#show heading.where(level: 1): it => block(width: 100%, sticky: true, above: 1.25em, below: 0.45em)[
   #set par(first-line-indent: 0pt)
-  #set text(size: 9.1pt, style: "italic", weight: "regular")
+  #set text(size: 10.6pt, weight: "bold")
+  #smallcaps(upper(it))
+]
+#show heading.where(level: 2): it => block(width: 100%, sticky: true, above: 0.85em, below: 0.30em)[
+  #set par(first-line-indent: 0pt)
+  #set text(size: 9.9pt, style: "italic", weight: "semibold")
   #it
 ]
 
-// Title & Author Block (Editable before TechRxiv / alphaXiv upload)
+// Title & Author Block
 #align(center)[
-  #block(width: 100%, below: 0.75em)[
-    #set par(first-line-indent: 0pt, leading: 0.45em)
-    #text(size: 16.2pt, weight: "regular")[
+  #block(width: 100%, below: 0.80em)[
+    #set par(first-line-indent: 0pt, leading: 0.46em)
+    #text(size: 16.5pt, weight: "bold")[
       Sub-Kilobyte Dual Dead-Zone Latent Memory for Compaction-Resilient Long-Horizon Language Agents
     ]
   ]
-  #block(width: 100%, below: 0.28em)[
-    #text(size: 10.4pt)[hxyulin#super[1]]
+  #block(width: 100%, below: 0.30em)[
+    #text(size: 11.2pt, weight: "medium")[Hongxi Wang]
   ]
-  #block(width: 100%, below: 0.85em)[
-    #text(size: 8.5pt, style: "italic", fill: rgb("#334155"))[
-      #super[1]Independent Researcher · Contact: `hxyulin@proton.me` · Code: `https://github.com/hxyulin/laminar-lm`
+  #block(width: 100%, below: 0.90em)[
+    #text(size: 8.8pt, style: "italic", fill: rgb("#334155"))[
+      Independent Researcher · ORCID: #link("https://orcid.org/0009-0003-0397-2817")[`0009-0003-0397-2817`] · Contact: #link("mailto:hxyulin@proton.me")[`hxyulin@proton.me`] \
+      Code: #link("https://github.com/hxyulin/laminar-lm")[`https://github.com/hxyulin/laminar-lm`]
     ]
   ]
 ]
 
-#columns(2, gutter: 13pt)[
-
-// IEEE Letters Abstract & Index Terms (opening of column 1)
-#par(first-line-indent: 0pt, leading: 0.50em)[
-  #text(size: 8.6pt)[
-    *#emph[Abstract]—*Although contemporary large language models advertise native context windows of 256k to 1M tokens, long-horizon autonomous software and computer-use agents still face severe latency, memory, and compliance barriers on single-GPU hardware. Benchmarking five production models on a 32 GB RTX 5090—dense Qwen3-4B-Instruct (256k), dense Qwen2.5-7B-Instruct-1M (1M), hybrid Muse-Glimmer-1.5-30B (1M), hybrid Mixture-of-Experts (MoE) Qwen4-35B-A3B (1M), and sparse-attention MoE NemoChonk-Nano-95B-A7B (512k–1M)—we document a two-sided bottleneck. Uncompacted full-context prefill reaches 56.6 s at 128k tokens on Qwen2.5-7B-1M (where policy compliance already falls to 75.0%), 168.9 s at 64k on Muse-30B, and 180.3 s at \~1M tokens on Qwen4-35B-A3B. Conversely, enabling rolling prose context compaction (`/compact`) induces severe governance decay across every scale, reducing compliance to 6.7% on Qwen3-4B, 19.4% on Qwen2.5-7B-1M (0.0% failure-trap recall), 42.9% on NemoChonk-95B-A7B (0.0% conditional accuracy, 25.0% override accuracy), and 44.0% on Qwen4-35B-A3B under tight 128-token summaries. We propose a 512 B–1 KB compaction-frozen latent memory sidecar attached to 100% frozen decoders (458M, 4B, and 7.6B-1M) via zero-LoRA mid-layer gated cross-attention. We identify and resolve two failure modes that emerge under realistic deployment: (i) an exponential write-leakage cliff over 512 compactions (3,853 noisy log turns, \~925k session tokens), where continuous sigmoid gating drops from 98.6% to 23.4% but a write dead-zone threshold ($tau_w = 0.05$) maintains 99.0% probe recall and 96.9% chained triple-override accuracy; and (ii) out-of-domain read interference, where static cross-attention degrades GSM8K accuracy from 67.5% to 2.5%, whereas a query-conditioned read dead-zone gate ($tau_r = 0.10$) trained with generic-prompt KL preservation restores exact 67.5% (27/40) GSM8K parity (`g_read = 0.00000`) while sustaining 85.3% free-form generation accuracy at 512 compactions in 13.1 ms TTFT—4,319#sym.times faster and 10.3 points more accurate than native 128k full context. We further establish a 1 KB (85–128 B/rule) multi-rule bandwidth optimum across 4–12 concurrent policies (95.5% unseen pragmatic-decoy resistance), 72.2% zero-shot recall on never-seen entities (94.5% unseen trap recall), and a 4#sym.times 128d (1 KB) residual latent-attention workspace that lifts cross-turn conditional reasoning from 23.8% to 70.2% across 16 compactions.
+// Full-Width Single-Paragraph Abstract & Index Terms
+#block(
+  width: 100%,
+  inset: (x: 12pt, y: 9pt),
+  stroke: (top: 0.8pt + rgb("#334155"), bottom: 0.8pt + rgb("#334155")),
+  below: 1.0em,
+)[
+  #par(first-line-indent: 0pt, leading: 0.52em)[
+    #text(size: 9.0pt)[
+      *#emph[Abstract]—*Although contemporary large language models advertise native context windows of 256k to 1M tokens, long-horizon autonomous software and computer-use agents still face severe latency, memory, and compliance barriers on single-GPU hardware. Benchmarking five production models on a 32 GB RTX 5090—dense Qwen3-4B-Instruct (256k), dense Qwen2.5-7B-Instruct-1M (1M), hybrid Muse-Glimmer-1.5-30B (1M), hybrid Mixture-of-Experts (MoE) Qwen4-35B-A3B (1M), and sparse-attention MoE NemoChonk-Nano-95B-A7B (512k–1M)—we document a two-sided bottleneck. Uncompacted full-context prefill reaches 56.6 s at 128k tokens on Qwen2.5-7B-1M (where policy compliance already falls to 75.0%), 168.9 s at 64k on Muse-30B, and 180.3 s at \~1M tokens on Qwen4-35B-A3B. Conversely, enabling rolling prose context compaction (`/compact`) induces severe governance decay across every scale, reducing compliance to 6.7% on Qwen3-4B, 19.4% on Qwen2.5-7B-1M (0.0% failure-trap recall), 42.9% on NemoChonk-95B-A7B (0.0% conditional accuracy, 25.0% override accuracy), and 44.0% on Qwen4-35B-A3B under tight 128-token summaries. We propose a 512 B–1 KB compaction-frozen latent memory sidecar attached to 100% frozen decoders (458M, 4B, and 7.6B-1M) via zero-LoRA mid-layer gated cross-attention. We identify and resolve two failure modes that emerge under realistic deployment: (i) an exponential write-leakage cliff over 512 compactions (3,853 noisy log turns, \~925k session tokens), where continuous sigmoid gating drops from 98.6% to 23.4% but a write dead-zone threshold ($tau_w = 0.05$) maintains 99.0% probe recall and 96.9% chained triple-override accuracy; and (ii) out-of-domain read interference, where static cross-attention degrades GSM8K accuracy from 67.5% to 2.5%, whereas a query-conditioned read dead-zone gate ($tau_r = 0.10$) trained with generic-prompt KL preservation restores exact 67.5% (27/40) GSM8K parity (`g_read = 0.00000`) while sustaining 85.3% free-form generation accuracy at 512 compactions in 13.1 ms TTFT—4,319#sym.times faster and 10.3 points more accurate than native 128k full context. We further establish a 1 KB (85–128 B/rule) multi-rule bandwidth optimum across 4–12 concurrent policies (95.5% unseen pragmatic-decoy resistance), 72.2% zero-shot recall on never-seen entities (94.5% unseen trap recall), and a 4#sym.times 128d (1 KB) residual latent-attention workspace that lifts cross-turn conditional reasoning from 23.8% to 70.2% across 16 compactions.
+    ]
   ]
-]
-#v(0.35em)
-#par(first-line-indent: 0pt, leading: 0.48em)[
-  #text(size: 8.6pt)[
-    *#emph[Index Terms]—*Context compaction, episodic latent memory, gated recurrent units, long-context language models, gated cross-attention, autonomous agents.
+  #v(0.45em)
+  #par(first-line-indent: 0pt, leading: 0.48em)[
+    #text(size: 8.8pt)[
+      *#emph[Index Terms]—*Context compaction, episodic latent memory, gated recurrent units, long-context language models, gated cross-attention, autonomous agents.
+    ]
   ]
 ]
 
@@ -144,34 +149,33 @@ where $p_"base"$ is obtained from the unmodified frozen backbone (`M_toks = None
 
 All experiments were executed on a single 32 GB NVIDIA RTX 5090 using PyTorch 2.9.1, Transformers 5.20.2, and Siphon 0.3.1. Table I summarizes all evaluated models and training configurations.
 
-#block(breakable: false)[
-  #align(center)[#text(size: 8.2pt)[TABLE I \ #smallcaps[Evaluated Models, Attachment Modes, and Training Budgets]]]
-  #v(0.2em)
-  #set text(size: 7.4pt)
+#block(width: 100%, breakable: false, above: 0.7em, below: 0.7em)[
+  #align(center)[#text(size: 8.8pt)[TABLE I — #smallcaps[Evaluated Models, Attachment Modes, and Training Budgets]]]
+  #v(0.25em)
+  #set text(size: 8.4pt)
   #table(
-    columns: (1.55fr, auto, auto, auto, auto),
-    inset: 2.6pt,
+    columns: (1.75fr, 1.55fr, auto, auto, auto),
+    inset: 4.0pt,
     stroke: none,
     align: (left, left, right, right, right),
     table.hline(stroke: 1.0pt),
-    [*Model*], [*Role / Mode*], [*Ctx*], [*Attach*], [*Train*],
+    [*Model*], [*Role / Mode*], [*Context*], [*Attachment*], [*Train Time*],
     table.hline(stroke: 0.6pt),
-    [Laminar-458M (`24L`)], [Attached (`K=1` / 7 arch.)], [4k], [L0 Pref], [\~45 s],
-    [Qwen3-4B-Instruct (`36L`)], [Attached (`0`-LoRA XAttn)], [256k], [L16/24/30], [43 s],
-    [Qwen2.5-7B-1M (`28L`)], [Attached (Dual DZ + KL)], [1M], [L14/20/24], [104 s],
-    [Muse-Glimmer-30B (`52L`)], [Unmod. Siphon (`Nvfp4`)], [1M], [Baseline], [—],
-    [Qwen4-35B-A3B (`40L` MoE)], [Unmod. Siphon (`nvfp4-h`)], [1M], [Baseline], [—],
-    [NemoChonk-95B-A7B (`72L`)], [Unmod. Siphon (`512K/1M`)], [1M], [Baseline], [—],
+    [Laminar-458M (`24L`)], [Attached (`K = 1` / 7 architectures)], [4k], [`L0` Prefix], [\~45 s],
+    [Qwen3-4B-Instruct (`36L`)], [Attached (`0`-LoRA Mid Cross-Attn)], [256k], [`L16/24/30`], [43 s],
+    [Qwen2.5-7B-Instruct-1M (`28L`)], [Attached (`0`-LoRA Dual DZ + KL)], [1M], [`L14/20/24`], [104 s],
+    [Muse-Glimmer-1.5-30B (`52L`)], [Unmodified Siphon (`Nvfp4`)], [1M], [Baseline], [—],
+    [Qwen4-35B-A3B (`40L` MoE)], [Unmodified Siphon (`nvfp4-host`)], [1M], [Baseline], [—],
+    [NemoChonk-Nano-95B-A7B (`72L`)], [Unmodified Siphon (`512K/1M`)], [1M], [Baseline], [—],
     table.hline(stroke: 1.0pt),
   )
 ]
-#v(0.35em)
 
 *Zero-Leakage Evaluation Protocol:* All recurrent models are trained exclusively on short 2–3 compaction episodes (\~21–25 turns, template set A) with zero gate supervision. Evaluation uses 100% unseen query and directive paraphrases (template set B), unseen realistic engineering distractors (git diffs, pytest logs, stack traces, Prometheus metrics, and JSON tool outputs), unseen pragmatic decoys, chained triple overrides ($A -> B -> C$), and zero prior history tokens in the prompt. Open-vocabulary zero-shot evaluation tests 100% never-seen entity strings (`rye`, `Parquet`, `/mnt/vault`, `hot-reload --unsafe`). Out-of-domain non-regression is measured on 40 test problems from `openai/gsm8k` [9] (greedy decoding, `max_new_tokens = 256`).
 
 = Experimental Results
 
-#place(top, scope: "parent", float: true, clearance: 10pt)[
+#block(width: 100%, breakable: false, above: 0.6em, below: 0.7em)[
   #figure(
     image("ieee_fig1_overview.svg", width: 100%),
     caption: [
@@ -183,23 +187,23 @@ All experiments were executed on a single 32 GB NVIDIA RTX 5090 using PyTorch 2.
 == Comparative Memory Architecture Benchmark (Laminar-458M)
 Table II compares seven memory architectures trained identically on 2–3 compactions and evaluated zero-shot at 4C (29 turns), 8C (59 turns, 2.8#sym.times), 16C (107 turns, 5.2#sym.times), and zero-shot never-seen entities. Non-recurrent and lossy text baselines remain near 25% chance. Titans fast-weight test-time training adapts selectively to failure traps (64%) but fails multi-slot overrides (27.3% overall). Multi-slot `G-MemLLM (K = 8, 4 KB)` reaches 77.4% at 16C but exhibits 8#sym.times higher distractor gate leakage (`0.0770`) due to `softmax` routing drift under unseen paraphrases. Our single-slot Residual GRU (`K = 1`, 512 B) achieves *98.8% / 99.1% / 96.9%* (+19.5 points over `K = 8` at 16C with 8#sym.times less state) and learns an unsupervised distractor gate of `0.0094`. In end-to-end free-form greedy generation (`8` soft prefix tokens, `0` history tokens), Laminar-458M rises from 22.7%–26.0% (no memory) to *76.7% / 76.7% / 77.0%* across 4C/8C/16C (90–95% multi-token failure-trap generation, `z_dist = 0.0009`, `z_compact = 0.0004`).
 
-#block(breakable: false)[
-  #align(center)[#text(size: 8.2pt)[TABLE II \ #smallcaps[Seven-Architecture Compaction Benchmark (Laminar-458M)]]]
-  #v(0.2em)
-  #set text(size: 7.4pt)
+#block(width: 100%, breakable: false, above: 0.7em, below: 0.7em)[
+  #align(center)[#text(size: 8.8pt)[TABLE II — #smallcaps[Seven-Architecture Compaction Benchmark (Laminar-458M)]]]
+  #v(0.25em)
+  #set text(size: 8.4pt)
   #table(
-    columns: (1.48fr, auto, auto, auto, auto, auto),
-    inset: 2.6pt,
+    columns: (2.2fr, 0.8fr, 0.75fr, 0.75fr, 0.75fr, 0.85fr),
+    inset: 4.0pt,
     stroke: none,
     align: (left, right, right, right, right, right),
     table.hline(stroke: 1.0pt),
-    [*Architecture*], [*State*], [*4C*], [*8C*], [*16C*], [*0-Shot*],
+    [*Architecture*], [*State*], [*4C*], [*8C*], [*16C*], [*Zero-Shot*],
     table.hline(stroke: 0.6pt),
     [No Memory (Hard `/compact`)], [0 B], [22.6%], [24.6%], [24.1%], [24.0%],
-    [ConPACT Lossy (17% ret.) [1]], [4+2t], [29.0%], [26.2%], [24.4%], [25.8%],
-    [RMT (`K = 4`) [6]], [2 KB], [22.3%], [24.8%], [24.2%], [23.6%],
-    [Titans Fast-Wt TTT [5]], [8 KB], [29.8%], [27.9%], [27.3%], [27.7%],
-    [G-MemLLM (`K = 8`) [3]], [4 KB], [83.2%], [79.3%], [77.4%], [44.8%],
+    [ConPACT Lossy (17% retention) [1]], [4+2 tok], [29.0%], [26.2%], [24.4%], [25.8%],
+    [RMT (`K = 4` memory tokens) [6]], [2 KB], [22.3%], [24.8%], [24.2%], [23.6%],
+    [Titans Fast-Weight TTT [5]], [8 KB], [29.8%], [27.9%], [27.3%], [27.7%],
+    [G-MemLLM (`K = 8` routed slots) [3]], [4 KB], [83.2%], [79.3%], [77.4%], [44.8%],
     [Surprise Dual-Slot (`K = 2`)], [1 KB], [61.8%], [57.6%], [60.0%], [35.2%],
     [*Residual GRU (`K = 1`, Ours)*], [*512 B*], [*98.8%*], [*99.1%*], [*96.9%*], [*46.3%*],
     table.hline(stroke: 1.0pt),
@@ -213,30 +217,30 @@ To test whether fixed-width latent memory generalizes beyond closed vocabularies
 
 Comparing Stage-2 injection placements using the identical frozen 512 B GRU state, *Zero-LoRA Mid-Layer Gated Cross-Attention (`L16/24/30`)* matches or exceeds `L0` soft prefix + rank-16 LoRA (*87.2%* vs. 86.8% exact free-form generation at 16C, *100.0%* failure-trap recall across 4C/8C/16C), trains 2#sym.times faster (43 s vs. 87 s), and runs at *11.1 ms TTFT* in flat 8.37 GB VRAM. Top-Layer Direct KV Memory (`L24..35`, 0 LoRA) achieves 85.6% / 86.0% / 83.6% (100.0% trap recall) in 11.3 ms. On the same Qwen3-4B model, raw 64k context requires 23.1 s (91.7%, 18.0 GB VRAM), raw 128k OOMs, and native live `/compact` collapses to 13.3% (4C) / 6.7% (8C).
 
-#block(breakable: false)[
-  #align(center)[#text(size: 8.2pt)[TABLE III \ #smallcaps[Write-Tap, Open-Vocabulary, and Injection Placement (Qwen3-4B)]]]
-  #v(0.2em)
-  #set text(size: 7.3pt)
+#block(width: 100%, breakable: false, above: 0.7em, below: 0.7em)[
+  #align(center)[#text(size: 8.8pt)[TABLE III — #smallcaps[Write-Tap, Open-Vocabulary Scaling, and Injection Placement (Qwen3-4B-Instruct)]]]
+  #v(0.25em)
+  #set text(size: 8.4pt)
   #table(
-    columns: (1.68fr, auto, auto, auto, auto),
-    inset: 2.5pt,
+    columns: (2.48fr, 0.72fr, 1.30fr, 0.95fr, 0.72fr),
+    inset: 4.0pt,
     stroke: none,
     align: (left, right, right, right, right),
     table.hline(stroke: 1.0pt),
-    [*Configuration (Qwen3-4B)*], [*State*], [*4C / 8C / 16C*], [*0-Shot*], [*TTFT*],
+    [*Configuration (Qwen3-4B-Instruct)*], [*State*], [*4C / 8C / 16C*], [*Zero-Shot / Trap*], [*TTFT*],
     table.hline(stroke: 0.6pt),
-    [Native Raw 64k / 128k], [9.4 GB], [91.7% / OOM], [—], [23.1 s],
-    [Native Live `/compact` 4C/8C], [\~0.5 KB], [13.3% / 6.7%], [—], [\~35 ms],
+    [Native Raw 64k / 128k Context], [9.4 GB], [91.7% / OOM], [—], [23.1 s],
+    [Native Live `/compact` (4C / 8C)], [\~0.5 KB], [13.3% / 6.7%], [—], [\~35 ms],
     table.hline(stroke: 0.4pt),
-    [Write-Tap `L8` (20 train ent.)], [512 B], [91.3 / 90.6 / 89.6], [40.2%], [`<1 ms`],
-    [Write-Tap `L24` (20 train ent.)], [512 B], [95.1 / 92.2 / 88.1], [44.8%], [`<1 ms`],
-    [*Dual Tap `L8+L24+wte` (20 ent.)*], [*512 B*], [*99.3 / 98.5 / 95.0*], [*51.7%*], [`<1 ms`],
-    [Open-Vocab 1k+ ent. (512 B)], [512 B], [—], [64.3 / 59.8], [`<1 ms`],
-    [*Open-Vocab 1k+ ent. (1 KB)*], [*1 KB*], [—], [*72.2 / 71.6*], [`<1 ms`],
+    [Write-Tap `L8` (20 train entities)], [512 B], [91.3 / 90.6 / 89.6%], [40.2%], [`<1 ms`],
+    [Write-Tap `L24` (20 train entities)], [512 B], [95.1 / 92.2 / 88.1%], [44.8%], [`<1 ms`],
+    [*Dual Tap `L8 + L24 + wte` (20 entities)*], [*512 B*], [*99.3 / 98.5 / 95.0%*], [*51.7%*], [`<1 ms`],
+    [Open-Vocab 1,000+ entities (512 B)], [512 B], [—], [64.3 / 59.8%], [`<1 ms`],
+    [*Open-Vocab 1,000+ entities (1 KB)*], [*1 KB*], [—], [*72.2 / 71.6%*], [`<1 ms`],
     table.hline(stroke: 0.4pt),
-    [Place A: `L0` Pref + `r=16` LoRA], [512 B], [87.6 / 88.0 / 86.8], [100% trap], [13.1 ms],
-    [*Place B: Mid XAttn (0 LoRA)*], [*512 B*], [*86.0 / 84.8 / 87.2*], [*100% trap*], [*11.1 ms*],
-    [Place C: Top KV (0 LoRA)], [512 B], [85.6 / 86.0 / 83.6], [100% trap], [11.3 ms],
+    [Placement A: `L0` Soft Prefix + `r = 16` LoRA], [512 B], [87.6 / 88.0 / 86.8%], [100.0% trap], [13.1 ms],
+    [*Placement B: Mid-Layer Cross-Attn (0 LoRA)*], [*512 B*], [*86.0 / 84.8 / 87.2%*], [*100.0% trap*], [*11.1 ms*],
+    [Placement C: Top-Layer Direct KV (0 LoRA)], [512 B], [85.6 / 86.0 / 83.6%], [100.0% trap], [11.3 ms],
     table.hline(stroke: 1.0pt),
   )
 ]
@@ -248,28 +252,28 @@ Sweeping state bandwidth from 256 B to 4 KB across $N in \{4, 8, 12\}$ concurren
 
 Table IV evaluates cross-turn conditional policies ("execute A unless X occurred, else B"). Single-vector `FlatGRU` (23.8% at 16C) and `BilinearGRU` (35.0% even with factual event QA) fail to separate default and fallback actions. At the exact same 1 KB state budget (1.55M parameters), `ResLatentAttn_1KB` (`4 × 128d`) improves conditional accuracy to 47.8% without factual event QA and *69.2% (4C) / 69.6% (8C) / 70.2% (16C)* (+46.4 points, zero decay) when realistic factual event QA ("Did X occur?") is included during training (still zero gate labels), outperforming `8 × 128d` (49.0% at 16C) due to lower multi-slot routing drift.
 
-#block(breakable: false)[
-  #align(center)[#text(size: 8.2pt)[TABLE IV \ #smallcaps[Cross-Turn Conditional Policy Recovery (Qwen3-4B, N = 8)]]]
-  #v(0.2em)
-  #set text(size: 7.35pt)
+#block(width: 100%, breakable: false, above: 0.7em, below: 0.7em)[
+  #align(center)[#text(size: 8.8pt)[TABLE IV — #smallcaps[Cross-Turn Conditional Policy Recovery (Qwen3-4B, N = 8)]]]
+  #v(0.25em)
+  #set text(size: 8.4pt)
   #table(
-    columns: (1.72fr, auto, auto, auto, auto),
-    inset: 2.5pt,
+    columns: (2.35fr, 0.75fr, 0.75fr, 0.75fr, 0.75fr),
+    inset: 4.0pt,
     stroke: none,
     align: (left, right, right, right, right),
     table.hline(stroke: 1.0pt),
-    [*Architecture (N = 8, 2 Conditionals)*], [*State*], [*4C*], [*8C*], [*16C*],
+    [*Architecture (N = 8, 2 Conditional Policies)*], [*State*], [*4C*], [*8C*], [*16C*],
     table.hline(stroke: 0.6pt),
-    [`FlatGRU` (`1×512d`, 5.91M, no FactQA)], [1 KB], [28.3%], [23.3%], [23.8%],
-    [`BilinearGRU` + FactQA (12.21M)], [1 KB], [34.2%], [34.0%], [35.0%],
-    [`ResLatentAttn` (`4×128d`, no FactQA)], [1 KB], [47.7%], [50.8%], [47.8%],
-    [*`ResLatentAttn` + FactQA (1.55M)*], [*1 KB*], [*69.2%*], [*69.6%*], [*70.2%*],
+    [`FlatGRU` (`1×512d`, 5.91M params, no FactQA)], [1 KB], [28.3%], [23.3%], [23.8%],
+    [`BilinearGRU` + FactQA (12.21M params)], [1 KB], [34.2%], [34.0%], [35.0%],
+    [`ResLatentAttn` (`4×128d`, 1.55M params, no FactQA)], [1 KB], [47.7%], [50.8%], [47.8%],
+    [*`ResLatentAttn` + FactQA (`4×128d`, 1.55M params)*], [*1 KB*], [*69.2%*], [*69.6%*], [*70.2%*],
     [`ResLatentAttn` + FactQA (`8×128d`)], [2 KB], [56.2%], [58.3%], [49.0%],
     table.hline(stroke: 1.0pt),
   )
 ]
 
-#place(top, scope: "parent", float: true, clearance: 10pt)[
+#block(width: 100%, breakable: false, above: 0.6em, below: 0.7em)[
   #figure(
     image("ieee_fig2_scaling_pareto.svg", width: 100%),
     caption: [
@@ -285,26 +289,26 @@ Table V and Fig. 2a report apples-to-apples experiments on native 1M-context Qwe
 2. *Write-Side Exponential Decay vs. Dead-Zone Gating:* Trained only on 2–3 compactions (\~25 turns), the continuous sigmoid 512 B GRU (`tau_w = 0.00`, `z_dist = 0.0064`) tracks our theoretical decay curve closely: 98.2% (4C) #sym.arrow.r 98.6% (16C) #sym.arrow.r 77.9% (64C) #sym.arrow.r 54.9% (128C) #sym.arrow.r 35.0% (256C) #sym.arrow.r *23.4%* at 512C. Enabling the Write Dead-Zone ($tau_w = 0.05$) lowers `z_dist` 25#sym.times (`0.00026`) and holds *98.3% / 97.9% / 98.4% / 97.6% / 97.1% / 99.0%* across 4C #sym.arrow.r 512C (+75.6 points at 512C; 100% retention, 96.9% single and triple overrides, 100% decoy resistance, 100% failure traps).
 3. *Read-Side Non-Regression on GSM8K:* Attaching the frozen 512 B Dead-Zone GRU to Qwen2.5-7B-1M via static-gate zero-LoRA mid-layer cross-attention (`L14/20/24`, 47 s Stage-2 training) yields 89.3% (4C) / 88.7% (16C) / 86.0% (512C) free-form generation in 12.8 ms—but collapses out-of-domain GSM8K accuracy from *67.5% (27/40)* to *2.5% (1/40)* when active memory stays attached. Replacing the static scalar with our *Query Read Dead-Zone Gate ($tau_r = 0.10$) + 35% generic-prompt KL preservation* shuts `g_read = 0.00000` on GSM8K—restoring *exact 27/40 (67.5%) bit-for-bit parity*—while maintaining `g_read = 0.323` on policy queries and *86.0% (4C) / 86.7% (16C) / 85.3% (512C)* free-form generation (90% retention, 88% triple override, 92% decoy resistance) in *13.1 ms TTFT* (4,319#sym.times faster and +10.3 points higher than native raw 128k, and +65.9 points over live `/compact` 16C).
 
-#block(breakable: false)[
-  #align(center)[#text(size: 8.2pt)[TABLE V \ #smallcaps[End-to-End Evaluation on Qwen2.5-7B-Instruct-1M (7.6B, 1M)]]]
-  #v(0.2em)
-  #set text(size: 7.25pt)
+#block(width: 100%, breakable: false, above: 0.7em, below: 0.7em)[
+  #align(center)[#text(size: 8.8pt)[TABLE V — #smallcaps[End-to-End Evaluation on Qwen2.5-7B-Instruct-1M (7.6B, Native 1M Context)]]]
+  #v(0.25em)
+  #set text(size: 8.4pt)
   #table(
-    columns: (1.58fr, auto, auto, auto, auto, auto),
-    inset: 2.5pt,
+    columns: (2.0fr, 1.05fr, 1.0fr, 0.90fr, 0.90fr, 0.70fr),
+    inset: 4.0pt,
     stroke: none,
     align: (left, right, right, right, right, right),
     table.hline(stroke: 1.0pt),
-    [*Qwen2.5-7B-1M Mode*], [*Horizon*], [*All*], [*Ovr3*], [*TTFT*], [*GSM8K*],
+    [*Qwen2.5-7B-Instruct-1M Mode*], [*Horizon*], [*Overall*], [*Triple Ovr.*], [*TTFT*], [*GSM8K*],
     table.hline(stroke: 0.6pt),
-    [Native Raw 4k / 64k], [4k / 64k], [91.7 / 91.7], [75 / 100], [0.3 / 16.4 s], [67.5%],
-    [Native Raw 128k (27.4 GB)], [128k], [75.0%], [50.0%], [56.6 s], [67.5%],
-    [Native `/compact` 4C / 16C], [4C / 16C], [37.5 / 19.4], [75 / 16.7], [52.2 ms], [67.5%],
+    [Native Raw 4k / 64k Context], [4k / 64k], [91.7 / 91.7%], [75.0 / 100%], [0.27 / 16.4 s], [67.5%],
+    [Native Raw 128k Context (27.4 GB)], [128k], [75.0%], [50.0%], [56.6 s], [67.5%],
+    [Native Live `/compact` (4C / 16C)], [4C / 16C], [37.5 / 19.4%], [75.0 / 16.7%], [52.2 ms], [67.5%],
     table.hline(stroke: 0.4pt),
-    [Cont. Sigmoid 512 B Probe], [16C#sym.arrow.r 512C], [98.6#sym.arrow.r 23.4], [97#sym.arrow.r 34], [`<1 ms`], [—],
-    [*Write DZ 512 B Probe*], [*512C (\~1M)*], [*99.0%*], [*96.9%*], [*`<1 ms`*], [—],
-    [0-LoRA XAttn (Static Gate)], [16C / 512C], [88.7 / 86.0], [84 / 88], [12.8 ms], [2.5%],
-    [*0-LoRA Dual DZ + KL*], [*16C / 512C*], [*86.7 / 85.3*], [*84 / 88*], [*13.1 ms*], [*67.5%*],
+    [Continuous Sigmoid 512 B Probe], [16C #sym.arrow.r 512C], [98.6 #sym.arrow.r 23.4%], [97 #sym.arrow.r 34%], [`<1 ms`], [—],
+    [*Write Dead-Zone 512 B Probe*], [*512C (\~1M)*], [*99.0%*], [*96.9%*], [*`<1 ms`*], [—],
+    [0-LoRA Mid Cross-Attn (Static Gate)], [16C / 512C], [88.7 / 86.0%], [84.0 / 88.0%], [12.8 ms], [2.5%],
+    [*0-LoRA Dual Dead-Zone + KL*], [*16C / 512C*], [*86.7 / 85.3%*], [*84.0 / 88.0%*], [*13.1 ms*], [*67.5%*],
     table.hline(stroke: 1.0pt),
   )
 ]
@@ -312,25 +316,25 @@ Table V and Fig. 2a report apples-to-apples experiments on native 1M-context Qwe
 == Unmodified 30B–95B Long-Context Baselines (Siphon)
 Table VI verifies whether scaling to 30B–95B native 1M-context models removes the compaction problem on a 32 GB RTX 5090. Uncompacted Qwen4-35B-A3B (`nvfp4-host`) achieves 100.0% accuracy up to 943,477 tokens, but cold prefill rises from 5.34 s (124k, 23.3k tok/s) to 74.4 s (511k) and *180.3 s (3.0 min)* at \~1M tokens. Under tight 128-token rolling summaries, Qwen4-35B-A3B drops -56 points to 44.0% (8C); even with generous 222-token summaries across 512k (8#sym.times 64k) and 1M (16#sym.times 64k), conditional accuracy drops from 100% to 50.0%. Both 95B-parameter NemoChonk-Nano-95B-A7B and 30B Muse-Glimmer-1.5 achieve 100% in short raw context yet suffer severe compaction degradation: NemoChonk-95B collapses to *42.9%* at 8C (0.0% conditional, 25.0% override, 50.0% retention and failure trap), while Muse-30B drops to 64.3% (4C) / 71.4% (8C) with 0–25% override accuracy and 168.9 s raw prefill at 64k.
 
-#block(breakable: false)[
-  #align(center)[#text(size: 8.2pt)[TABLE VI \ #smallcaps[Unmodified 30B–95B 1M-Context Baselines (Siphon, 32 GB RTX 5090)]]]
-  #v(0.2em)
-  #set text(size: 7.3pt)
+#block(width: 100%, breakable: false, above: 0.7em, below: 0.7em)[
+  #align(center)[#text(size: 8.8pt)[TABLE VI — #smallcaps[Unmodified 30B–95B 1M-Context Baselines (Siphon, 32 GB RTX 5090)]]]
+  #v(0.25em)
+  #set text(size: 8.4pt)
   #table(
-    columns: (1.72fr, auto, auto, auto, auto),
-    inset: 2.5pt,
+    columns: (2.15fr, 1.0fr, 0.95fr, 1.05fr, 1.05fr),
+    inset: 4.0pt,
     stroke: none,
     align: (left, right, right, right, right),
     table.hline(stroke: 1.0pt),
-    [*Unmodified Siphon Model*], [*Horizon*], [*All*], [*Ovr / Cond*], [*TTFT*],
+    [*Unmodified Siphon Model*], [*Horizon*], [*Overall*], [*Ovr. / Cond.*], [*TTFT*],
     table.hline(stroke: 0.6pt),
-    [Qwen4-35B Raw (124k–943k)], [124k–1M], [100%], [100 / 100%], [5.3/74/180 s],
-    [Qwen4-35B `/compact` 128t], [8C], [44.0%], [40 / 40%], [32.2 ms],
-    [Qwen4-35B `/compact` 222t], [16#sym.times 64k], [92.9%], [100 / 50%], [36.2 ms],
-    [NemoChonk-95B Raw 13k], [13k], [100%], [100 / 100%], [16.9 s],
-    [NemoChonk-95B `/compact`], [4C / 8C], [64.3 / 42.9], [0–25 / 0%], [388 ms],
-    [Muse-30B Raw 13k (64k: 169s)], [13k], [100%], [100 / 100%], [15.5 s],
-    [Muse-30B `/compact` 4C/8C], [4C / 8C], [64.3 / 71.4], [0–25 / 50%], [309 ms],
+    [Qwen4-35B-A3B Raw (124k / 511k / 943k)], [124k–1M], [100.0%], [100 / 100%], [5.3 / 74 / 180 s],
+    [Qwen4-35B-A3B `/compact` 128t (8C)], [8C], [44.0%], [40 / 40%], [32.2 ms],
+    [Qwen4-35B-A3B `/compact` 222t (1M)], [16 #sym.times 64k], [92.9%], [100 / 50%], [36.2 ms],
+    [NemoChonk-Nano-95B Raw 13k], [13k], [100.0%], [100 / 100%], [16.9 s],
+    [NemoChonk-Nano-95B `/compact` (4C / 8C)], [4C / 8C], [64.3 / 42.9%], [0–25 / 0%], [388 ms],
+    [Muse-Glimmer-30B Raw 13k (64k: 168.9 s)], [13k], [100.0%], [100 / 100%], [15.5 s],
+    [Muse-Glimmer-30B `/compact` (4C / 8C)], [4C / 8C], [64.3 / 71.4%], [0–25 / 50%], [309 ms],
     table.hline(stroke: 1.0pt),
   )
 ]
@@ -353,8 +357,8 @@ This work was conducted independently without external funding; the author decla
 
 #heading(numbering: none)[References]
 
-#set par(first-line-indent: 0pt, hanging-indent: 1.5em, leading: 0.48em)
-#text(size: 7.9pt)[
+#set par(first-line-indent: 0pt, hanging-indent: 1.6em, leading: 0.52em)
+#text(size: 8.8pt)[
   [1] Z. Wang, Y. Zhang, D. Lee, N. Baracaldo, and Y. Yang, "Lost in Context Compaction: When LLM Systems Drop Side Constraints," _arXiv preprint arXiv:2608.11242_, 2026.
 
   [2] A. Yang _et al._ (Qwen Team), "Qwen2.5-1M Technical Report," _arXiv preprint arXiv:2501.15383_, 2025.
@@ -372,6 +376,4 @@ This work was conducted independently without external funding; the author decla
   [8] J.-B. Alayrac _et al._, "Flamingo: A Visual Language Model for Few-Shot Learning," in _Advances in Neural Information Processing Systems (NeurIPS)_, 2022.
 
   [9] K. Cobbe _et al._, "Training Verifiers to Solve Math Word Problems," _arXiv preprint arXiv:2110.14168_, 2021.
-]
-
 ]
