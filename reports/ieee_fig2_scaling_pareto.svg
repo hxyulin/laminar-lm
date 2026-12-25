@@ -84,9 +84,9 @@
   <text x="182" y="257" class="val" fill="#9a3412">19.4% Native /compact @ 16C</text>
 
   <g transform="translate(30,350)">
-    <line x1="0" y1="6" x2="18" y2="6" stroke="#1d4ed8" stroke-width="2.6"/><text x="23" y="9.5" class="legend" font-weight="700">Dead-Zone Probe (τ_w=0.05)</text>
-    <line x1="184" y1="6" x2="202" y2="6" stroke="#047857" stroke-width="2.5"/><text x="207" y="9.5" class="legend" font-weight="700">0-LoRA 7B Free-Gen</text>
-    <line x1="336" y1="6" x2="354" y2="6" stroke="#b91c1c" stroke-width="2.4" stroke-dasharray="5,2"/><text x="359" y="9.5" class="legend">Continuous Sigmoid (τ_w=0)</text>
+    <line x1="0" y1="6" x2="18" y2="6" stroke="#1d4ed8" stroke-width="2.6"/><text x="23" y="9.5" class="legend" font-weight="700">DZ-Mem Probe (τ<tspan dy="2.5" font-size="7.2">w</tspan><tspan dy="-2.5"> = 0.05)</tspan></text>
+    <line x1="184" y1="6" x2="202" y2="6" stroke="#047857" stroke-width="2.5"/><text x="207" y="9.5" class="legend" font-weight="700">DZ-Mem 7B Free-Gen</text>
+    <line x1="336" y1="6" x2="354" y2="6" stroke="#b91c1c" stroke-width="2.4" stroke-dasharray="5,2"/><text x="359" y="9.5" class="legend">Continuous Sigmoid (τ<tspan dy="2.5" font-size="7.2">w</tspan><tspan dy="-2.5"> = 0)</tspan></text>
   </g>
 
   <!-- PANEL B (Right): Multi-Rule Recall vs State Bandwidth Pareto -->
