@@ -156,37 +156,39 @@
     <text x="4"   y="146" class="val" fill="#065f46">Qwen2.5-7B + DZ-Mem (512C)</text>
     <text x="220" y="146" text-anchor="end" class="val" fill="#065f46">85.3%</text>
     <text x="304" y="146" text-anchor="end" class="val" fill="#065f46">13.1 ms</text>
-    <text x="406" y="146" text-anchor="end" class="val" fill="#065f46">67.0% GSM8K (all)</text>
+    <text x="406" y="146" text-anchor="end" class="val" fill="#065f46">68.0% GSM8K</text>
     <line x1="0" y1="158" x2="410" y2="158" stroke="#0f172a" stroke-width="1.3"/>
   </g>
 
   <!-- PANEL C (Bottom Right): Full-Scale Out-of-Domain Non-Regression -->
   <rect x="704" y="268" width="442" height="228" rx="4" fill="#fcfcfd" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="720" y="290" class="panel-title">(c) Full GSM8K (n = 1,319) &amp; MMLU (n = 500) Parity</text>
-  <text x="720" y="306" class="subtitle">Active 512C memory attached to L14/20/24 on frozen Qwen2.5-7B-1M</text>
+  <text x="720" y="290" class="panel-title">(c) 2,316-Item OOD Parity: GSM8K, MMLU &amp; ARC-C</text>
+  <text x="720" y="306" class="subtitle">Active 512C memory on L14/20/24 (GSM8K 1,319 · MMLU 500 · ARC-C 497)</text>
 
   <g transform="translate(720,322)">
-    <!-- GSM8K bars (blue-slate / red / emerald) + MMLU bars underneath -->
-    <text x="0" y="10" class="tbl-cell">Base Model (GSM8K / MMLU)</text>
-    <rect x="176" y="0"  width="134" height="7" fill="#64748b"/>
-    <rect x="176" y="8"  width="135" height="7" fill="#94a3b8"/>
-    <text x="318" y="11" class="val" fill="#334155">66.9% / 67.6%</text>
+    <text x="0" y="10" class="tbl-cell">Base Model (GSM / MMLU / ARC)</text>
+    <rect x="176" y="0"  width="97"  height="5" fill="#64748b"/>
+    <rect x="176" y="6"  width="98"  height="5" fill="#94a3b8"/>
+    <rect x="176" y="12" width="127" height="5" fill="#475569"/>
+    <text x="309" y="12" class="val" fill="#334155" font-size="9.0">66.9 / 67.6 / 87.7%</text>
 
-    <text x="0" y="34" class="tbl-cell" fill="#991b1b">Static Gate (no read gate)</text>
-    <rect x="176" y="24" width="3"  height="7" fill="#b91c1c"/>
-    <rect x="176" y="32" width="46" height="7" fill="#ef4444"/>
-    <text x="230" y="35" class="val" fill="#991b1b">0.8% / 23.2% (collapse)</text>
+    <text x="0" y="36" class="tbl-cell" fill="#991b1b">Static Gate (no read gate)</text>
+    <rect x="176" y="26" width="2"  height="5" fill="#b91c1c"/>
+    <rect x="176" y="32" width="34" height="5" fill="#ef4444"/>
+    <rect x="176" y="38" width="35" height="5" fill="#dc2626"/>
+    <text x="218" y="38" class="val" fill="#991b1b" font-size="9.0">0.8 / 23.2 / 24.1% (collapse)</text>
 
-    <text x="0" y="58" class="val" fill="#065f46">DZ-Mem (τ<tspan dy="2" font-size="7">r</tspan><tspan dy="-2"> = 0.10 + KL)</tspan></text>
-    <rect x="176" y="48" width="134" height="7" fill="#047857"/>
-    <rect x="176" y="56" width="136" height="7" fill="#10b981"/>
-    <text x="318" y="59" class="val" fill="#065f46">67.0% / 68.2%</text>
+    <text x="0" y="62" class="val" fill="#065f46">DZ-Mem (τ<tspan dy="2" font-size="7">r</tspan><tspan dy="-2"> = 0.10 + Margin)</tspan></text>
+    <rect x="176" y="52" width="99"  height="5" fill="#047857"/>
+    <rect x="176" y="58" width="99"  height="5" fill="#10b981"/>
+    <rect x="176" y="64" width="127" height="5" fill="#065f46"/>
+    <text x="309" y="64" class="val" fill="#065f46" font-size="9.0">68.0 / 68.0 / 87.5%</text>
 
-    <line x1="0" y1="76" x2="410" y2="76" stroke="#cbd5e1" stroke-width="0.9"/>
+    <line x1="0" y1="80" x2="410" y2="80" stroke="#cbd5e1" stroke-width="0.9"/>
 
-    <text x="0" y="95"  class="tbl-cell"><tspan font-weight="700">Exact Base Agreement:</tspan> 98.2% on full GSM8K (g<tspan dy="2" font-size="7">r</tspan><tspan dy="-2"> = 0.00011) and</tspan></text>
-    <text x="0" y="111" class="tbl-cell">98.4% on MMLU-500. Write dead-zone τ<tspan dy="2" font-size="7">w</tspan><tspan dy="-2"> ∈ [0.05, 0.20] holds 96.2±2.4%</tspan></text>
-    <text x="0" y="127" class="tbl-cell">3-seed probe recall at 512C (vs. 24.7±3.5% continuous sigmoid).</text>
-    <text x="0" y="147" class="tick">Dual tap resists 95.5% of unseen pragmatic decoys (z<tspan dy="2" font-size="7">neg</tspan><tspan dy="-2"> = 0.000, z</tspan><tspan dy="2" font-size="7">eph</tspan><tspan dy="-2"> = 0.032).</tspan></text>
+    <text x="0" y="98"  class="tbl-cell"><tspan font-weight="700">Factorized Verification:</tspan> Static + KL alone drops MMLU to 60.8% (62.5%</text>
+    <text x="0" y="113" class="tbl-cell">GSM8K agr.); Query Read Gate + Margin lifts 3-seed 16C/512C compliance</text>
+    <text x="0" y="128" class="tbl-cell">to 83.4±2.3% / 78.2±2.8% while preserving full GSM8K, MMLU &amp; ARC-C.</text>
+    <text x="0" y="148" class="tick">Dual tap resists 95.5% of unseen pragmatic decoys (z<tspan dy="2" font-size="7">neg</tspan><tspan dy="-2"> = 0.000, z</tspan><tspan dy="2" font-size="7">eph</tspan><tspan dy="-2"> = 0.032).</tspan></text>
   </g>
 </svg>
