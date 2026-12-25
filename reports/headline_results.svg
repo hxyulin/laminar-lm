@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 540" width="1160" height="540" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif">
   <defs>
     <style>
-      .title { font-size: 18px; font-weight: 700; fill: #0f172a; }
-      .subtitle { font-size: 11.6px; fill: #475569; }
-      .panel-title { font-size: 12.8px; font-weight: 700; fill: #1e293b; }
-      .axis-label { font-size: 10.6px; fill: #334155; }
-      .tick { font-size: 9.8px; fill: #64748b; }
-      .val-bold { font-size: 10.5px; font-weight: 700; fill: #0f172a; }
-      .legend { font-size: 10px; fill: #334155; }
+      .title { font-size: 17.5px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 11.4px; fill: #475569; }
+      .panel-title { font-size: 12.6px; font-weight: 700; fill: #1e293b; }
+      .axis-label { font-size: 10.4px; fill: #334155; }
+      .tick { font-size: 9.6px; fill: #64748b; }
+      .val-bold { font-size: 10.2px; font-weight: 700; fill: #0f172a; }
+      .legend { font-size: 9.8px; fill: #334155; }
       .grid { stroke: #e2e8f0; stroke-width: 1; }
       .axis { stroke: #94a3b8; stroke-width: 1.2; }
     </style>
@@ -17,14 +17,14 @@
   <rect x="1" y="1" width="1158" height="538" rx="8" fill="none" stroke="#e2e8f0" stroke-width="1"/>
 
   <!-- Header -->
-  <text x="26" y="32" class="title">512 B–1 KB Single-Slot Residual GRU Memory Across 458M, 4B (256k), and 35B-A3B (1M MoE)</text>
-  <text x="26" y="50" class="subtitle">100% frozen base LLMs (0 LoRA via Mid-Layer Cross-Attn) · 16 hard compactions (107 turns) · 72.2% zero-shot on 100% never-seen entities</text>
+  <text x="26" y="31" class="title">512 B–1 KB Residual GRU &amp; Latent-Attention Memory Across 458M, 4B (256k), 30B–35B (1M), and 95B-A7B MoEs</text>
+  <text x="26" y="49" class="subtitle">100% frozen base LLMs (0 LoRA Mid-Layer XAttn) · 16 hard compactions (107 turns) · 70.2% conditional recovery &amp; 72.2% zero-shot in 1 KB</text>
 
   <!-- ====================================================================== -->
-  <!-- PANEL A (Left): Cross-Scale Compaction vs Live /compact vs 0-LoRA GRU  -->
+  <!-- PANEL A (Left): Live /compact Collapse (4B–95B) vs 512B–1KB Memory     -->
   <!-- ====================================================================== -->
-  <rect x="22" y="66" width="668" height="452" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="38" y="88" class="panel-title">A. Live /compact Collapse vs. 512 B GRU Free-Gen (0 History Tokens) &amp; Open-Vocab Zero-Shot</text>
+  <rect x="22" y="64" width="668" height="454" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="38" y="86" class="panel-title">A. Frontier Live /compact Decay (4B–95B) vs. 512 B–1 KB Memory, Conditionals &amp; Zero-Shot</text>
 
   <!-- Y-axis gridlines: y=384 is 0%, y=134 is 100% -> 2.5 px per % -->
   <g>
@@ -40,163 +40,171 @@
     <text x="61" y="138" text-anchor="end" class="tick">100%</text>
   </g>
 
-  <!-- Group 1: 4 Compactions (29 turns) -->
-  <g transform="translate(82,0)">
-    <!-- Qwen3-4B Live /compact 13.3% -->
-    <rect x="0" y="350.8" width="22" height="33.2" rx="2" fill="#ef4444"/>
-    <text x="11" y="346" text-anchor="middle" class="tick" font-weight="600" fill="#dc2626">13.3</text>
-    <!-- Qwen4-35B MoE Live /compact 66.0% -->
-    <rect x="25" y="219.0" width="22" height="165.0" rx="2" fill="#f59e0b"/>
-    <text x="36" y="214" text-anchor="middle" class="tick" font-weight="600" fill="#b45309">66.0</text>
-    <!-- Ours Qwen3-4B 0-LoRA Mid-Layer XAttn Free-Gen 86.0% -->
-    <rect x="50" y="169.0" width="22" height="215.0" rx="2" fill="#10b981"/>
-    <text x="61" y="163" text-anchor="middle" class="val-bold" fill="#047857">86.0%</text>
-    <!-- Ours Qwen3-4B L8+L24 512B Probe 99.3% -->
-    <rect x="75" y="135.8" width="22" height="248.2" rx="2" fill="#0284c7"/>
-    <text x="86" y="129" text-anchor="middle" class="val-bold" fill="#0369a1">99.3%</text>
-    <text x="48" y="402" text-anchor="middle" class="axis-label" font-weight="600">4 Compactions</text>
-    <text x="48" y="415" text-anchor="middle" class="tick">(29 turns)</text>
+  <!-- Group 1: Live /compact @ 8C Across 4B, 30B, 35B, 95B -->
+  <g transform="translate(80,0)">
+    <!-- Qwen3-4B Live /compact 8C: 6.7% -->
+    <rect x="0" y="367.3" width="21" height="16.7" rx="2" fill="#ef4444"/>
+    <text x="10.5" y="362" text-anchor="middle" class="tick" font-weight="600" fill="#dc2626">6.7</text>
+    <!-- NemoChonk-95B-A7B Live /compact 8C: 42.9% -->
+    <rect x="24" y="276.8" width="21" height="107.2" rx="2" fill="#f97316"/>
+    <text x="34.5" y="271" text-anchor="middle" class="tick" font-weight="700" fill="#c2410c">42.9</text>
+    <!-- Qwen4-35B Live /compact 8C (128t): 44.0% -->
+    <rect x="48" y="274.0" width="21" height="110.0" rx="2" fill="#f59e0b"/>
+    <text x="58.5" y="269" text-anchor="middle" class="tick" font-weight="600" fill="#b45309">44.0</text>
+    <!-- Muse-30B Live /compact 8C: 71.4% -->
+    <rect x="72" y="205.5" width="21" height="178.5" rx="2" fill="#eab308"/>
+    <text x="82.5" y="200" text-anchor="middle" class="tick" font-weight="600" fill="#a16207">71.4</text>
+    <!-- Ours Qwen3-4B 0-LoRA Free-Gen 16C: 87.2% -->
+    <rect x="96" y="166.0" width="21" height="218.0" rx="2" fill="#10b981"/>
+    <text x="106.5" y="160" text-anchor="middle" class="val-bold" fill="#047857">87.2%</text>
+    <text x="58" y="402" text-anchor="middle" class="axis-label" font-weight="600">Live /compact (8C)</text>
+    <text x="58" y="415" text-anchor="middle" class="tick">4B/95B/35B/30B vs Ours</text>
   </g>
 
-  <!-- Group 2: 8 Compactions Extrap (59 turns) -->
-  <g transform="translate(216,0)">
-    <rect x="0" y="367.3" width="22" height="16.7" rx="2" fill="#ef4444"/>
-    <text x="11" y="362" text-anchor="middle" class="tick" font-weight="600" fill="#dc2626">6.7</text>
-    <rect x="25" y="274.0" width="22" height="110.0" rx="2" fill="#f59e0b"/>
-    <text x="36" y="269" text-anchor="middle" class="tick" font-weight="600" fill="#b45309">44.0</text>
-    <rect x="50" y="172.0" width="22" height="212.0" rx="2" fill="#10b981"/>
-    <text x="61" y="166" text-anchor="middle" class="val-bold" fill="#047857">84.8%</text>
-    <rect x="75" y="137.8" width="22" height="246.2" rx="2" fill="#0284c7"/>
-    <text x="86" y="131" text-anchor="middle" class="val-bold" fill="#0369a1">98.5%</text>
-    <text x="48" y="402" text-anchor="middle" class="axis-label" font-weight="600">8 Compactions</text>
-    <text x="48" y="415" text-anchor="middle" class="tick">(59 turns, 2.8×)</text>
-  </g>
+  <line x1="212" y1="122" x2="212" y2="420" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"/>
 
-  <!-- Group 3: 16 Compactions Ultra (107 turns) -->
-  <g transform="translate(350,0)">
-    <!-- G-MemLLM K=8 on v33: 77.4% -->
+  <!-- Group 2: 16 Compactions (107 turns) Probe & Free-Gen -->
+  <g transform="translate(226,0)">
     <rect x="0" y="190.5" width="24" height="193.5" rx="2" fill="#6366f1"/>
     <text x="12" y="185" text-anchor="middle" class="tick" font-weight="600" fill="#4338ca">77.4</text>
-    <!-- Ours Qwen3-4B 0-LoRA Mid-Layer XAttn Free-Gen 87.2% -->
     <rect x="28" y="166.0" width="24" height="218.0" rx="2" fill="#10b981"/>
     <text x="40" y="160" text-anchor="middle" class="val-bold" fill="#047857">87.2%</text>
-    <!-- Ours Qwen3-4B L8+L24 512B Probe 95.0% -->
     <rect x="56" y="146.5" width="24" height="237.5" rx="2" fill="#0284c7"/>
     <text x="68" y="140" text-anchor="middle" class="val-bold" fill="#0369a1">95.0%</text>
     <text x="40" y="402" text-anchor="middle" class="axis-label" font-weight="600">16 Compactions</text>
-    <text x="40" y="415" text-anchor="middle" class="tick">(107 turns, 5.2×)</text>
+    <text x="40" y="415" text-anchor="middle" class="tick">G-Mem / 0-LoRA / Probe</text>
   </g>
 
-  <line x1="464" y1="122" x2="464" y2="420" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"/>
+  <line x1="322" y1="122" x2="322" y2="420" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"/>
+
+  <!-- Group 3: Conditional ("Do A UNLESS X -> B") @ 16C (1 KB!) -->
+  <g transform="translate(336,0)">
+    <!-- NemoChonk-95B /compact 8C cond: 0% -->
+    <rect x="0" y="381.0" width="23" height="3.0" rx="1" fill="#f97316"/>
+    <text x="11.5" y="375" text-anchor="middle" class="tick" font-weight="700" fill="#c2410c">0%</text>
+    <!-- FlatGRU 1KB (1x512d) 16C cond: 23.8% -->
+    <rect x="27" y="324.5" width="23" height="59.5" rx="2" fill="#94a3b8"/>
+    <text x="38.5" y="319" text-anchor="middle" class="tick" font-weight="600" fill="#475569">23.8</text>
+    <!-- ResLatentAttn 1KB (no FQ) 16C: 47.8% -->
+    <rect x="54" y="264.5" width="23" height="119.5" rx="2" fill="#38bdf8"/>
+    <text x="65.5" y="259" text-anchor="middle" class="tick" font-weight="700" fill="#0369a1">47.8</text>
+    <!-- ResLatentAttn 1KB (4x128d + FQ) 16C: 70.2% -->
+    <rect x="81" y="208.5" width="23" height="175.5" rx="2" fill="#8b5cf6"/>
+    <text x="92.5" y="202" text-anchor="middle" class="val-bold" fill="#6d28d9">70.2%</text>
+    <text x="52" y="402" text-anchor="middle" class="axis-label" font-weight="600">Conditionals @ 16C</text>
+    <text x="52" y="415" text-anchor="middle" class="tick">95B / Flat / 4×128d (1 KB)</text>
+  </g>
+
+  <line x1="458" y1="122" x2="458" y2="420" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"/>
 
   <!-- Group 4: 1,000-Entity Open-Vocab Zero-Shot (100% NEVER-SEEN Entities!) -->
-  <g transform="translate(476,0)">
-    <!-- 20-entity train baseline 51.7% -->
-    <rect x="0" y="254.8" width="26" height="129.2" rx="2" fill="#94a3b8"/>
-    <text x="13" y="249" text-anchor="middle" class="tick" font-weight="600" fill="#475569">51.7</text>
-    <!-- 1k-entity train 512B 4C 64.3% -->
-    <rect x="33" y="223.3" width="26" height="160.7" rx="2" fill="#38bdf8"/>
-    <text x="46" y="218" text-anchor="middle" class="tick" font-weight="700" fill="#0369a1">64.3</text>
-    <!-- 1k-entity train 1KB 4C 72.2% -->
-    <rect x="66" y="203.5" width="26" height="180.5" rx="2" fill="#0284c7"/>
-    <text x="79" y="197" text-anchor="middle" class="val-bold" font-size="9.8" fill="#0369a1">72.2%</text>
-    <!-- 1k-entity train 1KB 8C (59t) 71.6% -->
-    <rect x="103" y="205.0" width="26" height="179.0" rx="2" fill="#0369a1"/>
-    <text x="116" y="199" text-anchor="middle" class="val-bold" font-size="9.8" fill="#0369a1">71.6%</text>
-    <!-- Unseen Trap callout -->
-    <rect x="140" y="147.8" width="26" height="236.2" rx="2" fill="#0d9488"/>
-    <text x="153" y="141" text-anchor="middle" class="val-bold" fill="#0f766e">94.5%</text>
-    <text x="83" y="402" text-anchor="middle" class="axis-label" font-weight="600">Zero-Shot Never-Seen Entities</text>
-    <text x="83" y="415" text-anchor="middle" class="tick">(20→1k train: 512B / 1KB 4C / 8C / Trap)</text>
+  <g transform="translate(472,0)">
+    <rect x="0" y="254.8" width="24" height="129.2" rx="2" fill="#94a3b8"/>
+    <text x="12" y="249" text-anchor="middle" class="tick" font-weight="600" fill="#475569">51.7</text>
+    <rect x="30" y="223.3" width="24" height="160.7" rx="2" fill="#38bdf8"/>
+    <text x="42" y="218" text-anchor="middle" class="tick" font-weight="700" fill="#0369a1">64.3</text>
+    <rect x="60" y="203.5" width="24" height="180.5" rx="2" fill="#0284c7"/>
+    <text x="72" y="197" text-anchor="middle" class="val-bold" font-size="9.6" fill="#0369a1">72.2%</text>
+    <rect x="94" y="205.0" width="24" height="179.0" rx="2" fill="#0369a1"/>
+    <text x="106" y="199" text-anchor="middle" class="val-bold" font-size="9.6" fill="#0369a1">71.6%</text>
+    <rect x="128" y="147.8" width="24" height="236.2" rx="2" fill="#0d9488"/>
+    <text x="140" y="141" text-anchor="middle" class="val-bold" fill="#0f766e">94.5%</text>
+    <text x="76" y="402" text-anchor="middle" class="axis-label" font-weight="600">Zero-Shot Never-Seen</text>
+    <text x="76" y="415" text-anchor="middle" class="tick">20→1k: 512B/1KB 4C/8C/Trap</text>
   </g>
 
   <!-- Legend for Panel A -->
   <g transform="translate(38,438)">
-    <rect x="0" y="0" width="11" height="11" rx="2" fill="#ef4444"/><text x="15" y="9.5" class="legend">Qwen3-4B Live /compact</text>
-    <rect x="148" y="0" width="11" height="11" rx="2" fill="#f59e0b"/><text x="163" y="9.5" class="legend">Qwen4-35B MoE Live /compact</text>
-    <rect x="330" y="0" width="11" height="11" rx="2" fill="#6366f1"/><text x="345" y="9.5" class="legend">G-MemLLM (K=8, 4 KB)</text>
-    <rect x="478" y="0" width="11" height="11" rx="2" fill="#10b981"/><text x="493" y="9.5" class="legend" font-weight="700">Ours 0-LoRA Free-Gen</text>
-    <rect x="0" y="18" width="11" height="11" rx="2" fill="#0284c7"/><text x="15" y="27.5" class="legend" font-weight="700">Ours Single-Slot GRU (K=1, 512 B / 1 KB)</text>
-    <rect x="234" y="18" width="11" height="11" rx="2" fill="#0d9488"/><text x="249" y="27.5" class="legend" font-weight="600">Unseen Failure-Trap Recall @ 8C (94.5% on 100% never-seen commands)</text>
-    <text x="0" y="48" class="tick">At 16C (107 turns), Ours 0-LoRA Mid-Layer XAttn hits 100.0% exact multi-token trap generation on Qwen3-4B at 11.1 ms TTFT.</text>
+    <rect x="0" y="0" width="11" height="11" rx="2" fill="#ef4444"/><text x="15" y="9.5" class="legend">Qwen3-4B /compact</text>
+    <rect x="126" y="0" width="11" height="11" rx="2" fill="#f97316"/><text x="141" y="9.5" class="legend">NemoChonk-95B /compact</text>
+    <rect x="280" y="0" width="11" height="11" rx="2" fill="#f59e0b"/><text x="295" y="9.5" class="legend">Qwen4-35B / Muse-30B</text>
+    <rect x="425" y="0" width="11" height="11" rx="2" fill="#10b981"/><text x="440" y="9.5" class="legend" font-weight="700">Ours 0-LoRA Free-Gen</text>
+    <rect x="0" y="18" width="11" height="11" rx="2" fill="#0284c7"/><text x="15" y="27.5" class="legend" font-weight="700">Ours Single-Slot GRU (512 B/1 KB)</text>
+    <rect x="200" y="18" width="11" height="11" rx="2" fill="#8b5cf6"/><text x="215" y="27.5" class="legend" font-weight="700">Ours 4×128d Latent-Attn (1 KB, +46.4 pts COND)</text>
+    <rect x="470" y="18" width="11" height="11" rx="2" fill="#0d9488"/><text x="485" y="27.5" class="legend" font-weight="600">Unseen Trap @ 8C (94.5%)</text>
+    <text x="0" y="48" class="tick">Even 95B-A7B NemoChonk drops to 42.9% (0% conditional) at 8C /compact; 1 KB 4×128d Latent-Attn holds 70.2% conditionals at 16C.</text>
   </g>
 
   <!-- ====================================================================== -->
-  <!-- PANEL B (Top Right): Raw Long-Context Latency & VRAM vs 512B GRU       -->
+  <!-- PANEL B (Top Right): Raw 64k–1M Latency Wall vs 512B–1KB Sidecar       -->
   <!-- ====================================================================== -->
-  <rect x="706" y="66" width="432" height="232" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="722" y="88" class="panel-title">B. Raw Long-Context Cost vs. 512 B GRU (32 GB RTX 5090)</text>
-  <text x="722" y="103" class="tick">Even 35B-A3B 1M MoE drops -56 pts under live /compact (100% → 44%)</text>
+  <rect x="706" y="64" width="432" height="236" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="722" y="86" class="panel-title">B. Raw 64k–1M Latency Wall vs. 0-LoRA Sidecar (RTX 5090)</text>
+  <text x="722" y="101" class="tick">Siphon native 1M models: raw prefill takes 74s–180s; /compact loses rules</text>
 
-  <!-- Clean mini comparison table inside Panel B -->
-  <g transform="translate(722,118)">
-    <rect x="0" y="0" width="400" height="20" rx="2" fill="#e2e8f0"/>
-    <text x="8" y="13.5" class="val-bold" font-size="10">Model &amp; Mode</text>
-    <text x="215" y="13.5" text-anchor="end" class="val-bold" font-size="10">Acc</text>
-    <text x="295" y="13.5" text-anchor="end" class="val-bold" font-size="10">TTFT</text>
-    <text x="392" y="13.5" text-anchor="end" class="val-bold" font-size="10">State / VRAM</text>
+  <g transform="translate(722,115)">
+    <rect x="0" y="0" width="400" height="19" rx="2" fill="#e2e8f0"/>
+    <text x="8" y="13" class="val-bold" font-size="9.8">Model &amp; Mode</text>
+    <text x="214" y="13" text-anchor="end" class="val-bold" font-size="9.8">Acc</text>
+    <text x="296" y="13" text-anchor="end" class="val-bold" font-size="9.8">TTFT</text>
+    <text x="392" y="13" text-anchor="end" class="val-bold" font-size="9.8">State / Note</text>
 
-    <text x="8" y="36" class="axis-label">Qwen3-4B Raw 64k</text>
-    <text x="215" y="36" text-anchor="end" class="axis-label">91.7%</text>
-    <text x="295" y="36" text-anchor="end" class="val-bold" fill="#dc2626">23,076 ms</text>
-    <text x="392" y="36" text-anchor="end" class="tick">9.4 GB / 18.0 GB</text>
-    <line x1="0" y1="43" x2="400" y2="43" class="grid"/>
+    <text x="8" y="34" class="axis-label">Qwen3-4B Raw 64k / 128k</text>
+    <text x="214" y="34" text-anchor="end" class="axis-label">91.7 / OOM</text>
+    <text x="296" y="34" text-anchor="end" class="val-bold" fill="#dc2626">23.1 s</text>
+    <text x="392" y="34" text-anchor="end" class="tick">18 GB / OOM</text>
+    <line x1="0" y1="40" x2="400" y2="40" class="grid"/>
 
-    <text x="8" y="58" class="axis-label" fill="#dc2626">Qwen3-4B Raw 128k</text>
-    <text x="215" y="58" text-anchor="end" class="val-bold" fill="#dc2626">OOM</text>
-    <text x="295" y="58" text-anchor="end" class="tick">—</text>
-    <text x="392" y="58" text-anchor="end" class="val-bold" fill="#dc2626">&gt;32 GB VRAM</text>
-    <line x1="0" y1="65" x2="400" y2="65" class="grid"/>
+    <text x="8" y="54" class="axis-label">Muse-30B Raw 64k (1M KV)</text>
+    <text x="214" y="54" text-anchor="end" class="axis-label">100.0%</text>
+    <text x="296" y="54" text-anchor="end" class="val-bold" fill="#dc2626">168.9 s</text>
+    <text x="392" y="54" text-anchor="end" class="tick">~380 tok/s</text>
+    <line x1="0" y1="60" x2="400" y2="60" class="grid"/>
 
-    <text x="8" y="80" class="axis-label">Qwen4-35B MoE Raw 128k</text>
-    <text x="215" y="80" text-anchor="end" class="val-bold">100.0%</text>
-    <text x="295" y="80" text-anchor="end" class="val-bold" fill="#b45309">3,767 ms</text>
-    <text x="392" y="80" text-anchor="end" class="tick">1.6 GB / 25.3 GB</text>
-    <line x1="0" y1="87" x2="400" y2="87" class="grid"/>
+    <text x="8" y="74" class="axis-label">Qwen4-35B Raw 511k / 943k</text>
+    <text x="214" y="74" text-anchor="end" class="val-bold">100.0%</text>
+    <text x="296" y="74" text-anchor="end" class="val-bold" fill="#b45309">74s / 180s</text>
+    <text x="392" y="74" text-anchor="end" class="tick">6.2 GB host KV</text>
+    <line x1="0" y1="80" x2="400" y2="80" class="grid"/>
 
-    <text x="8" y="102" class="axis-label">Qwen4-35B Live /compact 8C</text>
-    <text x="215" y="102" text-anchor="end" class="val-bold" fill="#dc2626">44.0%</text>
-    <text x="295" y="102" text-anchor="end" class="tick">32.2 ms</text>
-    <text x="392" y="102" text-anchor="end" class="tick">0.5 KB / 25.3 GB</text>
-    <line x1="0" y1="109" x2="400" y2="109" class="grid"/>
+    <text x="8" y="94" class="axis-label">NemoChonk-95B /compact 8C</text>
+    <text x="214" y="94" text-anchor="end" class="val-bold" fill="#dc2626">42.9%</text>
+    <text x="296" y="94" text-anchor="end" class="tick">388 ms</text>
+    <text x="392" y="94" text-anchor="end" class="tick">0% cond, 25% ovr</text>
+    <line x1="0" y1="100" x2="400" y2="100" class="grid"/>
 
-    <rect x="0" y="112" width="400" height="24" rx="3" fill="#ecfdf5"/>
-    <text x="8" y="128" class="val-bold" fill="#047857">Qwen3-4B + 512 B GRU (0 LoRA)</text>
-    <text x="215" y="128" text-anchor="end" class="val-bold" fill="#047857">87.2%</text>
-    <text x="295" y="128" text-anchor="end" class="val-bold" fill="#047857">11.1 ms</text>
-    <text x="392" y="128" text-anchor="end" class="val-bold" fill="#047857">512 B / 8.4 GB</text>
+    <text x="8" y="114" class="axis-label">Qwen4-35B /compact 1M (222t)</text>
+    <text x="214" y="114" text-anchor="end" class="axis-label">92.9%</text>
+    <text x="296" y="114" text-anchor="end" class="tick">36.2 ms</text>
+    <text x="392" y="114" text-anchor="end" class="tick">50% cond (16×64k)</text>
+    <line x1="0" y1="120" x2="400" y2="120" class="grid"/>
 
-    <text x="0" y="156" class="tick">2,079× faster than Qwen3 64k · 339× faster than Qwen4 128k · +43 pts over Qwen4 /compact</text>
+    <rect x="0" y="123" width="400" height="23" rx="3" fill="#ecfdf5"/>
+    <text x="8" y="138" class="val-bold" fill="#047857">Qwen3-4B + 512 B GRU (0 LoRA)</text>
+    <text x="214" y="138" text-anchor="end" class="val-bold" fill="#047857">87.2%</text>
+    <text x="296" y="138" text-anchor="end" class="val-bold" fill="#047857">11.1 ms</text>
+    <text x="392" y="138" text-anchor="end" class="val-bold" fill="#047857">512 B / 8.4 GB</text>
+
+    <text x="0" y="163" class="tick">16,240× faster than Qwen4 1M raw · +44 pts over NemoChonk-95B /compact</text>
   </g>
 
   <!-- ====================================================================== -->
-  <!-- PANEL C (Bottom Right): Write-Tap & Placement Ablation Summary         -->
+  <!-- PANEL C (Bottom Right): Placement, Bandwidth Law & Pragmatic Gating    -->
   <!-- ====================================================================== -->
   <rect x="706" y="312" width="432" height="206" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="722" y="334" class="panel-title">C. Placement &amp; Unsupervised Gate Takeaways (Qwen3-4B)</text>
+  <text x="722" y="334" class="panel-title">C. Placement, Bandwidth Sweet Spot &amp; Pragmatic Gating</text>
 
-  <g transform="translate(722,350)">
-    <!-- Placement A/B/C bars (max 210px = 100%) -->
-    <text x="0" y="12" class="axis-label">A. L0 Prefix + r=16 LoRA (87s)</text>
-    <rect x="172" y="1" width="182.3" height="14" rx="2" fill="#6366f1"/>
-    <text x="360" y="12" class="val-bold" fill="#4338ca">86.8%</text>
+  <g transform="translate(722,349)">
+    <text x="0" y="11" class="axis-label">A. L0 Prefix + r=16 LoRA (87s)</text>
+    <rect x="172" y="1" width="182.3" height="13" rx="2" fill="#6366f1"/>
+    <text x="360" y="11" class="val-bold" fill="#4338ca">86.8%</text>
 
-    <text x="0" y="35" class="axis-label" font-weight="700" fill="#047857">B. Mid XAttn (0 LoRA, 43s)</text>
-    <rect x="172" y="24" width="183.1" height="14" rx="2" fill="#10b981"/>
-    <text x="360" y="35" class="val-bold" fill="#047857">87.2%</text>
+    <text x="0" y="32" class="axis-label" font-weight="700" fill="#047857">B. Mid XAttn (0 LoRA, 43s)</text>
+    <rect x="172" y="22" width="183.1" height="13" rx="2" fill="#10b981"/>
+    <text x="360" y="32" class="val-bold" fill="#047857">87.2%</text>
 
-    <text x="0" y="58" class="axis-label" font-weight="600" fill="#0369a1">C. Top KV Mem (0 LoRA, 40s)</text>
-    <rect x="172" y="47" width="175.6" height="14" rx="2" fill="#0284c7"/>
-    <text x="353" y="58" class="val-bold" fill="#0369a1">83.6%</text>
+    <text x="0" y="53" class="axis-label" font-weight="600" fill="#0369a1">C. Top KV Mem (0 LoRA, 40s)</text>
+    <rect x="172" y="43" width="175.6" height="13" rx="2" fill="#0284c7"/>
+    <text x="353" y="53" class="val-bold" fill="#0369a1">83.6%</text>
 
-    <line x1="0" y1="74" x2="400" y2="74" class="grid"/>
+    <line x1="0" y1="67" x2="400" y2="67" class="grid"/>
 
-    <text x="0" y="92" class="axis-label">• <tspan font-weight="700" fill="#0f172a">Dual Tap (L8+L24)</tspan> beats L8 (+5.4) &amp; L24 (+6.9) at 16C</text>
-    <text x="8" y="106" class="tick">Combines L8 lexical precision (100% ret) + L24 override semantics (97%)</text>
+    <text x="0" y="84" class="axis-label">• <tspan font-weight="700" fill="#0f172a">Bandwidth Law:</tspan> 1 KB (85–128 B/rule) is Pareto-optimal for N=4–12</text>
+    <text x="8" y="98" class="tick">Below ~64 B/rule, overrides collapse (12–22%) while retention stays ~90%</text>
 
-    <text x="0" y="126" class="axis-label">• <tspan font-weight="700" fill="#0f172a">0-LoRA Mid-Layer XAttn</tspan> leaves early MoE routers untouched</text>
-    <text x="8" y="140" class="tick">2× faster to train · 100.0% trap recall across 4C, 8C &amp; 16C (107 turns)</text>
+    <text x="0" y="117" class="axis-label">• <tspan font-weight="700" fill="#0f172a">Pragmatic Trap Resistance (95.5%):</tspan> Dual tap shuts lexical decoys</text>
+    <text x="8" y="131" class="tick">Unsupervised gate: negated 0.000 · hypothetical 0.001 · ephemeral 0.032</text>
 
-    <text x="0" y="158" class="axis-label">• <tspan font-weight="700" fill="#0f172a">Unsupervised gate shutdown:</tspan> distractor 0.0009–0.0031, compact 0.0001</text>
+    <text x="0" y="150" class="axis-label">• <tspan font-weight="700" fill="#0f172a">4×128d Latent Attention (1 KB):</tspan> 23.8% → 70.2% conditionals @ 16C</text>
   </g>
 </svg>

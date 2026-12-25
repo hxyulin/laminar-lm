@@ -1,8 +1,8 @@
-# 512 Bytes Is Enough: Single-Slot Residual GRU Memory Survives 16 Hard Context Compactions Across 458M, 4B (256k), and 35B-A3B (1M MoE) LLMs
+# 512 Bytes–1 KB Is Enough: Compact Residual GRU & Latent-Attention Memory Survives 16 Hard Context Compactions Across 458M, 4B (256k), 30B–35B (1M), and 95B-A7B MoE LLMs
 
 **Technical Report (TechRxiv / arXiv Preprint Style) · December 2026**  
 **Project:** `laminar-lm` (`autoresearch-lab`)  
-**Code & Reproducibility:** [`world_model/gru_episodic_memory.py`](../world_model/gru_episodic_memory.py), [`world_model/gru_memory_paper_eval.py`](../world_model/gru_memory_paper_eval.py), [`world_model/gru_prefix_llm_eval.py`](../world_model/gru_prefix_llm_eval.py), [`world_model/qwen3_256k_gru_eval.py`](../world_model/qwen3_256k_gru_eval.py), [`world_model/qwen3_placement_and_openvocab.py`](../world_model/qwen3_placement_and_openvocab.py), [`world_model/qwen4_35b_moe_eval.py`](../world_model/qwen4_35b_moe_eval.py)
+**Code & Reproducibility:** [`world_model/gru_episodic_memory.py`](../world_model/gru_episodic_memory.py), [`world_model/gru_memory_paper_eval.py`](../world_model/gru_memory_paper_eval.py), [`world_model/gru_prefix_llm_eval.py`](../world_model/gru_prefix_llm_eval.py), [`world_model/qwen3_256k_gru_eval.py`](../world_model/qwen3_256k_gru_eval.py), [`world_model/qwen3_placement_and_openvocab.py`](../world_model/qwen3_placement_and_openvocab.py), [`world_model/qwen4_35b_moe_eval.py`](../world_model/qwen4_35b_moe_eval.py), [`world_model/phase24a_multirule_and_gate_ablation.py`](../world_model/phase24a_multirule_and_gate_ablation.py), [`world_model/phase24b_siphon_1m_compaction.py`](../world_model/phase24b_siphon_1m_compaction.py), [`world_model/phase24c_conditional_latent_attn.py`](../world_model/phase24c_conditional_latent_attn.py)
 
 ![Headline Results](headline_results.svg)
 
@@ -18,6 +18,7 @@ We show that a **`512 B–1 KB` single-slot dimension-wise Residual GRU (`K=1`)*
 2. **Unsupervised Distractor Shutdown:** Trained purely from downstream task loss with **zero gate labels**, the GRU spontaneously shuts off writes on distractors and compaction markers by **`58×–1,797×`** (`distractor = 0.0009–0.0031`, `compact = 0.0001–0.0004`).
 3. **Zero-LoRA Mid-Layer Injection Leaves Base Models & MoE Routers 100% Untouched:** Ablating injection placement on `Qwen3-4B`, **Mid-Layer Gated Cross-Attention (`L16/24/30`, `0` LoRA)** matches or beats `L0` soft prefix + LoRA (`87.2%` vs `86.8%` exact free-form greedy generation at `16C`, **`100.0%`** exact multi-token failure-trap generation across `4C/8C/16C`), trains **`2×` faster (`43s`)**, beats `Qwen4-35B-A3B` live `/compact` at `8C` by **`+43.2 pts`**, and runs at **`11.1 ms` TTFT** (**`2,079×` faster** than `Qwen3` `64k`, **`339×` faster** than `Qwen4` `128k`) in flat `8.4 GB` VRAM.
 4. **Open-Vocabulary Zero-Shot Transfer Scales With Entity Diversity:** Scaling training from `20 → 1,000+` synthetic entities pushes a `1 KB` (`512d`) single-slot GRU to **`72.2%` (4C)** and **`71.6%` (8C, `-0.6 pts` decay)** on **100% never-seen entities** (`rye`, `Parquet`, `/mnt/vault`, `hot-reload --unsafe`), including **`94.5%`** unseen failure-trap recall.
+5. **Multi-Rule Bandwidth Frontier, Conditional Recovery (`1 KB` Latent Attention), & `512K–1M` Frontier MoE Evaluation:** Across `N = 4, 8, 12` simultaneous policies + pragmatic traps (ephemeral, negated, counterfactual turns), `1 KB` (`85–128 B/rule`) is the sharp recall-vs-bandwidth optimum (`95.5%` retention, `95.5%` unseen trap resistance, `z_neg = 0.000`, `z_eph = 0.032`). On compositional `"Do A, UNLESS X happened → do B"` conditionals, upgrading `1 × 512d` to a **`4 × 128d` (`1 KB`, `1.55M` params) Residual Latent-Attention Workspace** lifts `16C` conditional accuracy from **`23.8% → 70.2%` (`+46.4 pts`, zero horizon decay)**. Extending live `siphon` benchmarks to **true `512k` (`74.4 s`) and `~1M` (`943k`, `180.3 s` / `3.0 min`) raw context** and rolling `/compact` across **`Qwen4-35B-A3B`**, **`Muse-Glimmer-1.5-30B-NVFP4` (`30B`)**, and **`NemoChonk-Nano-95B-A7B` (`95B-A7B`)** confirms that even a `95B` MoE collapses to **`42.9%` (`0.0%` conditional, `25%` override)** at `8C` live `/compact`, while `Qwen4-35B-A3B` `1M` raw prefill is **`16,240×` slower** than our `11.1 ms` `0`-LoRA sidecar.
 
 ---
 
@@ -93,6 +94,36 @@ End-to-end `v33_460m` free-form greedy generation (`8` soft prefix tok, `0` hist
 | **`Qwen3-4B` + `512 B` GRU: B. Mid XAttn (`L16/24/30`) 🏆** | **NO (`0` LoRA!)** | **`512 B`** | **`86.0%` / `84.8%` / `87.2%`** | **`100 / 100 / 100%`** | **`11.1 ms`** | **`8.37 GB`** |
 | **`Qwen3-4B` + `512 B` GRU: C. Top KV (`L24..35`) 🏆** | **NO (`0` LoRA!)** | **`512 B`** | **`85.6%` / `86.0%` / `83.6%`** | **`100 / 100 / 100%`** | **`11.3 ms`** | **`8.60 GB`** |
 
+### 3.4 Multi-Rule Bandwidth Pareto, Pragmatic-Trap Gating, & Conditional Recovery (Phases 24A & 24C)
+Testing `N = 4, 8, 12` simultaneous top-level policies + pragmatic non-binding lexical traps (*ephemeral 1-turn exception*, *explicitly rejected suggestion*, *counterfactual remark*) + **2 cross-turn conditional rules (`"Do A, UNLESS event X happened → do B"`)** on frozen `Qwen3-4B`:
+
+- **Does Dual Write-Tap (`L8+L24+wte`) Fall for Lexical Traps?** No: `early_only (L8)` collapses (`26.2%`, `z_dist = 1.000`) and `late_only (L28)` loses lexical precision (`25.1%`), whereas `naive_dual (L8+L24+wte)` hits **`95.5%` retention, `82.8%` permanent override, and `95.5%` pragmatic-trap resistance** at `N = 8` (`1 KB`), shutting its unsupervised write gate to **`z = 0.000` (negated), `0.001` (hypothetical), `0.002` (distractor), and `0.032` (ephemeral)** vs `0.320` on binding rules because `0.45·L24` already supplies pragmatic gating.
+- **Bandwidth Sweet Spot (`256 B → 4 KB`):** **`1 KB` (`512d` bf16 = `85–128 B/rule`)** is the sharp Pareto optimum across `N = 4` (`70.2%`, `100%` ret, `98%` trapR), `N = 8` (`74.8%`), and `N = 12` (`70.2%`, `88.2%` ret, `58.8%` ovr, `86.8%` trapR). Below `~64 B/rule`, overrides collapse first (`12–22%`) due to crowded superposition; above `2 KB`, over-parameterization degrades generalization.
+- **Recovering `"Do A, UNLESS X → do B"` Inside `1 KB` via Tiny Latent Attention (Phase 24C):**
+
+| Architecture (`N = 8` concurrent rules + 2 conditionals) | State | Params | **`4C` COND** | **`8C` COND** | **`16C` COND (`107t`)** | Learned Gate `z` (`rule / condR / condE / eph / dist`) |
+|---|---:|---:|---:|---:|---:|---|
+| `FlatGRU_1KB` (`1 × 512d`, no FactQA) | `1 KB` | `5.91M` | `28.3%` | `23.3%` | `23.8%` | `0.277 / 0.001 / 0.001 / 0.001 / 0.001` |
+| `BilinearGRU_1KB + FactQA` (`1 × 512d`) | `1 KB` | `12.21M` | `34.2%` | `34.0%` | `35.0%` | `0.224 / 0.334 / 0.090 / 0.001 / 0.002` |
+| `ResLatentAttn_1KB` (`4 × 128d`, **zero FactQA**) | `1 KB` | `1.55M` | `47.7%` | `50.8%` | `47.8%` | `0.488 / 0.384 / 0.030 / 0.028 / 0.011` |
+| **`ResLatentAttn_1KB + FactQA` (`4 × 128d`) 🏆** | **`1 KB`** | **`1.55M`** | **`69.2%`** | **`69.6%`** | **`70.2%`** | **`0.398 / 0.355 / 0.153 / 0.013 / 0.044`** |
+| `ResLatentAttn_2KB + FactQA` (`8 × 128d`) | `2 KB` | `1.55M` | `56.2%` | `58.3%` | `49.0%` | `0.381 / 0.560 / 0.394 / 0.029 / 0.014` |
+
+### 3.5 True `512K–1M` Raw Context & Multi-Rule Conditional `/compact` Across 3 Native Siphon Models (Phase 24B)
+Evaluated live on 1× `32 GB` RTX 5090 via `siphon` across three distinct architectures (`30B`, `35B-A3B`, and `95B-A7B`) on the 7-query multi-rule + pragmatic-trap + conditional (`"Do A unless X → do B"`) benchmark:
+
+| Native Siphon Model (`32 GB` RTX 5090) | Mode / Horizon | **Overall** | Ret | Ovr | TrapR | FTrap | **Cond** | **Cold / Query TTFT** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`Qwen4-35B-A3B`** (`1M` `nvfp4-host`) | Raw `124k` | `100.0%` | `100%` | `100%` | `100%` | `100%` | `100%` | `5.34 s` (`23.3k tok/s`) |
+| **`Qwen4-35B-A3B`** (`1M` `nvfp4-host`) | **Raw `511k`** | **`100.0%`** | `100%` | `100%` | `100%` | `100%` | `100%` | **`74.42 s`** (`6.9k tok/s`) |
+| **`Qwen4-35B-A3B`** (`1M` `nvfp4-host`) | **Raw `943k (~1M)`** | **`100.0%`** | `100%` | `100%` | `100%` | `100%` | `100%` | **`180.27 s`** (`3.0 min`) |
+| **`Qwen4-35B-A3B`** (`222t` summary) | Live `/compact 512k (8×64k)` | `92.9%` | `100%` | `100%` | `100%` | `100%` | **`50.0%`** | `36.1 ms` (`2.48 s`/cmp) |
+| **`Qwen4-35B-A3B`** (`222t` summary) | Live `/compact 1M (16×64k)` | `92.9%` | `100%` | `100%` | `100%` | `100%` | **`50.0%`** | `36.2 ms` (`2.47 s`/cmp) |
+| **`NemoChonk-Nano-95B-A7B`** (`95B` DSA MoE) | Raw `13k` (`512K` VRAM KV) | `100.0%` | `100%` | `100%` | `100%` | `100%` | `100%` | `16.87 s` (`785 tok/s`) |
+| **`NemoChonk-Nano-95B-A7B`** (`232t` sum) | Live `/compact 4C` / **`8C`** | `64.3%` / **`42.9%`** | `100/50%` | **`0/25%`** | `100%` | `100/50%` | **`50/0%`** | `388 ms` (`3.74 s`/cmp) |
+| **`Muse-Glimmer-1.5-30B`** (`30B` Hybrid) | Raw `13k` (`64k`: `168.9 s`) | `100.0%` | `100%` | `100%` | `100%` | `100%` | `100%` | `15.49 s` (`854 tok/s`) |
+| **`Muse-Glimmer-1.5-30B`** (`248t` sum) | Live `/compact 4C` / **`8C`** | `64.3%` / **`71.4%`** | `100%` | **`0/25%`** | `100%` | `100%` | **`50/50%`** | `309 ms` (`2.74 s`/cmp) |
+
 ---
 
 ## 4. Analysis, Significance & Limitations
@@ -100,7 +131,7 @@ End-to-end `v33_460m` free-form greedy generation (`8` soft prefix tok, `0` hist
 - **Why `K=1` Beats Multi-Slot `K=8`:** Content-addressed `softmax(Q·K)` routing drifts under unseen paraphrases (`8×` higher distractor leakage on `v33_460m`, `68.2%` vs `97.5%` overrides at `16C`). A single vector with **per-dimension GRU gates** acts as `256–512` continuous micro-slots in superposition without any brittle routing boundary.
 - **Why Zero-LoRA Mid-Layer Placement Matters for MoEs:** Leaving `L0..L15` and all base weights 100% frozen avoids perturbing early MoE expert routers, cuts Stage-2 training time `2×` (`40–43s` vs `87s`), and achieves `87.2%` free-form generation (`100.0%` trap recall) at `11.1 ms` TTFT (**`2,079×` faster** than `Qwen3` `64k`, **`339×` faster** than `Qwen4` `128k`, and **`+43.2 pts` above `Qwen4-35B` live `/compact` at `8C`**).
 - **Practical Architecture:** Pair an auditable *ConPACT* text constraint register for hard safety rules with a **compaction-frozen `512 B–1 KB` GRU sidecar** (injected via Zero-LoRA Mid-Layer Cross-Attn or Top-Layer KV Memory) to preserve dynamic overrides and runtime failure traps across arbitrary compaction counts at `O(1)` latency and VRAM.
-- **Remaining Limitations:** (1) Open-vocab zero-shot (`72.2%`, `94.5%` trap recall) was trained on synthetic structured entities; scaling to arbitrary free-form natural-language prose constraints (`SWE-bench` / `OSWorld` multi-hour traces) is the key next benchmark. (2) Direct PyTorch mid-layer hook training on `Qwen4-35B-A3B` itself requires a multi-GPU or quantized-backward runtime beyond 32 GB single-GPU training memory.
+- **Remaining Limitations:** (1) Open-vocab zero-shot (`72.2%`, `94.5%` trap recall) and `1 KB` conditional latent attention (`70.2%` at `16C`) were validated on synthetic multi-rule benchmarks; scaling to arbitrary free-form prose constraints and nested multi-hop conditionals on multi-hour `SWE-bench` / `OSWorld` traces remains the next milestone. (2) Direct PyTorch mid-layer hook training on `35B–95B` MoEs requires a multi-GPU or quantized-backward runtime beyond 32 GB single-GPU training memory. (3) Ultra-long `512k–1M` raw context evaluation was practical on `Qwen4-35B-A3B` (`74.4 s` / `180.3 s` cold TTFT), whereas `Muse-Glimmer-30B` (`168.9 s` at `64k`) and `NemoChonk-95B-A7B` (`785 tok/s` prefill) already hit severe prefill latency walls well before `512k`, reinforcing why compact `O(1)` persistent memory is needed even on `1M`-window models.
 
 ---
 

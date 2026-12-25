@@ -831,3 +831,28 @@ Tested whether a native `256k`-context production model (`Qwen/Qwen3-4B-Instruct
 | **`Qwen3-4B` + `512 B` GRU: C. Top-Layer KV (`L24..35`) 🏆** | **NO (`0` LoRA!)** | **`39.6s`** | **`85.6%` / `86.0%` / `83.6%`** | **`100 / 100 / 100%`** | **`11.3 ms`** | **`8.60 GB`** |
 
 - **Landmark Takeaways:** (1) Even a `35B-A3B` `1M`-context Hybrid GDN+QSA MoE (`100%` raw at `128k`) loses `-56 pts` under real live `/compact` (`44.0%` at `8C`). (2) **Zero-LoRA Mid-Layer Gated Cross-Attention (`L16/24/30`)** on `Qwen3-4B` leaves early layers & MoE routers 100% untouched, trains `2×` faster (`43s`), hits **`87.2%`** exact free-gen (`100.0%` trap recall) at `16C` (`107` turns) in **`11.1 ms`** (`2,079×` faster than `Qwen3` `64k`, `339×` faster than `Qwen4` `128k`, `+43.2 pts` over `Qwen4-35B` live `/compact`). (3) Scaling training diversity to `1,000+` entities cracked the zero-shot ceiling (`72.2%` 4C / `71.6%` 8C on 100% never-seen entities, **`94.5%`** unseen trap recall).
+
+### Phase 24 — Multi-Rule Conditional Governance, Write-Tap Pragmatic Trap Ablation, Latent-Attention Conditional Recovery, and True `512K–1M` Context Compaction Across 30B–95B Siphon Models (`2026-12-25`)
+- **Scripts:** [world_model/phase24a_multirule_and_gate_ablation.py](world_model/phase24a_multirule_and_gate_ablation.py), [world_model/phase24b_siphon_1m_compaction.py](world_model/phase24b_siphon_1m_compaction.py), [world_model/phase24c_conditional_latent_attn.py](world_model/phase24c_conditional_latent_attn.py)
+- **Phase 24A — Write-Tap Pragmatic Trap Ablation (`Qwen3-4B`, `N = 8` concurrent rules + ephemeral/negated/hypothetical traps, `1 KB` GRU):**
+  - `early_only (L8)` collapsed (`26.2%`, `z_dist=1.000`); `late_only (L28)` alone lost lexical grounding (`25.1%`, `z=0.995`).
+  - **`naive_dual (L8+L24+wte)`** did **not** fall for lexical traps: **`74.8%` overall at `4C`** (`95.5%` retention, `82.8%` permanent override, **`95.5%` unseen pragmatic-trap resistance**, `73.0%` at `16C`) with unsupervised gate shutdown **`z = 0.000` (negated), `0.001` (hypothetical), `0.002` (distractor), `0.032` (ephemeral)** vs `0.320` on binding rules (because `0.45*L24` already provides semantic priority/negation/lifetime gating). `decoupled (L28 -> gate)` reached `63.1%` (`90.2%` trap resistance, `z_eph=0.022`).
+- **Phase 24A — Recall vs. Bandwidth Pareto Sweep (`N = 4, 8, 12` concurrent rules × `256 B → 4 KB`):**
+  - **`1 KB` (`512d` bf16 = `85–128 B/rule`)** is the sharp Pareto optimum across all rule counts:
+    - `N = 4`: `256B = 47.9%` → `512B = 65.4%` → **`1 KB = 70.2%` (`73.2%` @ 8C, `100%` ret, `98%` trapR)** → `4 KB = 72.4%`.
+    - `N = 8`: `256B = 59.0%` → **`1 KB = 74.8%`** → `2 KB = 68.6%` → `4 KB = 63.0%`.
+    - `N = 12`: `256B = 59.4%` (`ret=89.2%`, `ovr=12.3%`) → `512B = 61.5%` → **`1 KB (85.3 B/rule) = 70.2%` (`ret=88.2%, ovr=58.8%, trapR=86.8%`, `65.4%` @ 16C)** → `4 KB = 53.1%`.
+  - Below `~64 B/rule`, retention (`89–93%`) and trap resistance (`90–95%`) hold while permanent overrides collapse (`12–22%`).
+- **Phase 24C — Recovering Compositional Conditionals (`"Do A, UNLESS X happened → do B"`) Inside `1 KB` via Latent Attention:**
+  - Single-vector `FlatGRU_1KB (1×512d)` (`23.8%` at `16C`) and `BilinearGRU_1KB + FactQA (1×512d)` (`35.0%` at `16C`) fail cross-turn conditionals because a single pooled vector blends `default=A` and `fallback=B` in the rule turn.
+  - **`ResLatentAttn_1KB` (`4 × 128d = 1,024 B`, `1.55M` params — `4×` fewer than `FlatGRU`):** token-level Cross-Attention write + per-slot GRU gate + Zero-Init 2-Layer Transformer Reasoning over `[Z_0..Z_3, q_vec]`:
+    - Without FactQA: **`47.7%` (4C) / `50.8%` (8C) / `47.8%` (16C)** (`+24 pts` over `FlatGRU` at `16C`).
+    - With realistic factual event QA during training (zero gate labels): **`69.2%` (4C) / `69.6%` (8C) / `70.2%` (16C)** (**`+46.4 pts` at `16C`, zero decay across 16 compactions**, `z: rule=0.398, condR=0.355, condE=0.153` vs `eph=0.013, neg=0.011, dist=0.044`), beating `8 × 128d (2 KB)` (`49.0%` at `16C`) due to lower routing drift.
+- **Phase 24B — True `512K–1M` Raw Context & Multi-Rule Conditional `/compact` Across 3 Native Siphon Models (RTX 5090):**
+  - **`Qwen4-35B-A3B` (`--kv nvfp4-host`, `1M` capacity, `6.98 GiB` VRAM free):**
+    - Raw `124k`: **`100.0%`** in **`5.34 s`** (`23,259 tok/s`).
+    - Raw `511k`: **`100.0%`** in **`74.42 s`** (`6,865 tok/s`).
+    - Raw `943k (~1M)`: **`100.0%`** in **`180.27 s` (`3.0 min` cold TTFT, `5,234 tok/s`)**.
+    - Live `/compact` `512k (8×64k, 222t sum)` & `1M (16×64k, 222t sum)`: **`92.9%`** (`36.1 ms` query TTFT, `4,994×` faster than `1M` raw), with **conditional rules breaking first (`100% → 50.0%`)**.
+  - **`NemoChonk-Nano-95B-A7B` (`72L` DSA MoE, `512K` VRAM NVFP4 KV):** Raw `13k = 100.0%` (`16.87 s`, `785 tok/s`); Live `/compact 4C = 64.3%` (`ovr=0%, cond=50%`); **Live `/compact 8C = 42.9%` (`ret=50%, ovr=25%, ftrap=50%, cond=0.0%`)** (`388 ms` query TTFT).
+  - **`Muse-Glimmer-1.5-30B-NVFP4` (`52L` Hybrid Sliding+Global, `1M` VRAM NVFP4 KV in `3.73 GiB`):** Raw `13k = 100.0%` (`15.49 s`, `854 tok/s`; `64k` cold prefill `168.9 s`, `~380 tok/s`); Live `/compact 4C = 64.3%` (`ovr=0%, cond=50%`), **`8C = 71.4%` (`ovr=25%, cond=50%`)** (`309 ms` query TTFT).
