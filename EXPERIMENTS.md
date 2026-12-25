@@ -807,3 +807,27 @@ Tested whether a native `256k`-context production model (`Qwen/Qwen3-4B-Instruct
 | **`Ours 512 B GRU` → `8` Prefix Free-Gen (`0` hist) 🏆** | **`8` soft tok** | **`512 B`** | **`44.0% / 46.4% / 43.2%`** *(4C/8C/16C)* | `19.0 / 66.0 / 62.0%` (8C) | **`13.3 ms`** | **`8.20 GB`** |
 
 - **Takeaways:** (1) Even on a `256k`-native `4B` model, raw uncompacted context hits `23.1 s` TTFT at `64k` and OOMs a `32 GB` RTX 5090 at `128k`, while real live `/compact` collapses to `6.7%` at `8C` (`0.0%` Turn-0 retention). (2) Our `512 B` single-slot Residual GRU cleanly replicates across a `9×` larger production backbone (`97.7%` 4C / `93.3%` 8C / `88.8%` 16C, beating `G-MemLLM K=8` with `8×` less state), cuts TTFT **`1,735×`** vs raw `64k` (`13.3 ms` vs `23.1 s`) at flat `8.20 GB` VRAM, beats live `/compact` **`6.9×`** at `8C` (`46.4%` vs `6.7%`), and learns the exact same unsupervised gate shutdown (`override=0.1797` vs `distractor=0.0031`, `compact=0.0001` — `1,797×` drop).
+
+---
+
+### Phase 23 — Placement Ablation (`0`-LoRA Mid-Layer Cross-Attn / Top-KV), `1,000`-Entity Open-Vocab Scaling & `Qwen4-35B-A3B` (`1M` MoE) Validation 🏆🏆🏆
+
+#### A. Write-Tap (`L8` vs `L24` vs `L8+L24`) & `1,000`-Entity Open-Vocab Zero-Shot Scaling (`world_model/qwen3_placement_and_openvocab.py`)
+| Experiment (`Qwen3-4B`, Single-Slot `K=1` GRU) | Train Entities | State | **4C** | **8C** | **16C (`107t`)** | **Zero-Shot `4C` / `8C` (100% Never-Seen)** |
+|---|---:|---:|---:|---:|---:|---:|
+| Write-Tap `L8` (Early Lexical) | `20` | `512 B` | `91.3%` (`ret 100%`) | `90.6%` | `89.6%` | `40.2%` / — |
+| Write-Tap `L24` (Late Semantic) | `20` | `512 B` | `95.1%` (`ovr 96.8%`) | `92.2%` | `88.1%` | `44.8%` / — |
+| **Dual Tap `L8 + L24 + wte` 🏆** | `20` | `512 B` | **`99.3%`** | **`98.5%`** | **`95.0%`** | **`51.7%`** / — |
+| Open-Vocab `1,000+` Entities (`512 B`, frozen compact) | `1,000+` | `512 B` | — | — | — | **`64.3%` / `59.8%`** |
+| **Open-Vocab `1,000+` Entities (`1 KB`, frozen compact) 🏆** | **`1,000+`** | **`1 KB`** | — | — | — | **`72.2%` / `71.6%`** *(Unseen Trap: **`94.5%`**!)* |
+
+#### B. Injection Placement Ablation on `Qwen3-4B` (`0` History Tokens) & `Qwen4-35B-A3B` (`1M` Hybrid MoE via `siphon`, `world_model/qwen4_35b_moe_eval.py`)
+| Model & Mode (`32 GB` RTX 5090) | Base Modified? | Stage-2 Train | **Accuracy (`4C / 8C / 16C` or Raw)** | **Trap Recall** | **TTFT** | **VRAM** |
+|---|---|---:|---|---:|---:|---:|
+| `Qwen4-35B-A3B` (`1M` MoE) Raw `4k / 32k / 64k / 128k` | Frozen | — | `100.0 / 100.0 / 97.5 / 100.0%` | `100%` | `105 ms → 3,767 ms` | `25.3 GB` |
+| `Qwen4-35B-A3B` Real Live `/compact` (`4C` / `8C`) | Frozen | — | **`66.0%` / `44.0%`** (`-56 pts`!) | `60% / 40%` | `32.2 ms` | `25.3 GB` |
+| `Qwen3-4B` + `512 B` GRU: **A. `L0` Prefix + `r=16` LoRA** | Yes (`r=16`) | `87.4s` | **`87.6%` / `88.0%` / `86.8%`** | **`100 / 100 / 100%`** | `13.1 ms` | `8.34 GB` |
+| **`Qwen3-4B` + `512 B` GRU: B. Mid-Layer XAttn (`L16/24/30`) 🏆** | **NO (`0` LoRA!)** | **`43.0s`** | **`86.0%` / `84.8%` / `87.2%`** | **`100 / 100 / 100%`** | **`11.1 ms`** | **`8.37 GB`** |
+| **`Qwen3-4B` + `512 B` GRU: C. Top-Layer KV (`L24..35`) 🏆** | **NO (`0` LoRA!)** | **`39.6s`** | **`85.6%` / `86.0%` / `83.6%`** | **`100 / 100 / 100%`** | **`11.3 ms`** | **`8.60 GB`** |
+
+- **Landmark Takeaways:** (1) Even a `35B-A3B` `1M`-context Hybrid GDN+QSA MoE (`100%` raw at `128k`) loses `-56 pts` under real live `/compact` (`44.0%` at `8C`). (2) **Zero-LoRA Mid-Layer Gated Cross-Attention (`L16/24/30`)** on `Qwen3-4B` leaves early layers & MoE routers 100% untouched, trains `2×` faster (`43s`), hits **`87.2%`** exact free-gen (`100.0%` trap recall) at `16C` (`107` turns) in **`11.1 ms`** (`2,079×` faster than `Qwen3` `64k`, `339×` faster than `Qwen4` `128k`, `+43.2 pts` over `Qwen4-35B` live `/compact`). (3) Scaling training diversity to `1,000+` entities cracked the zero-shot ceiling (`72.2%` 4C / `71.6%` 8C on 100% never-seen entities, **`94.5%`** unseen trap recall).
