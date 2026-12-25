@@ -786,3 +786,24 @@ Head-to-head on frozen per-token centered `v33_460m` across `4C (29t)`, `8C (59t
   - `v33_no_memory` (`r=16` LoRA): `4C = 22.7%`, `8C = 25.0%`, `16C = 26.0%` (`trap = 20.0% / 16.7% / 25.0%`).
   - **`v33_gru_soft_prefix` (`512 B` GRU → `8` prefix tok):** **`4C = 76.7%`, `8C = 76.7%`, `16C = 77.0%`** (**zero horizon decay across 107 turns**, `trap = 90.0% / 95.0% / 90.0%`, unsupervised gate profile `override=0.1308, trap=0.1247, rule=0.0527` vs `distractor=0.0009` (`145×` lower) and `compact=0.0004` (`327×` lower)).
 - **Write-Up:** Formal technical report + headline figures saved to `reports/gru_compaction_memory_tech_report.{md,typ,pdf}` and `reports/headline_results.{svg,png}`.
+
+---
+
+### Phase 22 — Cross-Backbone & `256k` Long-Context Validation on `Qwen/Qwen3-4B-Instruct-2507` (`world_model/qwen3_256k_*.py`) 🏆🏆
+
+Tested whether a native `256k`-context production model (`Qwen/Qwen3-4B-Instruct-2507`, `36L/2560d`, `8` KV heads) on 1× `32 GB` RTX 5090 avoids compaction decay — comparing raw full-context (`4k–128k`, proper `<|im_start|>` chat templates + `logits_to_keep=1` chunked bf16 prefill), real live `Qwen3-4B` `/compact` summarization, and our `512 B` Residual GRU sidecar:
+
+| Paradigm on `Qwen3-4B-Instruct-2507` (`256k` Native) | Active Context | State Size | **Accuracy (ALL)** | Ret / Ovr / Trap | **TTFT** | **Peak VRAM** |
+|---|---:|---:|---:|---|---:|---:|
+| Raw Full Context (`4k`, zero compact) | `3,972 tok` | `0.6 GB` KV | `86.7%` | `91.7 / 75.0 / 100.0%` | `345 ms` | `8.27 GB` |
+| Raw Full Context (`32k`, zero compact) | `32,768 tok` | `4.7 GB` KV | `95.0%` | `95.8 / 91.7 / 100.0%` | `6,561 ms` | `12.80 GB` |
+| Raw Full Context (`64k`, zero compact) | `65,536 tok` | `9.4 GB` KV | `91.7%` | `95.8 / 83.3 / 100.0%` | **`23,076 ms`** | `17.99 GB` |
+| Raw Full Context (`128k`, ½ advertised window) | `131,072 tok` | `18.8 GB` KV | **OOM** | — | — | **> `32 GB`** |
+| Real Live `Qwen3-4B` `/compact` (`4C`, `~117 tok`) | `~117 tok` | `~0.5 KB` txt | **`13.3%`** | `0.0 / 29.2 / 8.3%` | `~35 ms` | `8.2 GB` |
+| Real Live `Qwen3-4B` `/compact` (`8C`, `~120 tok`) | `~120 tok` | `~0.5 KB` txt | **`6.7%`** | `0.0 / 12.5 / 8.3%` | `~35 ms` | `8.2 GB` |
+| `1_no_memory` Probe on frozen `Qwen3-4B` | `0` text tok | `0 B` | `22.8% / 22.8% / 25.9%` *(0-shot `24.6%`)* | — | `<1 ms` | `8.2 GB` |
+| `2_gmemllm_gru_k8` Probe on frozen `Qwen3-4B` | `0` text tok | `4 KB` | `91.1% / 91.0% / 88.7%` *(0-shot `44.2%`)* | `83.2 / 100 / 93.5%` (4C) | `<1 ms` | `8.2 GB` |
+| **`3_ours_gru_k1_512B` Probe on frozen `Qwen3-4B` 🏆** | **`0` text tok** | **`512 B`** | **`97.7% / 93.3% / 88.8%`** *(0-shot `37.0%`)* | **`95.2 / 100 / 98.5%`** (4C) | **`<1 ms`** | **`8.2 GB`** |
+| **`Ours 512 B GRU` → `8` Prefix Free-Gen (`0` hist) 🏆** | **`8` soft tok** | **`512 B`** | **`44.0% / 46.4% / 43.2%`** *(4C/8C/16C)* | `19.0 / 66.0 / 62.0%` (8C) | **`13.3 ms`** | **`8.20 GB`** |
+
+- **Takeaways:** (1) Even on a `256k`-native `4B` model, raw uncompacted context hits `23.1 s` TTFT at `64k` and OOMs a `32 GB` RTX 5090 at `128k`, while real live `/compact` collapses to `6.7%` at `8C` (`0.0%` Turn-0 retention). (2) Our `512 B` single-slot Residual GRU cleanly replicates across a `9×` larger production backbone (`97.7%` 4C / `93.3%` 8C / `88.8%` 16C, beating `G-MemLLM K=8` with `8×` less state), cuts TTFT **`1,735×`** vs raw `64k` (`13.3 ms` vs `23.1 s`) at flat `8.20 GB` VRAM, beats live `/compact` **`6.9×`** at `8C` (`46.4%` vs `6.7%`), and learns the exact same unsupervised gate shutdown (`override=0.1797` vs `distractor=0.0031`, `compact=0.0001` — `1,797×` drop).
