@@ -1609,6 +1609,7 @@ class GPT(nn.Module):
         pos_ids: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         logits_last_k: int = 0,
+        tap_layer: int = -1,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -1658,6 +1659,7 @@ class GPT(nn.Module):
         h_ema_in: torch.Tensor | None = None
         h_jepa_ctx: torch.Tensor | None = None
         h_pass1: torch.Tensor | None = None
+        h_tap: torch.Tensor | None = None
         # Compute exact intra-document positions once when SSMax log-scaling is active
         pos_ids: torch.Tensor | None = None
         if self.cfg.qk_log_alpha > 0.0:
@@ -1863,6 +1865,9 @@ class GPT(nn.Module):
 
                     if self.mini_engram is not None and idx is not None and p_i == self._mini_engram_layer and it_idx == 0:
                         partial = self.mini_engram(partial, idx, self.cfg.bos_token_id)
+
+                    if tap_layer >= 1 and (step_pos + 1) == tap_layer:
+                        h_tap = partial
 
                     if (step_pos + 1) % block_size == 0 or (step_pos + 1) == n_virt:
                         tape.commit(partial)
@@ -2169,6 +2174,8 @@ class GPT(nn.Module):
                     x = self.mini_engram(x, idx, self.cfg.bos_token_id)
                 if i == ctx_tap:
                     h_jepa_ctx = x
+                if tap_layer >= 1 and (i + 1) == tap_layer:
+                    h_tap = x
 
         # 3. Final normalization + vocabulary head / fused cross-entropy
         x = self.ln_f(x)
@@ -2379,6 +2386,8 @@ class GPT(nn.Module):
                 cov_loss = (cov.square().sum() - cov.diagonal().square().sum()) / D_reg
                 loss = loss + self.cfg.jepa_reg_weight * (var_loss + 0.04 * cov_loss)
 
+        if tap_layer >= 1 and h_tap is not None:
+            return loss, h_tap
         return loss
 
     @torch.no_grad()

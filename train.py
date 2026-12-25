@@ -116,6 +116,15 @@ class TrainConfig:
     jepa_ema_decay: float = 0.996
     jepa_diff_depth: int = 3
     jepa_diff_samples: int = 2
+    pk_teacher: str = ""               # HF model ID for Cross-Tokenizer Plato's Key Distillation (e.g. google/gemma-4-E2B)
+    pk_teacher_layer: int = 15         # Frozen teacher tap layer (1-indexed; 15/35 = 43% depth on Gemma-4-E2B)
+    pk_tap_layer: int = 6              # Student tap layer (1-indexed; e.g. 6/12 = 50% depth)
+    pk_mode: str = "ortho"             # "ortho" (Plato's Key Procrustes SVD) or "linear" (FitNets ablation)
+    pk_weight: float = 0.5             # Loss weight for Plato's Key distillation objective
+    pk_micro_count: int = 1            # Number of micro-batches per optimizer step to run teacher alignment on
+    pk_max_seqs: int = 0               # Optional cap on sequences per active micro-batch (0 = full micro_batch_size)
+    pk_ema_decay: float = 0.90         # EMA decay for Procrustes cross-covariance matrix
+    pk_warmup_steps: int = 20          # Linear warmup steps for pk_weight while R locks in
     use_moe: bool = False
     moe_num_experts: int = 8
     moe_top_k: int = 2
@@ -587,6 +596,28 @@ def train(cfg: TrainConfig) -> None:
             device=device,
             seed=cfg.seed,
         )
+        pk_distiller = None
+        if cfg.pk_teacher:
+            from ple.platos_distill import PlatosKeyDistiller
+
+            pk_distiller = PlatosKeyDistiller(
+                teacher_hf=cfg.pk_teacher,
+                teacher_layer=cfg.pk_teacher_layer,
+                student_dim=cfg.n_embd,
+                device=device,
+                mode=cfg.pk_mode,
+                ema_decay=cfg.pk_ema_decay,
+                warmup_steps=cfg.pk_warmup_steps,
+            )
+            cal_loader = MixedTokenLoader(
+                batch_size=cfg.micro_batch_size,
+                seq_len=cfg.seq_len,
+                weights=s1_weights,
+                device=device,
+                seed=cfg.seed + 999,
+            )
+            pk_distiller.calibrate(cal_loader, n_batches=4, max_seqs_per_batch=min(8, cfg.micro_batch_size))
+            del cal_loader
         data_iter = iter(loader)
         in_stage2 = False
         cooldown_start = 1.0 - cfg.cooldown_frac
@@ -642,18 +673,31 @@ def train(cfg: TrainConfig) -> None:
 
             # Gradient accumulation over micro-batches (cache MXFP8 weights across accum micro-batches)
             optimizer.zero_grad(set_to_none=True)
+            if pk_distiller is not None:
+                pk_distiller.zero_grad()
             loss_accum = torch.zeros((), device=device)
+            pk_micros = min(cfg.pk_micro_count, grad_accum_steps) if pk_distiller is not None else 0
+            pk_w_eff = (cfg.pk_weight * pk_distiller.warmup_mult(step)) if pk_distiller is not None else 0.0
             with mxfp8_weight_cache(enabled=fp8_active and grad_accum_steps > 1):
-                for _ in range(grad_accum_steps):
+                for mb_i in range(grad_accum_steps):
                     x, y, _ = next(data_iter)
+                    use_pk_mb = pk_distiller is not None and mb_i < pk_micros
                     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_cuda):
-                        loss = model(x, y, reduction="mean")
+                        if use_pk_mb:
+                            loss, h_tap = model(x, y, reduction="mean", tap_layer=cfg.pk_tap_layer)
+                        else:
+                            loss = model(x, y, reduction="mean")
                         scaled_loss = loss / grad_accum_steps
+                    if use_pk_mb:
+                        loss_pk = pk_distiller.compute_loss(h_tap, x, step=step, max_seqs=cfg.pk_max_seqs)
+                        scaled_loss = scaled_loss + (pk_w_eff / float(pk_micros)) * loss_pk
                     scaled_loss.backward()
                     loss_accum += loss.detach() / grad_accum_steps
 
             grad_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip).item()
             optimizer.step()
+            if pk_distiller is not None:
+                pk_distiller.step_optimizer(lr_mult)
             if model_cfg.use_jepa and model_cfg.jepa_ema_layers > 0:
                 raw_model.update_jepa_ema()
             if model_cfg.use_moe and cfg.moe_bias_lr > 0.0:
@@ -686,10 +730,15 @@ def train(cfg: TrainConfig) -> None:
                 tok_per_s = cfg.total_batch_tokens / max(dt, 1e-6)
                 mfu_pct = 100.0 * (flops_per_token * tok_per_s) / (cfg.gpu_peak_tflops * 1e12)
                 stage_tag = "S2" if in_stage2 else "S1"
+                pk_str = (
+                    f" | pk_cos {pk_distiller.last_cos:.3f} (n={pk_distiller.last_n_aligned})"
+                    if pk_distiller is not None
+                    else ""
+                )
                 print(
                     f"step {step:5d} | {stage_tag} | loss {loss_val:.4f} (ema {ema_loss:.4f}) "
                     f"| lr {lr:.2e} | gnorm {grad_norm:.2f} | {tok_per_s/1e3:6.1f}k tok/s "
-                    f"| mfu {mfu_pct:4.1f}% | {train_elapsed_s:6.1f}s | {total_tokens/1e6:7.1f}M tok"
+                    f"| mfu {mfu_pct:4.1f}% | {train_elapsed_s:6.1f}s | {total_tokens/1e6:7.1f}M tok{pk_str}"
                 )
                 if run is not None:
                     run.log(
@@ -772,6 +821,9 @@ def train(cfg: TrainConfig) -> None:
         print(f"Checkpoint saved to {ckpt_path}")
 
         # 7. Run 6-domain + position-bucketed long-context validation BPB suite
+        if pk_distiller is not None:
+            del pk_distiller
+            pk_distiller = None
         raw_model._active_loop_cap = 0
         if not cfg.skip_eval:
             if use_cuda:
@@ -929,6 +981,15 @@ def parse_args() -> TrainConfig:
     p.add_argument("--jepa-ema-decay", type=float, default=0.996)
     p.add_argument("--jepa-diff-depth", type=int, default=3)
     p.add_argument("--jepa-diff-samples", type=int, default=2)
+    p.add_argument("--pk-teacher", type=str, default="", help="HF teacher for Plato's Key cross-tokenizer distillation")
+    p.add_argument("--pk-teacher-layer", type=int, default=15, help="1-indexed teacher tap layer (default: 15)")
+    p.add_argument("--pk-tap-layer", type=int, default=6, help="1-indexed student tap layer (default: 6)")
+    p.add_argument("--pk-mode", type=str, default="ortho", choices=["ortho", "linear"])
+    p.add_argument("--pk-weight", type=float, default=0.5)
+    p.add_argument("--pk-micro-count", type=int, default=1)
+    p.add_argument("--pk-max-seqs", type=int, default=0)
+    p.add_argument("--pk-ema-decay", type=float, default=0.90)
+    p.add_argument("--pk-warmup-steps", type=int, default=20)
     p.add_argument("--moe", action="store_true")
     p.add_argument("--moe-experts", type=int, default=8)
     p.add_argument("--moe-top-k", type=int, default=2)
@@ -1054,6 +1115,15 @@ def parse_args() -> TrainConfig:
         jepa_ema_decay=a.jepa_ema_decay,
         jepa_diff_depth=a.jepa_diff_depth,
         jepa_diff_samples=a.jepa_diff_samples,
+        pk_teacher=a.pk_teacher,
+        pk_teacher_layer=a.pk_teacher_layer,
+        pk_tap_layer=a.pk_tap_layer,
+        pk_mode=a.pk_mode,
+        pk_weight=a.pk_weight,
+        pk_micro_count=a.pk_micro_count,
+        pk_max_seqs=a.pk_max_seqs,
+        pk_ema_decay=a.pk_ema_decay,
+        pk_warmup_steps=a.pk_warmup_steps,
         use_moe=a.moe,
         moe_num_experts=a.moe_experts,
         moe_top_k=a.moe_top_k,

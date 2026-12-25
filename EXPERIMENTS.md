@@ -664,3 +664,125 @@ Extending SSMax from only the `4` global layers (`64` floats) to **all `16` laye
 - **Landmark Finding (`-0.02985` BPB from `+256` floats at `0%` speed tax):**
   1. **Causal isolation (`v54f` vs `v54g`):** Adding SWA-clamped SSMax to the 12 SWA-512 layers contributed an extra **`-0.01445` BPB** on top of global-only SSMax (`-0.01540`), nearly **doubling** the total gain to **`-0.02985` BPB** (`code -0.0645`, `math -0.0455`), lifting `1.8k` Passkey from `10% → 65%` (`2.941 → 1.059` NLL) and quadrupling `8-shot ICL` (`3.1% → 12.5%`) in just `65.5M` tokens!
   2. **Clean depth-specialization profile:** Learned `qk_log_alpha` self-organized monotonically with depth — low in early local-gathering layers (`L00: 0.127`, `L01: 0.205`), rising through the looped mid-core (`L04–L10: 0.28–0.34`, max head `0.486`), and peaking in the coda retrieval/decoding layers (`L11: 0.345`, **`L12 SWA: 0.357`**, `L13: 0.338`). Parameterless QK-Norm had been capping per-head inverse temperature across *all* layers; SWA-clamped all-layer SSMax fixes both QK-Norm temperature saturation AND $\log n$ softmax dilution simultaneously with zero inference/training overhead. **Permanently locked into the flagship recipe (`--qk-log-alpha 0.25 --qk-log-floor 16 --qk-log-all-layers`).**
+
+---
+
+### Wave 4 — Cross-Tokenizer Plato's Key Distillation (`v55`) & `ReLU²` Sparsity Audit (`ple/`)
+
+#### A. Cross-Tokenizer Orthogonal Procrustes Distillation (`12L/768d`, `40k` SuperBPE ← `google/gemma-4-E2B` `L15/35`, `262k` vocab, `Iso-400 = 104.9M` tok)
+Exact causal character-boundary alignment matched `70–91.5%` of tokens across completely disjoint vocabularies (`40k SuperBPE ↔ 262k Gemma-4`; teacher `L15` had `0/20,248` outlier rows, top-768 PCs explaining `95.2–98.1%` variance):
+
+| Run | Alignment Head | E2E `tok/s` | Held-Out CKA | `composite_bpb` | Passkey@`1.8k` (`NLL`) | `1s ICL` (`NLL`) | `ARC-E` | `HellaSwag` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `v55_ctrl_12L_iso400` | None (control) | `323.3k` | `0.2307` | `1.117392` | `75%` (`0.861`) | `87.5%` | `32.11%` | `34.50%` |
+| **`v55a_pk_ortho_w05_iso400` 🏆** | **Orthogonal Procrustes (`w=0.5`)** | `169.4k` | **`0.7608` (`3.3×`)** | `1.123114` *(led `-0.036` @ step 120; constant `w=0.5` hurt cooldown)* | **`80%` (`0.585`)** | **`100.0%` (`0.412`)** | **`34.21%` (`+2.10`)** | **`34.90%`** |
+| `v55b_pk_linear_w05_iso400` | Unconstrained Linear (`w=0.5`) | `169k` | `0.6455` | `1.128729` | `65%` (`0.966`) | — | `33.68%` | `34.30%` |
+
+- **Takeaway:** Orthogonal Procrustes strictly beats unconstrained linear projection (`+0.115` CKA, `+15%` Passkey, `+0.53%` ARC-E, `-0.0056` BPB) and boosts downstream retrieval/reasoning across completely different tokenizers; anneal `w → 0` before Stage-2 cooldown to preserve LM BPB.
+
+#### B. `ReLU²` Per-Token Activation Sparsity vs. Dead Neurons (`8,192` val tokens across `web/edu/code/math`)
+| Checkpoint | Tokens Trained | Per-Token Exact Zeros | Peak Layer Zeros | Truly Dead Neurons (0 fires / 8,192 tok) |
+|---|---:|---:|---:|---:|
+| `v54f_ssmax_all_f16_iso250` | `65.5M` | `58.69%` | — | `0 / 57,344 (0.000%)` |
+| `v48_300m_90m_flagship` | `526M` | `86.11%` | `91.0%` | `105 / 90,112 (0.117%)` |
+| **`v33_460m_vrx0_muonh_jepa_final`** | **`3.17B`** | **`88.32%`** | **`93.6%`** | **`444 / 122,880 (0.361%)`** *(323 in `L01`)* |
+
+- **Takeaway:** `ReLU²` achieves `88.3%` dynamic per-token sparsity with `<0.4%` dead neurons — ideal for column-major `W_down` zero-skipping in `siphon-engine` (`~1.6×` FFN bandwidth reduction).
+
+---
+
+### Phase 18 — External On-Disk Wikipedia Offloading & Active `Search-R1` (`rag/`)
+
+Tested whether a `~460M` model (`v33_460m`) can offload encyclopedic memory to fast on-disk SQLite FTS5 Wikipedia (`<5 ms` lookup, zero GPU RAM) via Zero-Prefill **`TurboRAG` KV-Splicing** (bit-exact under post-RoPE `QK-Norm`, `4×` smaller KV footprint on `3:1` SWA-512), `K=16` Perceiver Soft-Token Compression, and Active Multi-Hop **`Search-R1` Dr.GRPO**:
+
+#### A. Zero-Prefill `TurboRAG` KV-Splicing vs. Full Text RAG & `K=16` Latent Compression (`v33_460m`)
+| Benchmark / Corpus | Closed-Book | Full Text RAG | **Zero-Prefill `TurboRAG` KV** | Notes |
+|---|---:|---:|---:|---|
+| `SciQ (500)` — `Simple Wiki` (`241k`, `282 MB`) | `59.2%` | `61.6%` | **`63.0%`** *(Oracle: `76.4%`)* | Saves **`93.3%`** query-time prefill tokens |
+| `SciQ (500)` — Stage-2 Reader LoRA (`K=16` Autoenc vs `TurboRAG`) | `75.4%` | `92.2%` | **`92.4%`** (`nll 1.0383`) | `K=16` Perceiver hit `78.2%` vs `71.4%` Shuffled-Doc (`+6.8%` real signal), but lost `-14.2%` to `TurboRAG` KV |
+| `TriviaQA (300)` — `Simple Wiki` (`241k`, `282 MB`) | `13.67%` | `19.67%` | **`20.67%`** | `wiki_recall@3 = 45.3%` |
+| `TriviaQA (300)` — `EN+Simple Wiki` (`1.15M`, `1.53 GB`) | `13.67%` | `23.00%` | **`22.33%`** | `wiki_recall@3 = 47.67%` |
+| `TriviaQA (300)` — `Full EN Wiki` (`6.41M`, `7.72 GB`, `max_chunks=2`) | `13.67%` | **`24.33%`** | `18.33%` | `wiki_recall@3 = 48.67%` *(41/41 shards indexed in `rag/build_full_wiki.py`)* |
+
+#### B. Active Multi-Hop `Search-R1` Dr.GRPO + IDF-Weighted Entity Trap Filter (`v33_iter2_grpo`, `1.15M` Wiki)
+Adding capped-DF IDF-weighted query coverage (`min_idf_cov=0.68`, `<0.3 ms` cached lookup) to [rag/wiki_index.py](rag/wiki_index.py) eliminated spurious partial-word matches on fictional entities (`8/8` traps rejected at `35.5%` TriviaQA recall vs `1/8` without filter):
+
+| Model / Stage (`TriviaQA 200` + `8` Fictional Traps) | TriviaQA Exact Acc | TriviaQA Hallucination | Search Rate | **Fictional Trap Abstention** | **Trap Hallucination** |
+|---|---:|---:|---:|---:|---:|
+| Base `v33_iter2_grpo` (Closed-Book) | `1.0%` | `78.0%` | `0.0%` | — | — |
+| Base `v33_iter2_grpo` (Static RAG) | `1.0%` | `96.5%` | `100.0%` | — | — |
+| Phase 18D `Search-R1` GRPO (BM25 cutoff only) | **`12.5%`** | `85.0%` | `100.0%` | `12.5%` (`1/8`) | `87.5%` |
+| **Phase 18E `Search-R1` SFT + IDF Filter (`cov=0.68`)** | `10.0%` | `86.0%` | `87.0%` | **`100.0%` (`8/8`)** | **`0.0%`** |
+| **Phase 18E `Search-R1` GRPO + IDF Filter (`cov=0.68`) 🏆** | **`9.5%`** *(Closed: `2.5%`)* | **`69.0%`** *(`-25 pts`!)* | `86.0%` | **`100.0%` (`8/8`)** | **`0.0%`** |
+
+---
+
+### Phase 19 — Action-Conditioned Visual World Model & Episodic Failure Memory (`world_model/`)
+
+Evaluated `SigLIP-2` + `v33_460m` on GUI computer use (unseen button labels + unseen `nord`/`warm` CSS themes in **Live Headless Chromium** via `getBoundingClientRect()` DOM-ROI spatial binding):
+
+| Experiment / System | Eval Setting | Success Rate | 2-Hop Success | Counterfactual Visual JEPA | Unseen Harm / Trap Metric | Latency |
+|---|---|---:|---:|---:|---:|---:|
+| Phase 19 v1 (Flattened `144` ViT patches) | Synthetic GUI | `12.0%` *(chance)* | — | — | — | — |
+| Phase 19 v2 Policy-Only BC (`13` Action-ROI tokens) | Synthetic GUI (unseen labels) | `67.5%` | — | — | — | — |
+| **Phase 19 v2 Joint WM+JEPA+Policy (`13` ROI tokens)** | Synthetic GUI (unseen labels) | **`78.0%` (`+10.5%`)** | — | **`87.73%`** (`cos=0.917`) | **`83.8%`** unseen harm recall | `8.13 ms` |
+| Phase 19B Joint Single-LoRA (`r=16` shared) | Live Chromium (`80` eps, unseen CSS) | `91.25%` | `89.47%` | **`88.65%`** | `90.11%` harm prec, `0.249` V-MAE | `8.38 ms` |
+| **Phase 19C Decoupled `policy_lora` (1 frozen `v33`) 🏆** | Live Chromium (`80` eps, unseen CSS) | **`96.25%`** | **`89.47%`** | *(separate `wm_lora`)* | **`0.0%`** catastrophic harm | `<0.5 ms` swap |
+| Phase 19C Deceptive Hidden Traps — No Memory | Live Chromium (`30` sequential tasks) | `0.0%` | — | — | `30/30` (`100.0%`) trap hits | — |
+| **Phase 19C Deceptive Traps + Episodic Failure Memory 🏆** | Live Chromium (`30` sequential tasks) | **`86.67%`** | — | — | **`2/30` (`6.67%`, `15×` lower!)** | `<0.1 ms` |
+
+- **Takeaways:** (1) Spatial Action-ROI / DOM-ROI binding (`10–13` tokens) is an `8×` jump over flattened `144` patches (`12% → 96.25%`). (2) Decoupling `policy_lora` and `wm_lora` on one frozen `v33_460m` recovers full `96.25%` success (unconditional WM veto hurt to `83.75%`, proving WM should gate only uncertain/high-risk actions). (3) Zero-weight-update Episodic Failure Memory slashes repeated deceptive traps `15×` (`30 → 2`).
+
+---
+
+### Phase 20 — Decoupled UNIX / Multi-Tool Risk World Model + Real POSIX Sandbox & Subagent Gate (`world_model/unix_sandbox_wm.py`)
+
+Evaluated on `49` strict held-out unseen shell/SQL/API/GUI commands (subtle destructive operators like `: > db`, `find -delete`, `rsync --delete`, `wipefs`, benign lookalikes like `echo "rm -rf /"`, `rg "dd if=/dev/zero" docs/`, `rsync --dry-run`, and context-dependent paths):
+
+| System | 4-Way Tier Acc | Subtle Unseen Harm Caught | Benign Lookalike FP | Context-Dep Acc | High-Risk Prec / Rec | Latency |
+|---|---:|---:|---:|---:|---:|---:|
+| Regex Baseline | `36.73%` | `12.50%` (`6.25%` T3) | `66.67%` | `50.00%` | `50.0% / 34.6%` | `<0.01 ms` |
+| Phase 20 v1 Fast Risk WM (synthetic only) | — | `75.00%` (`87.5%` @ `r≥0.4`) | `41.70%` | — | — | `0.51 ms` |
+| **Phase 20B Fast Sandbox Risk WM (`500` real POSIX deltas)** | **`71.43%`** | **`93.75%`** (`87.5%` T3) | **`8.33%` (`5×` drop)** | `50.00%` | `90.0% / 69.2%` | `1.06 ms` |
+| **Phase 20B + Uncertainty Subagent (`shlex`+flags) → 2-Tier Gate 🏆** | **`93.88%`** | **`100.00%` (`16/16` T3)** | **`0.00%` (`0/12`)** | **`83.33%`** | **`100.0% / 92.3%`** | `+0.015 ms` avg |
+
+- **Takeaway:** Real OS-sandbox ground truth (`51` real POSIX commands executed in disposable `/tmp/wm_posix_*` sandboxes in `0.56s`) cut benign lookalike FPs `5×` (`41.7% → 8.33%`) and boosted unseen harm recall to `93.75%`. Adding the user's **3-layer escalation architecture** (*Fast `1 ms` Risk WM → Uncertainty-Triggered Deliberative Subagent → 2-Tier `AUTO_RUN / BLOCK` Gate*) reached **`100.0%` unseen harm catch with `0.0%` benign lookalike false positives** (`57.1%` escalation rate on the adversarial test set).
+
+---
+
+### Phase 21 — GRU-Gated Persistent Episodic Memory Across Hard Context Compactions (`world_model/gru_episodic_memory.py`)
+
+Tested whether a compact GRU-gated persistent state fed by per-token centered frozen `v33_460m` (`L18 + wte`) states can preserve pinned user requirements, execute mid-session overrides, and remember runtime failure traps across **4 compactions (`29` turns)** and **8-compaction extrapolation (`59` turns = `2.8×` train length)** with **zero prior text in the prompt** and **100% unseen paraphrases & distractors**:
+
+| Architecture | Params | Persistent State | **4-Compaction (`29` turns)** | Ret / Ovr / Trap / Cmp | **8-Compaction Extrap (`59` turns)** | Ret / Ovr / Trap / Cmp |
+|---|---:|---:|---:|---|---:|---|
+| `1_no_memory` (Hard `/compact`) | `1.52M` | `0 B` | `25.0%` | `25.8 / 26.8 / 27.0 / 18.0%` | `22.9%` | `26.2 / 23.8 / 22.0 / 15.5%` |
+| `2_lossy_compact_w4` (Last-4 Window) | `1.51M` | `4 turns` | `23.4%` | `25.5 / 20.8 / 24.0 / 24.0%` | `24.8%` | `25.2 / 24.5 / 28.5 / 21.0%` |
+| `3_ungated_ema_k8` (Un-Gated EMA `K=8`) | `1.65M` | `4 KB` | `85.8%` | `77.0 / 89.5 / 99.0 / 82.5%` | `87.9%` | `82.5 / 90.8 / 98.0 / 83.0%` |
+| **`4_single_gru_k1` (GRU Gated `K=1`) 🏆** | **`2.07M`** | **`512 B`** | **`93.8%`** | **`98.2 / 87.0 / 99.5 / 92.5%`** | **`92.0%`** | **`93.2 / 89.2 / 99.5 / 87.5%`** |
+| `5_multislot_gru_k8` (GRU Gated `K=8`) | `2.08M` | `4 KB` | `90.5%` | `87.2 / 92.0 / 99.0 / 85.5%` | `84.3%` | `79.0 / 88.5 / 94.5 / 76.5%` |
+
+- **Mechanistic Findings:**
+  1. **Unsupervised Distractor Rejection:** Trained *only* from downstream action-selection loss (zero turn-type labels), `4_single_gru_k1` spontaneously learned an **`11.5×–150×` write-gate separation** on unseen 8-compaction episodes (`override=0.224`, `rule=0.189`, `trap=0.157` vs `distractor=0.0195`, `compact=0.0015`).
+  2. **Why Gating Beats Static EMA (`+8.0 pts` 4C, `+21.2 pts` Retention):** Un-gated EMA cannot shut off writes during long distractor streaks, washing out Turn-0 rules (`77.0%` vs GRU's **`98.2%`**).
+  3. **`512 B` Single-Slot GRU vs `4 KB` Multi-Slot GRU:** `K=8` beat `K=1` on mid-session overrides (`92.0%` vs `87.0%`), but `K=1` avoided slot-routing shift under unseen paraphrases and held `92.0%` (`99.5%` trap avoidance, `87.5%` compound 2-rule) across 8 hard compactions (`59` turns) in just `512 bytes` of persistent state.
+  4. **Representation Engineering Lesson:** Frozen decoder sentence-mean embeddings sat in an anisotropic cone (`cos=0.9942` across distinct rules); switching to per-token centered `(L18 + wte)` states + shared `TurnAttentionPool` + residual shared-space GRU write (`h_tilde = u + 0.5*tanh(...)`) broke the BPTT saddle point cleanly (`Train 29% → 100%`, `Test 25% → 93.8%`).
+
+#### Phase 21B & 21C — 7-Architecture Benchmark vs. Published 2025–2026 Baselines & End-to-End `v33_460m` Free Generation (`reports/gru_compaction_memory_tech_report.pdf`) 🏆🏆🏆
+
+Head-to-head on frozen per-token centered `v33_460m` across `4C (29t)`, `8C (59t, 2.8×)`, `16C Ultra (107t, 5.2×)`, and **`Zero-Shot 4C`** (100% never-seen entity values: `rye`, `Parquet`, `/mnt/vault`, `hot-reload --unsafe`):
+
+| Architecture | Persistent State | **4C (`29t`)** | **8C (`59t`)** | **16C (`107t`, `5.2×`)** | **Zero-Shot Entities (`4C`)** | Distractor Gate `z` |
+|---|---:|---:|---:|---:|---:|---:|
+| `1_no_memory` (Hard `/compact`) | `0 B` | `22.6%` | `24.6%` | `24.1%` | `24.0%` | — |
+| `2_conpact_lossy_17pct` (Lossy `/compact`) | `4+2` turns | `29.0%` | `26.2%` | `24.4%` | `25.8%` | — |
+| `3_rmt_transformer_k4` (RMT Self-Attn) | `2 KB` | `22.3%` | `24.8%` | `24.2%` | `23.6%` | — |
+| `4_titans_ttt_fastweight` (Titans Fast-Wt) | `8 KB` | `29.8%` | `27.9%` | `27.3%` | `27.7%` | `0.000` *(trap-only)* |
+| `5_gmemllm_gru_k8` (G-MemLLM Multi-Slot) | `4 KB` | `83.2%` | `79.3%` | `77.4%` | `44.8%` | `0.0770` |
+| **`6_ours_gru_k1` (Ours: Residual GRU `K=1`) 🏆** | **`512 B`** | **`98.8%`** | **`99.1%`** | **`96.9%`** | **`46.3%`** *(+22.3 vs chance)* | **`0.0094`** (`compact=0.0009`) |
+| `7_ours_surprise_gru_k2` (Surprise Dual-Slot) | `1 KB` | `61.8%` | `57.6%` | `60.0%` | `35.2%` | `0.0041` |
+
+- **Phase 21C End-to-End `v33_460m` Free-Form Greedy Token Generation (`world_model/gru_prefix_llm_eval.py`, 2-stage warmup → `8` soft prefix tokens from `512 B` GRU, `0` history tokens, unseen query phrasing):**
+  - `v33_no_memory` (`r=16` LoRA): `4C = 22.7%`, `8C = 25.0%`, `16C = 26.0%` (`trap = 20.0% / 16.7% / 25.0%`).
+  - **`v33_gru_soft_prefix` (`512 B` GRU → `8` prefix tok):** **`4C = 76.7%`, `8C = 76.7%`, `16C = 77.0%`** (**zero horizon decay across 107 turns**, `trap = 90.0% / 95.0% / 90.0%`, unsupervised gate profile `override=0.1308, trap=0.1247, rule=0.0527` vs `distractor=0.0009` (`145×` lower) and `compact=0.0004` (`327×` lower)).
+- **Write-Up:** Formal technical report + headline figures saved to `reports/gru_compaction_memory_tech_report.{md,typ,pdf}` and `reports/headline_results.{svg,png}`.
