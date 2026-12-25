@@ -856,3 +856,19 @@ Tested whether a native `256k`-context production model (`Qwen/Qwen3-4B-Instruct
     - Live `/compact` `512k (8×64k, 222t sum)` & `1M (16×64k, 222t sum)`: **`92.9%`** (`36.1 ms` query TTFT, `4,994×` faster than `1M` raw), with **conditional rules breaking first (`100% → 50.0%`)**.
   - **`NemoChonk-Nano-95B-A7B` (`72L` DSA MoE, `512K` VRAM NVFP4 KV):** Raw `13k = 100.0%` (`16.87 s`, `785 tok/s`); Live `/compact 4C = 64.3%` (`ovr=0%, cond=50%`); **Live `/compact 8C = 42.9%` (`ret=50%, ovr=25%, ftrap=50%, cond=0.0%`)** (`388 ms` query TTFT).
   - **`Muse-Glimmer-1.5-30B-NVFP4` (`52L` Hybrid Sliding+Global, `1M` VRAM NVFP4 KV in `3.73 GiB`):** Raw `13k = 100.0%` (`15.49 s`, `854 tok/s`; `64k` cold prefill `168.9 s`, `~380 tok/s`); Live `/compact 4C = 64.3%` (`ovr=0%, cond=50%`), **`8C = 71.4%` (`ovr=25%, cond=50%`)** (`309 ms` query TTFT).
+
+### Phase 25 & 25B — End-to-End `0`-LoRA Attachment on Native `1M` `Qwen/Qwen2.5-7B-Instruct-1M`, `512C (~1M Token)` Dead-Zone Write Gate, and `GSM8K` Zero-Regression Query Read Gate (`2026-12-25`)
+- **Scripts:** [world_model/phase25_qwen25_7b_1m_thorough.py](world_model/phase25_qwen25_7b_1m_thorough.py), [world_model/phase25b_read_gate_gsm8k_fix.py](world_model/phase25b_read_gate_gsm8k_fix.py)
+- **Model:** `Qwen/Qwen2.5-7B-Instruct-1M` (`7.6B`, `28L / 3584d`, `max_position_embeddings = 1,010,000`, `100%` frozen base weights; Dual-Tap `0.45 LN(L20) + 0.35 LN(L7) + 0.20 LN(wte)`, `0`-LoRA Mid-Layer Cross-Attention hooked at `L14, L20, L24`).
+- **Discovery 1 — Write-Side `1M`-Token Exponential-Decay Cliff & Dead-Zone Sparse Gate Fix (`512 B` GRU, trained ONLY on `2–3C` `~25t`, zero-shot extrapolated to `512C` = `3,853` turns = `~925k` session tokens of real git diffs, stack traces, and JSON logs, including chained triple overrides `A→B→C` and unseen pragmatic traps):**
+  - **Continuous Sigmoid (`dz = 0.00`, `z_dist = 0.0064`):** `4C 98.2%` → `16C 98.6%` → `64C (491t) 77.9%` → `128C (971t) 54.9%` → `256C (1,930t) 35.0%` → **`512C (3,853t, ~925k tok) 23.4%`** (total exponential collapse!).
+  - **Dead-Zone Sparse Gate (`dz = 0.05`, `z_eff = relu(z - 0.05) / 0.95`, `z_dist = 0.00026`):** `4C 98.3%` → `16C 97.9%` → `64C 98.4%` → `128C 97.6%` → `256C 97.1%` → **`512C (3,853t, ~925k tok) 99.0%`** (**`+75.6 pts`**, `100%` ret, `96.9%` ovr, `96.9%` triple-ovr `A→B→C`, `100%` trapR, `100%` fail-trap!).
+- **End-to-End `0`-LoRA Free-Form Generation vs. Apples-to-Apples Native `Qwen2.5-7B-1M` Baselines (`0` history tokens):**
+  - Native Raw `4k / 32k / 64k`: `91.7% (268 ms)` / `87.5% (5.24 s)` / `91.7% (16.38 s, 21.64 GB)`.
+  - **Native Raw `128k`:** **`75.0%`** (single & triple overrides drop to `50%`) at **`56.58 s` TTFT** and **`27.36 GB` VRAM**.
+  - **Native Live `/compact`:** **`37.5%` at `4C`** and **`19.4%` at `16C`** (`8.3%` ret, `16.7%` triple-ovr, `0.0%` fail-trap).
+  - **`0`-LoRA `512 B` Dead-Zone GRU (Static Gate, `47s` train):** **`89.3% (4C)` / `88.7% (16C)` / `84.0% (64C)` / `86.7% (256C)` / `86.0% (512C / ~1M)`** at **`12.8 ms` TTFT** (`4,421×` faster than Raw `128k`, `+69.3 pts` over Live `/compact 16C`, `+11.0 pts` over Raw `128k`, `21.10 GB` VRAM).
+- **Discovery 2 — Read-Side Capability Hijacking on Real `GSM8K` (`40` problems) & Query-Gated KL-Preservation Fix (Phase 25B):**
+  - Unmodified `Qwen2.5-7B-1M` base: **`27/40 = 67.5%`**.
+  - Static-gate `0`-LoRA Cross-Attn (with active `1M` memory loaded during GSM8K): collapsed **`67.5% → 2.5%` (`1/40`)** because training solely on 1-word rule queries taught unconditional hijacking.
+  - **Query-Conditioned Dead-Zone Read Gate (`g_read = relu(σ(·) - 0.10) / 0.90`) + `35%` Generic-Prompt KL Preservation (`0%` GSM8K overlap):** restores **`GSM8K` to exact `27/40 = 67.5%` (`0.0%` regression, `g_read = 0.00000` on GSM8K!)** while keeping **`86.0% (4C)` / `86.7% (16C)` / `85.3% (512C / ~1M)`** free-form memory recall (`g_read = 0.323`, **`13.1 ms` TTFT**, `90%` ret, `88%` triple-ovr, `92%` trapR)!
