@@ -1,4 +1,5 @@
-// Single-Column Academic Preprint
+// Single-Column Academic Preprint (flip `anonymous = true` for double-blind review)
+#let anonymous = false
 #set page(
   paper: "us-letter",
   margin: (top: 0.78in, bottom: 0.78in, left: 0.92in, right: 0.92in),
@@ -38,19 +39,29 @@
     ]
   ]
   #v(14pt)
-  #block(width: 100%, above: 0pt, below: 0pt)[
-    #text(size: 11.4pt, weight: "semibold")[Hongxi Wang]
-  ]
-  #v(7pt)
-  #block(width: 100%, above: 0pt, below: 0pt)[
-    #text(size: 9.2pt, fill: rgb("#334155"))[
-      #emph[Independent Researcher] #h(0.6em)#sym.dot.c#h(0.6em) ORCID: #link("https://orcid.org/0009-0003-0397-2817")[0009-0003-0397-2817]
+  #if anonymous [
+    #block(width: 100%, above: 0pt, below: 0pt)[
+      #text(size: 11.4pt, weight: "semibold")[Anonymous Authors]
     ]
-  ]
-  #v(4pt)
-  #block(width: 100%, above: 0pt, below: 0pt)[
-    #text(size: 9.0pt, fill: rgb("#475569"))[
-      Contact: #link("mailto:hxyulin@proton.me")[hxyulin\@proton.me] #h(0.6em)#sym.dot.c#h(0.6em) Code: #link("https://github.com/hxyulin/laminar-lm")[github.com/hxyulin/laminar-lm]
+    #v(7pt)
+    #block(width: 100%, above: 0pt, below: 0pt)[
+      #text(size: 9.2pt, fill: rgb("#334155"))[#emph[Under double-blind review]]
+    ]
+  ] else [
+    #block(width: 100%, above: 0pt, below: 0pt)[
+      #text(size: 11.4pt, weight: "semibold")[Hongxi Wang]
+    ]
+    #v(7pt)
+    #block(width: 100%, above: 0pt, below: 0pt)[
+      #text(size: 9.2pt, fill: rgb("#334155"))[
+        #emph[Independent Researcher] #h(0.6em)#sym.dot.c#h(0.6em) ORCID: #link("https://orcid.org/0009-0003-0397-2817")[0009-0003-0397-2817]
+      ]
+    ]
+    #v(4pt)
+    #block(width: 100%, above: 0pt, below: 0pt)[
+      #text(size: 9.0pt, fill: rgb("#475569"))[
+        Contact: #link("mailto:hxyulin@proton.me")[hxyulin\@proton.me] #h(0.6em)#sym.dot.c#h(0.6em) Code: #link("https://github.com/hxyulin/dz-mem")[github.com/hxyulin/dz-mem]
+      ]
     ]
   ]
   #v(16pt)
@@ -65,7 +76,7 @@
 )[
   #par(first-line-indent: 0pt, leading: 0.53em)[
     #text(size: 9.1pt)[
-      *#emph[Abstract]—*Even with native context windows of 256k to 1M tokens, long-horizon autonomous language agents face a two-sided bottleneck on single-GPU hardware. Benchmarking five open-weight long-context models (4B to 95B parameters), we find that full-context prefill reaches 56.6 s at 128k tokens on Qwen2.5-7B-Instruct-1M (where policy compliance already drops to 75.0%), 168.9 s at 64k on Muse-Glimmer-30B, and 180.3 s at \~943k tokens on Qwen4-35B-A3B. Enabling rolling prose compaction recovers interactive latency but causes severe governance decay across every scale, reducing compliance to 6.7% on Qwen3-4B, 19.4% on Qwen2.5-7B-1M, 42.9% on NemoChonk-95B, and 44.0% on Qwen4-35B-A3B. We introduce *DZ-Mem* (Dual Dead-Zone Memory), a 512 B–1 KB compaction-frozen recurrent sidecar attached to fully frozen decoders via zero-LoRA mid-layer gated cross-attention. DZ-Mem resolves two symmetric failure modes caused by continuous sigmoid leakage. On the write path, a dead-zone threshold ($tau_w in [0.05, 0.20]$) eliminates exponential forgetting across 512 compactions (\~925k estimated session tokens), raising 3-seed probe recall on Qwen2.5-7B-1M from 24.7 #sym.plus.minus 3.5% to 96.2 #sym.plus.minus 2.4%. On the read path, static cross-attention severely disrupts out-of-domain (OOD) reasoning, collapsing GSM8K to 0.8%, MMLU to 23.2%, and ARC-Challenge to 24.1%. Adding a query-conditioned read dead-zone gate ($tau_r = 0.10$) regularized with forward KL preservation and a positive-query openness margin eliminates this regression across all 2,316 OOD test items (GSM8K 68.0% vs. 66.9% base; MMLU 68.0% vs. 67.6%; ARC-Challenge 87.5% vs. 87.7%, with strict quiescence reaching 98.2% exact GSM8K agreement) while sustaining 83.4 #sym.plus.minus 2.3% free-form compliance at 16 compactions and 78.2 #sym.plus.minus 2.8% at 512 compactions in 13.1 ms time-to-first-token (TTFT, \~4,300#sym.times faster than native 128k). Transferring the identical recipe to Google's hybrid pretrained Gemma-4-E2B reproduces the 512-compaction recovery (25.7 #sym.plus.minus 4.2% to 83.2 #sym.plus.minus 9.4% probe; 84.9% at 16 and 69.6% at 512 compactions in 14.3 ms TTFT) with 100.0% exact base-model agreement across all 997 MMLU and ARC-Challenge items under identical prompt wrappers. Across 4–12 concurrent policies, a 1 KB four-register workspace achieves 95.5% unseen pragmatic-decoy resistance, 72.2% zero-shot open-vocabulary recall, and 59.8 #sym.plus.minus 5.7% conditional policy accuracy at 16 compactions.
+      *#emph[Abstract]—*Long-context local language agents with 128k to 1M native windows are now commonplace, yet extended-horizon sessions still rely on rolling context compaction due to long-context inference cost, in-window performance degradation, and tasks that span hundreds of compaction cycles. Benchmarking five open-weight long-context models (4B to 95B parameters), we find that full-context prefill reaches 56.6 s at 128k tokens on Qwen2.5-7B-Instruct-1M (where policy compliance already drops to 75.0%), 168.9 s at 64k on Muse-Glimmer-30B, and 180.3 s at \~943k tokens on Qwen4-35B-A3B. Enabling rolling prose compaction recovers interactive latency but causes severe governance decay across every scale, reducing compliance to 6.7% on Qwen3-4B, 19.4% on Qwen2.5-7B-1M, 42.9% on NemoChonk-95B, and 44.0% on Qwen4-35B-A3B. We introduce *DZ-Mem* (Dual Dead-Zone Memory), a 512 B–1 KB compaction-frozen recurrent sidecar attached to fully frozen decoders via zero-LoRA mid-layer gated cross-attention. DZ-Mem resolves two symmetric failure modes caused by continuous sigmoid leakage. On the write path, a dead-zone threshold ($tau_w in [0.05, 0.20]$) eliminates exponential forgetting across 512 compactions (\~925k estimated session tokens), raising 3-seed probe recall on Qwen2.5-7B-1M from 24.7 #sym.plus.minus 3.5% to 96.2 #sym.plus.minus 2.4%. On the read path, static cross-attention severely disrupts out-of-domain (OOD) reasoning, collapsing GSM8K to 0.8%, MMLU to 23.2%, and ARC-Challenge to 24.1%. Adding a query-conditioned read dead-zone gate ($tau_r = 0.10$) regularized with forward KL preservation and a positive-query openness margin eliminates this regression across all 2,316 OOD test items (GSM8K 68.0% vs. 66.9% base; MMLU 68.0% vs. 67.6%; ARC-Challenge 87.5% vs. 87.7%, with strict quiescence reaching 98.2% exact GSM8K agreement) while sustaining 83.4 #sym.plus.minus 2.3% free-form compliance at 16 compactions and 78.2 #sym.plus.minus 2.8% at 512 compactions in 13.1 ms time-to-first-token (TTFT, \~4,300#sym.times faster than native 128k). Transferring the identical recipe to Google's hybrid pretrained Gemma-4-E2B reproduces the 512-compaction recovery (25.7 #sym.plus.minus 4.2% to 83.2 #sym.plus.minus 9.4% probe; 84.9% at 16 and 69.6% at 512 compactions in 14.3 ms TTFT) with 100.0% exact base-model agreement across all 997 MMLU and ARC-Challenge items under identical prompt wrappers. Across 4–12 concurrent policies, a 1 KB four-register workspace achieves 95.5% unseen pragmatic-decoy resistance, 72.2% zero-shot open-vocabulary recall, and 59.8 #sym.plus.minus 5.7% conditional policy accuracy at 16 compactions.
     ]
   ]
   #v(0.45em)
@@ -78,13 +89,11 @@
 
 = Introduction
 
-Autonomous coding and computer-use agents operate over extended trajectories involving repository inspection, iterative patch generation, compiler diagnostics, and test execution. Routine engineering sessions frequently span 100k to 1M tokens. To keep latency interactive and remain within single-GPU KV-cache budgets, agent harnesses periodically run rolling context compaction—often triggered via commands such as `/compact`—replacing older turns with a concise prose summary.
+Long-context local language agents with native 128k–1M token windows [2, 3] are now commonplace in autonomous coding and computer-use workflows. Even with large native windows, however, production agent harnesses still rely heavily on rolling context compaction—often triggered via commands such as `/compact`—to replace older turns with a concise prose summary. Three practical constraints drive this reliance: (i) *long-context inference cost*, as prefill latency and KV-cache memory bandwidth grow sharply with sequence length; (ii) *in-window performance degradation*, where instruction following and override compliance decay well before the nominal context limit is reached; and (iii) *extended-horizon tasks*, as persistent local engineering sessions routinely span hours or days and accumulate hundreds of compaction cycles, outliving any single fixed window.
 
-Wang et al. [1] showed that rolling prose compaction silently drops standing user directives, mid-session policy updates, and negative safety constraints, retaining an average of only 17% of side constraints. A natural question is whether scaling models to native 256k–1M context windows [2, 3] and 30B–95B Mixture-of-Experts (MoE) architectures eliminates this failure mode.
+Wang et al. [1] showed that rolling prose compaction silently drops standing user directives, mid-session policy updates, and negative safety constraints, retaining an average of only 17% of side constraints. Benchmarking five open-weight long-context models (4B to 95B parameters, 256k–1M native windows) on a single 32 GB GPU confirms that neither larger native windows nor 30B–95B Mixture-of-Experts (MoE) scale resolves this trade-off (Fig. 1; Section VI-F, Table IX). Without compaction, prefill hits minute-scale time-to-first-token (TTFT) walls and KV-cache out-of-memory limits on dense decoders, while policy compliance already degrades inside the window (falling to 75.0% at 128k tokens on Qwen2.5-7B-1M, with 50.0% override accuracy). Conversely, rolling prose compaction restores interactive latency only at the cost of severe governance decay across every architecture tested, especially on mid-session overrides, failure traps, and cross-turn conditionals.
 
-Benchmarking five open-weight long-context models (4B to 95B parameters, 256k–1M native windows) on a single 32 GB GPU shows that scale alone resolves neither side of this bottleneck (Fig. 1; Section VI-F, Table IX). Without compaction, full-context prefill hits minute-scale time-to-first-token (TTFT) walls and KV-cache out-of-memory limits on dense decoders. Conversely, rolling prose compaction restores interactive latency only at the cost of severe governance decay across every architecture tested, especially on mid-session overrides, failure traps, and cross-turn conditionals.
-
-To break this trade-off, we introduce *DZ-Mem* (Dual Dead-Zone Memory), a sub-kilobyte (512 B–1 KB) compaction-frozen recurrent sidecar [4] attached to 100% frozen decoders via zero-LoRA [5] mid-layer gated cross-attention (XAttn) [6]. DZ-Mem preserves persistent session governance in an $O(1)$ latent state across arbitrary compaction horizons without altering pretrained weights or expanding the prompt. Throughout the paper, we denote $k$ hard compaction boundaries as $k$C (e.g., 4C through 512C). Our key contributions are:
+To support extended-horizon agents across hundreds of compactions without long-context prefill costs or prose-summary forgetting, we introduce *DZ-Mem* (Dual Dead-Zone Memory), a sub-kilobyte (512 B–1 KB) compaction-frozen recurrent sidecar [4] attached to 100% frozen decoders via zero-LoRA [5] mid-layer gated cross-attention (XAttn) [6]. DZ-Mem preserves persistent session governance in an $O(1)$ latent state across arbitrary compaction horizons without altering pretrained weights or expanding the prompt. Throughout the paper, we denote $k$ hard compaction boundaries as $k$C (e.g., 4C through 512C). Our key contributions are:
 
 1. *Single-Slot Superposition Outperforms Multi-Slot Routing:* Across seven memory architectures on Laminar-458M, a single-slot dimension-wise gated Residual GRU (512 B) outperforms multi-slot content-addressed routing (G-MemLLM [7], $K = 8$, 4 KB) by +19.5 points at 16C (96.9% vs. 77.4%) with 8#sym.times less state, because removing softmax slot-routing prevents drift under unseen paraphrases.
 2. *Zero-LoRA Mid-Layer Attachment and 1 KB Capacity Law:* Zero-LoRA mid-layer gated cross-attention matches or exceeds input soft-prefix tuning [8] with rank-16 LoRA [5] (87.2% vs. 86.8% free-form compliance at 16C; 100.0% failure-trap recall) while leaving 100% of pretrained weights frozen. Across 4–12 concurrent policies with unseen pragmatic decoys, 1 KB (85–128 B/rule) emerges as the Pareto optimum with 95.5% decoy resistance.
@@ -459,7 +468,11 @@ Native 256k–1M context windows and 30B–95B MoE scale do not eliminate govern
 
 #heading(numbering: none)[Acknowledgment, AI Disclosure, and Availability]
 
-This work was conducted independently without external funding, and the author declares no competing financial interests. In accordance with scholarly transparency guidelines, the author discloses that an AI assistant (Google Gemini) was used under direct human supervision for experimental code, plotting scripts, and manuscript editing. The author conceived the research direction, verified all implementations, experiments, and reported measurements, and assumes full responsibility for the accuracy and integrity of the work. All training, evaluation, and baseline scripts are openly available at #link("https://github.com/hxyulin/laminar-lm")[github.com/hxyulin/laminar-lm].
+This work was conducted independently without external funding, and the author declares no competing financial interests. In accordance with scholarly transparency guidelines, the author discloses that an AI assistant (Google Gemini) was used under direct human supervision for experimental code, plotting scripts, and manuscript editing. The author conceived the research direction, verified all implementations, experiments, and reported measurements, and assumes full responsibility for the accuracy and integrity of the work. #if anonymous [
+  All training, evaluation, and baseline code will be released publicly upon acceptance (an anonymized archive is provided with the submission).
+] else [
+  All training, evaluation, and baseline scripts will be made openly available upon publication at #link("https://github.com/hxyulin/dz-mem")[github.com/hxyulin/dz-mem].
+]
 
 #heading(numbering: none)[References]
 
@@ -571,7 +584,7 @@ To illustrate the exact linguistic structure and evaluation difficulty of our ze
 
 #heading(numbering: none)[Appendix B: Reproducibility, Models, and Hyperparameters]
 
-All experiments ran on a single 32 GB NVIDIA RTX 5090 using PyTorch BF16 for frozen-backbone training and evaluation, and a local 4-bit inference engine (#link("https://github.com/hxyulin/siphon-engine")[Siphon]) for unmodified 30B–95B long-context baselines. Table X lists the backbone architectures and serving configurations for all seven evaluated models.
+All experiments ran on a single 32 GB NVIDIA RTX 5090 using PyTorch BF16 for frozen-backbone training and evaluation, and a #if anonymous [local 4-bit inference engine] else [local 4-bit inference engine (#link("https://github.com/hxyulin/siphon-engine")[Siphon])] for unmodified 30B–95B long-context baselines. Table X lists the backbone architectures and serving configurations for all seven evaluated models.
 
 #block(width: 100%, breakable: false, above: 0.55em, below: 0.65em)[
   #align(center)[#text(size: 8.8pt)[TABLE X — #smallcaps[Backbone Specifications and Serving Precision]]]
