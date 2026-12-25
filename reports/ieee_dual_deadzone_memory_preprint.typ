@@ -4,8 +4,9 @@
   margin: (top: 0.78in, bottom: 0.78in, left: 0.92in, right: 0.92in),
   numbering: "1",
 )
-#set text(font: "STIX Two Text", size: 9.8pt, fill: rgb("#0f172a"))
-#show math.equation: set text(font: "STIX Two Math", size: 9.6pt)
+#set text(font: "New Computer Modern", size: 10.0pt, fill: rgb("#0f172a"))
+#show math.equation: set text(font: "New Computer Modern Math", size: 9.8pt)
+#show raw: set text(font: "DejaVu Sans Mono", size: 0.84em)
 #set par(justify: true, leading: 0.55em, first-line-indent: 1.2em)
 #show table: set par(justify: false, first-line-indent: 0pt)
 #set figure(supplement: [Fig.])
@@ -42,14 +43,14 @@
   ]
   #v(7pt)
   #block(width: 100%, above: 0pt, below: 0pt)[
-    #text(size: 9.0pt, fill: rgb("#334155"))[
-      #emph[Independent Researcher] #h(0.6em)#sym.dot.c#h(0.6em) ORCID: #link("https://orcid.org/0009-0003-0397-2817")[`0009-0003-0397-2817`]
+    #text(size: 9.2pt, fill: rgb("#334155"))[
+      #emph[Independent Researcher] #h(0.6em)#sym.dot.c#h(0.6em) ORCID: #link("https://orcid.org/0009-0003-0397-2817")[0009-0003-0397-2817]
     ]
   ]
   #v(4pt)
   #block(width: 100%, above: 0pt, below: 0pt)[
-    #text(size: 8.7pt, fill: rgb("#475569"))[
-      Contact: #link("mailto:hxyulin@proton.me")[`hxyulin@proton.me`] #h(0.6em)#sym.dot.c#h(0.6em) Code: #link("https://github.com/hxyulin/laminar-lm")[`https://github.com/hxyulin/laminar-lm`]
+    #text(size: 9.0pt, fill: rgb("#475569"))[
+      Contact: #link("mailto:hxyulin@proton.me")[hxyulin\@proton.me] #h(0.6em)#sym.dot.c#h(0.6em) Code: #link("https://github.com/hxyulin/laminar-lm")[github.com/hxyulin/laminar-lm]
     ]
   ]
   #v(16pt)
@@ -231,7 +232,7 @@ Comparing Stage-2 injection placements using the identical frozen 512 B GRU stat
   #v(0.25em)
   #set text(size: 8.4pt)
   #table(
-    columns: (2.48fr, 0.72fr, 1.30fr, 0.95fr, 0.72fr),
+    columns: (2.72fr, 0.68fr, 1.25fr, 1.05fr, 0.72fr),
     inset: 4.0pt,
     stroke: none,
     align: (left, right, right, right, right),
@@ -303,7 +304,7 @@ Table V and Fig. 2a report apples-to-apples experiments on native 1M-context Qwe
   #v(0.25em)
   #set text(size: 8.4pt)
   #table(
-    columns: (2.0fr, 1.05fr, 1.0fr, 0.90fr, 0.90fr, 0.70fr),
+    columns: (2.30fr, 1.00fr, 1.05fr, 0.90fr, 0.90fr, 0.65fr),
     inset: 4.0pt,
     stroke: none,
     align: (left, right, right, right, right, right),
@@ -330,7 +331,7 @@ Table VI verifies whether scaling to 30B–95B native 1M-context models removes 
   #v(0.25em)
   #set text(size: 8.4pt)
   #table(
-    columns: (2.15fr, 1.0fr, 0.95fr, 1.05fr, 1.05fr),
+    columns: (2.55fr, 0.90fr, 0.95fr, 1.00fr, 1.05fr),
     inset: 4.0pt,
     stroke: none,
     align: (left, right, right, right, right),
