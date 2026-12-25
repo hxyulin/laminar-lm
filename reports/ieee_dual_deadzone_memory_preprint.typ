@@ -29,21 +29,30 @@
 
 // Title & Author Block
 #align(center)[
-  #block(width: 100%, below: 0.80em)[
-    #set par(first-line-indent: 0pt, leading: 0.46em)
-    #text(size: 16.5pt, weight: "bold")[
-      Sub-Kilobyte Dual Dead-Zone Latent Memory for Compaction-Resilient Long-Horizon Language Agents
+  #block(width: 100%, above: 0pt, below: 0pt)[
+    #set par(first-line-indent: 0pt, leading: 0.58em)
+    #text(size: 16.2pt, weight: "bold")[
+      Sub-Kilobyte Dual Dead-Zone Latent Memory \
+      for Compaction-Resilient Long-Horizon Language Agents
     ]
   ]
-  #block(width: 100%, below: 0.30em)[
-    #text(size: 11.2pt, weight: "medium")[Hongxi Wang]
+  #v(14pt)
+  #block(width: 100%, above: 0pt, below: 0pt)[
+    #text(size: 11.4pt, weight: "semibold")[Hongxi Wang]
   ]
-  #block(width: 100%, below: 0.90em)[
-    #text(size: 8.8pt, style: "italic", fill: rgb("#334155"))[
-      Independent Researcher · ORCID: #link("https://orcid.org/0009-0003-0397-2817")[`0009-0003-0397-2817`] · Contact: #link("mailto:hxyulin@proton.me")[`hxyulin@proton.me`] \
-      Code: #link("https://github.com/hxyulin/laminar-lm")[`https://github.com/hxyulin/laminar-lm`]
+  #v(7pt)
+  #block(width: 100%, above: 0pt, below: 0pt)[
+    #text(size: 9.0pt, fill: rgb("#334155"))[
+      #emph[Independent Researcher] #h(0.6em)#sym.dot.c#h(0.6em) ORCID: #link("https://orcid.org/0009-0003-0397-2817")[`0009-0003-0397-2817`]
     ]
   ]
+  #v(4pt)
+  #block(width: 100%, above: 0pt, below: 0pt)[
+    #text(size: 8.7pt, fill: rgb("#475569"))[
+      Contact: #link("mailto:hxyulin@proton.me")[`hxyulin@proton.me`] #h(0.6em)#sym.dot.c#h(0.6em) Code: #link("https://github.com/hxyulin/laminar-lm")[`https://github.com/hxyulin/laminar-lm`]
+    ]
+  ]
+  #v(16pt)
 ]
 
 // Full-Width Single-Paragraph Abstract & Index Terms
