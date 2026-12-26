@@ -1,98 +1,120 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 395" width="1120" height="395" font-family="'New Computer Modern', 'Times New Roman', Georgia, serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 405" width="1120" height="405" font-family="'New Computer Modern', 'Times New Roman', Georgia, serif">
   <defs>
     <style>
-      .panel-title { font-size: 13.2px; font-weight: 700; fill: #0f172a; }
-      .subtitle { font-size: 10.6px; fill: #475569; font-style: italic; }
-      .axis-label { font-size: 10.4px; fill: #1e293b; font-weight: 600; }
-      .tick { font-size: 9.8px; fill: #475569; }
-      .val { font-size: 9.8px; font-weight: 700; }
-      .legend { font-size: 10.1px; fill: #1e293b; }
+      .panel-title { font-size: 13.0px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 10.4px; fill: #475569; font-style: italic; }
+      .axis-label { font-size: 10.2px; fill: #1e293b; font-weight: 600; }
+      .tick { font-size: 9.5px; fill: #475569; }
+      .val { font-size: 9.5px; font-weight: 700; }
+      .legend { font-size: 9.8px; fill: #1e293b; }
       .grid { stroke: #e2e8f0; stroke-width: 0.9; }
       .axis { stroke: #334155; stroke-width: 1.1; }
     </style>
   </defs>
 
-  <rect x="0" y="0" width="1120" height="395" fill="#ffffff"/>
+  <rect x="0" y="0" width="1120" height="405" fill="#ffffff"/>
 
-  <!-- PANEL A (Left): Exponential Decay Cliff vs Write Dead-Zone -->
-  <rect x="14" y="14" width="538" height="367" rx="4" fill="#fcfcfd" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="30" y="36" class="panel-title">(a) Horizon Extrapolation to 512 Compactions (~925k Tokens)</text>
-  <text x="30" y="51" class="subtitle">Qwen2.5-7B-1M trained on 2–3C (~25 turns), evaluated on up to 3,853 noisy log turns</text>
+  <!-- PANEL A (Left): 3-Seed Extrapolation to 1,024 Compactions (~1.85M Tokens) Across 3 Backbones -->
+  <rect x="14" y="14" width="538" height="377" rx="4" fill="#fcfcfd" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="28" y="35" class="panel-title">(a) 3-Seed Extrapolation to 1,024 Compactions (~1.85M Tokens)</text>
+  <text x="28" y="50" class="subtitle">Trained only on 2–3C (~25 turns); evaluated zero-shot up to 7,691 turns across 3 backbones</text>
 
   <g>
-    <line x1="74" y1="296" x2="530" y2="296" class="axis"/>
-    <line x1="74" y1="241" x2="530" y2="241" stroke="#64748b" stroke-width="0.9" stroke-dasharray="4,3"/>
-    <line x1="74" y1="186" x2="530" y2="186" class="grid"/>
-    <line x1="74" y1="131" x2="530" y2="131" class="grid"/>
-    <line x1="74" y1="76"  x2="530" y2="76"  class="grid"/>
-    <text x="66" y="300" text-anchor="end" class="tick">0%</text>
-    <text x="66" y="245" text-anchor="end" class="tick">25%</text>
-    <text x="66" y="190" text-anchor="end" class="tick">50%</text>
-    <text x="66" y="135" text-anchor="end" class="tick">75%</text>
-    <text x="66" y="80"  text-anchor="end" class="tick">100%</text>
+    <!-- y=296 is 0%, y=76 is 100% -> 2.2 px per % -->
+    <line x1="68" y1="296" x2="532" y2="296" class="axis"/>
+    <line x1="68" y1="241" x2="532" y2="241" stroke="#64748b" stroke-width="0.9" stroke-dasharray="4,3"/>
+    <line x1="68" y1="186" x2="532" y2="186" class="grid"/>
+    <line x1="68" y1="131" x2="532" y2="131" class="grid"/>
+    <line x1="68" y1="76"  x2="532" y2="76"  class="grid"/>
+    <text x="60" y="300" text-anchor="end" class="tick">0%</text>
+    <text x="60" y="245" text-anchor="end" class="tick">25%</text>
+    <text x="60" y="190" text-anchor="end" class="tick">50%</text>
+    <text x="60" y="135" text-anchor="end" class="tick">75%</text>
+    <text x="60" y="80"  text-anchor="end" class="tick">100%</text>
 
-    <text x="86"  y="314" text-anchor="middle" class="axis-label">4C</text>
-    <text x="86"  y="326" text-anchor="middle" class="tick">33t (~8k)</text>
-    <text x="172" y="314" text-anchor="middle" class="axis-label">16C</text>
-    <text x="172" y="326" text-anchor="middle" class="tick">115t (~28k)</text>
+    <!-- X ticks: 4C=82, 16C=170, 64C=258, 256C=346, 512C=434, 1,024C=520 -->
+    <text x="82"  y="314" text-anchor="middle" class="axis-label">4C</text>
+    <text x="82"  y="326" text-anchor="middle" class="tick">~8k</text>
+    <text x="170" y="314" text-anchor="middle" class="axis-label">16C</text>
+    <text x="170" y="326" text-anchor="middle" class="tick">~28k</text>
     <text x="258" y="314" text-anchor="middle" class="axis-label">64C</text>
-    <text x="258" y="326" text-anchor="middle" class="tick">491t (~118k)</text>
-    <text x="344" y="314" text-anchor="middle" class="axis-label">128C</text>
-    <text x="344" y="326" text-anchor="middle" class="tick">971t (~233k)</text>
-    <text x="430" y="314" text-anchor="middle" class="axis-label">256C</text>
-    <text x="430" y="326" text-anchor="middle" class="tick">1.9k (~463k)</text>
-    <text x="516" y="314" text-anchor="middle" class="axis-label">512C</text>
-    <text x="516" y="326" text-anchor="middle" class="tick">3.9k (~925k)</text>
+    <text x="258" y="326" text-anchor="middle" class="tick">~118k</text>
+    <text x="346" y="314" text-anchor="middle" class="axis-label">256C</text>
+    <text x="346" y="326" text-anchor="middle" class="tick">~463k</text>
+    <text x="434" y="314" text-anchor="middle" class="axis-label">512C</text>
+    <text x="434" y="326" text-anchor="middle" class="tick">~925k</text>
+    <text x="520" y="314" text-anchor="middle" class="axis-label" fill="#1e40af">1,024C</text>
+    <text x="520" y="326" text-anchor="middle" class="tick" fill="#1e40af">~1.85M</text>
   </g>
 
-  <!-- Dead-Zone Probe (τ_w=0.05): y = 296 - 2.2 * pct -->
+  <!-- Qwen2.5-7B-1M DZ-Mem Probe (3-seed, tau_w=0.05): 4C=94.7, 16C=94.3, 512C=93.6, 1024C=93.3 -->
   <polyline fill="none" stroke="#1d4ed8" stroke-width="2.6"
-    points="86,79.7 172,80.6 258,79.5 344,81.3 430,82.4 516,78.2"/>
+    points="82,87.7 170,88.5 434,90.1 520,90.7"/>
   <g fill="#1d4ed8">
-    <circle cx="86"  cy="79.7" r="3.8"/><circle cx="172" cy="80.6" r="3.8"/><circle cx="258" cy="79.5" r="3.8"/>
-    <circle cx="344" cy="81.3" r="3.8"/><circle cx="430" cy="82.4" r="3.8"/><circle cx="516" cy="78.2" r="4.3"/>
+    <circle cx="82" cy="87.7" r="3.6"/><circle cx="170" cy="88.5" r="3.6"/>
+    <circle cx="434" cy="90.1" r="3.8"/><circle cx="520" cy="90.7" r="4.3"/>
   </g>
-  <text x="86"  y="71" text-anchor="middle" class="val" fill="#1e40af">98.3%</text>
-  <text x="258" y="71" text-anchor="middle" class="val" fill="#1e40af">98.4%</text>
-  <text x="516" y="69" text-anchor="end"    class="val" fill="#1e40af">99.0% (+75.6 pts)</text>
+  <text x="520" y="83" text-anchor="end" class="val" fill="#1e40af">93.3% (7B Probe)</text>
 
-  <!-- 0-LoRA Dual Dead-Zone 7B Free-Gen -->
+  <!-- Gemma-4-E2B DZ-Mem Probe (3-seed, tau_w=0.10): 4C=97.5, 16C=97.9, 512C=88.9, 1024C=89.8 -->
+  <polyline fill="none" stroke="#0284c7" stroke-width="2.2" stroke-dasharray="4,2"
+    points="82,81.5 170,80.6 434,100.4 520,98.4"/>
+  <g fill="#0284c7">
+    <circle cx="82" cy="81.5" r="3.2"/><circle cx="170" cy="80.6" r="3.2"/>
+    <circle cx="434" cy="100.4" r="3.2"/><circle cx="520" cy="98.4" r="3.6"/>
+  </g>
+  <text x="520" y="112" text-anchor="end" class="val" fill="#0369a1">89.8% (Gemma-4)</text>
+
+  <!-- Qwen2.5-7B-1M DZ-Mem Free-Gen (3-seed, N_tok=16): 4C=78.0, 16C=80.4, 512C=76.4, 1024C=76.4 -->
   <polyline fill="none" stroke="#047857" stroke-width="2.5"
-    points="86,106.8 172,105.3 258,111.2 430,105.3 516,108.3"/>
+    points="82,124.4 170,119.1 434,127.9 520,127.9"/>
   <g fill="#047857">
-    <circle cx="86"  cy="106.8" r="3.8"/><circle cx="172" cy="105.3" r="3.8"/><circle cx="258" cy="111.2" r="3.3"/>
-    <circle cx="430" cy="105.3" r="3.3"/><circle cx="516" cy="108.3" r="4.3"/>
+    <circle cx="82" cy="124.4" r="3.6"/><circle cx="170" cy="119.1" r="3.6"/>
+    <circle cx="434" cy="127.9" r="3.8"/><circle cx="520" cy="127.9" r="4.2"/>
   </g>
-  <text x="86"  y="122" text-anchor="middle" class="val" fill="#065f46">86.0%</text>
-  <text x="172" y="121" text-anchor="middle" class="val" fill="#065f46">86.7%</text>
-  <text x="516" y="124" text-anchor="end"    class="val" fill="#065f46">85.3% (13.1 ms)</text>
+  <text x="82"  y="139" text-anchor="start" class="val" fill="#065f46">78.0%</text>
+  <text x="520" y="141" text-anchor="end" class="val" fill="#065f46">76.4% (7B Free-Gen)</text>
 
-  <!-- Continuous Sigmoid (τ_w=0.00) -->
+  <!-- Qwen4-35B-A3B MoE DZ-Mem Probe (3-seed, tau_w=0.05): 4C=99.7, 16C=99.3, 64C=92.0, 256C=85.1, 512C=81.3, 1024C=72.9 -->
+  <polyline fill="none" stroke="#6d28d9" stroke-width="2.3"
+    points="82,76.7 170,77.5 258,93.6 346,108.8 434,117.1 520,135.6"/>
+  <g fill="#6d28d9">
+    <circle cx="82" cy="76.7" r="3.2"/><circle cx="170" cy="77.5" r="3.2"/><circle cx="258" cy="93.6" r="3.4"/>
+    <circle cx="346" cy="108.8" r="3.4"/><circle cx="434" cy="117.1" r="3.4"/><circle cx="520" cy="135.6" r="3.8"/>
+  </g>
+  <text x="258" y="87"  text-anchor="middle" class="val" fill="#5b21b6">92.0%</text>
+  <text x="520" y="156" text-anchor="end" class="val" fill="#5b21b6">72.9% (35B MoE)</text>
+
+  <!-- Continuous Sigmoid (3-seed, tau_w=0, Qwen4-35B MoE): 4C=99.7, 16C=98.9, 64C=58.2, 256C=30.0, 512C=25.7, 1024C=25.2 -->
   <polyline fill="none" stroke="#b91c1c" stroke-width="2.4" stroke-dasharray="6,3"
-    points="86,80.0 172,79.1 258,124.6 344,175.2 430,219.0 516,244.5"/>
+    points="82,76.7 170,78.4 258,168.0 346,230.0 434,239.5 520,240.6"/>
   <g fill="#b91c1c">
-    <circle cx="86"  cy="80.0" r="3.3"/><circle cx="172" cy="79.1" r="3.3"/><circle cx="258" cy="124.6" r="3.8"/>
-    <circle cx="344" cy="175.2" r="3.8"/><circle cx="430" cy="219.0" r="3.8"/><circle cx="516" cy="244.5" r="4.3"/>
+    <circle cx="82" cy="76.7" r="3.0"/><circle cx="170" cy="78.4" r="3.0"/><circle cx="258" cy="168.0" r="3.6"/>
+    <circle cx="346" cy="230.0" r="3.6"/><circle cx="434" cy="239.5" r="3.6"/><circle cx="520" cy="240.6" r="4.0"/>
   </g>
-  <text x="272" y="129" text-anchor="start"  class="val" fill="#991b1b">77.9%</text>
-  <text x="356" y="176" text-anchor="start"  class="val" fill="#991b1b">54.9%</text>
-  <text x="441" y="220" text-anchor="start"  class="val" fill="#991b1b">35.0%</text>
-  <text x="516" y="263" text-anchor="end"    class="val" fill="#991b1b">23.4% (exponential decay)</text>
+  <text x="266" y="172" text-anchor="start" class="val" fill="#991b1b">58.2%</text>
+  <text x="354" y="232" text-anchor="start" class="val" fill="#991b1b">30.0%</text>
+  <text x="514" y="272" text-anchor="end" class="val" fill="#991b1b">25.2% (35B) · 19.4% (7B)</text>
 
+  <!-- 7B Sigmoid 1,024C diamond marker -->
+  <polygon points="520,249.3 524,253.3 520,257.3 516,253.3" fill="#991b1b"/>
   <!-- Native /compact reference -->
-  <rect x="167.5" y="248.8" width="9" height="9" fill="#ea580c"/>
-  <text x="182" y="257" class="val" fill="#9a3412">19.4% Native /compact @ 16C</text>
+  <rect x="166" y="249.3" width="8" height="8" fill="#ea580c"/>
+  <text x="179" y="256" class="val" fill="#9a3412">19.4% /compact @ 16C (7B)</text>
 
-  <g transform="translate(30,350)">
-    <line x1="0" y1="6" x2="18" y2="6" stroke="#1d4ed8" stroke-width="2.6"/><text x="23" y="9.5" class="legend" font-weight="700">DZ-Mem Probe (τ<tspan dy="2.5" font-size="7.2">w</tspan><tspan dy="-2.5"> = 0.05)</tspan></text>
-    <line x1="184" y1="6" x2="202" y2="6" stroke="#047857" stroke-width="2.5"/><text x="207" y="9.5" class="legend" font-weight="700">DZ-Mem 7B Free-Gen</text>
-    <line x1="336" y1="6" x2="354" y2="6" stroke="#b91c1c" stroke-width="2.4" stroke-dasharray="5,2"/><text x="359" y="9.5" class="legend">Continuous Sigmoid (τ<tspan dy="2.5" font-size="7.2">w</tspan><tspan dy="-2.5"> = 0)</tspan></text>
+  <!-- Legend A (2 compact rows) -->
+  <g transform="translate(28,346)">
+    <line x1="0" y1="6" x2="16" y2="6" stroke="#1d4ed8" stroke-width="2.6"/><text x="20" y="9.5" class="legend" font-weight="700">7B Probe</text>
+    <line x1="88" y1="6" x2="104" y2="6" stroke="#0284c7" stroke-width="2.2" stroke-dasharray="4,2"/><text x="108" y="9.5" class="legend">Gemma-4 Probe</text>
+    <line x1="208" y1="6" x2="224" y2="6" stroke="#6d28d9" stroke-width="2.3"/><text x="228" y="9.5" class="legend">35B MoE Probe</text>
+    <line x1="330" y1="6" x2="346" y2="6" stroke="#047857" stroke-width="2.5"/><text x="350" y="9.5" class="legend" font-weight="700">7B Free-Gen (N=16)</text>
+    <line x1="0" y1="24" x2="16" y2="24" stroke="#b91c1c" stroke-width="2.4" stroke-dasharray="5,2"/><text x="20" y="27.5" class="legend">Continuous Sigmoid (τ<tspan dy="2" font-size="7">w</tspan><tspan dy="-2"> = 0, exponential collapse)</tspan></text>
   </g>
 
   <!-- PANEL B (Right): Multi-Rule Recall vs State Bandwidth Pareto -->
-  <rect x="568" y="14" width="538" height="367" rx="4" fill="#fcfcfd" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="584" y="36" class="panel-title">(b) Multi-Rule Recall vs. State Bandwidth Pareto (Qwen3-4B)</text>
-  <text x="584" y="51" class="subtitle">Concurrent policies (N = 4, 8, 12) + overrides + pragmatic decoys; optimal at 1 KB</text>
+  <rect x="568" y="14" width="538" height="377" rx="4" fill="#fcfcfd" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="584" y="35" class="panel-title">(b) Multi-Rule Recall vs. State Bandwidth Pareto (Qwen3-4B)</text>
+  <text x="584" y="50" class="subtitle">Concurrent policies (N = 4, 8, 12) + overrides + pragmatic decoys; optimal at 1 KB</text>
 
   <rect x="815" y="76" width="58" height="220" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
   <text x="844" y="90" text-anchor="middle" class="val" fill="#065f46" font-size="9">Pareto Opt.</text>
@@ -157,7 +179,7 @@
 
   <text x="640" y="284" class="tick">Below ~64 B/rule: overrides degrade (12–22%) while retention stays ~90%</text>
 
-  <g transform="translate(584,350)">
+  <g transform="translate(584,354)">
     <line x1="0" y1="6" x2="18" y2="6" stroke="#1d4ed8" stroke-width="2.4"/><text x="23" y="9.5" class="legend">N = 4 Policies</text>
     <line x1="118" y1="6" x2="136" y2="6" stroke="#047857" stroke-width="2.6"/><text x="141" y="9.5" class="legend" font-weight="700">N = 8 (95.5% decoy resistance)</text>
     <line x1="316" y1="6" x2="334" y2="6" stroke="#6d28d9" stroke-width="2.4"/><text x="339" y="9.5" class="legend" font-weight="600">N = 12 (85 B/rule @ 1 KB)</text>
