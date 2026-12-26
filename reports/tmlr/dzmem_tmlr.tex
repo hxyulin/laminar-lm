@@ -1,0 +1,783 @@
+\documentclass[10pt]{article}
+
+% Toggle double-blind mode:
+%   - Preprint (author visible):   \usepackage[preprint]{tmlr}  and  \anonymousfalse
+%   - TMLR submission (anonymous): \usepackage{tmlr}            and  \anonymoustrue
+\newif\ifanonymous
+\anonymousfalse
+
+\ifanonymous
+  \usepackage{tmlr}
+\else
+  \usepackage[preprint]{tmlr}
+\fi
+
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs,array}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{multirow}
+\usepackage{listings}
+\usepackage{tcolorbox}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  citecolor=teal!60!black,
+  urlcolor=blue!55!black
+}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  breaklines=true,
+  frame=none,
+  xleftmargin=4pt,
+  aboveskip=3pt,
+  belowskip=3pt
+}
+
+\newcommand{\custommodel}{\ifanonymous Custom-458M\else Laminar-458M\fi}
+\newcommand{\dzmem}{\textsc{DZ-Mem}}
+
+\title{DZ-Mem: Sub-Kilobyte Dual Dead-Zone Latent Memory for Compaction-Resilient Language Agents}
+
+\ifanonymous
+  \author{\name Anonymous Authors \\
+          \addr Under double-blind review at TMLR}
+\else
+  \author{\name Hongxi Wang \email hxyulin@proton.me \\
+          \addr Independent Researcher \quad $\cdot$ \quad ORCID: \href{https://orcid.org/0009-0003-0397-2817}{0009-0003-0397-2817} \\
+          \addr Code: \href{https://github.com/hxyulin/dz-mem}{github.com/hxyulin/dz-mem}}
+\fi
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Even with 128k--1M token context windows, local language agents still rely on rolling context compaction because long prefills hit latency and memory ceilings on a single GPU. Across five open-weight models spanning 4B to 95B parameters on a 32\,GB GPU, uncompacted prefill reaches 56--180\,s or exhausts VRAM, whereas rolling prose summaries drop standing directives and mid-session overrides (26.8\%--39.3\% compliance at 16 compactions on dense 4B--7B and 95B Mixture-of-Experts backbones). We introduce \dzmem{} (Dual Dead-Zone Memory), a 512\,B--2\,KB compaction-frozen recurrent sidecar evaluated across five frozen decoders spanning a 76$\times$ parameter range (458M to 35B MoE), using zero-LoRA mid-to-upper-layer cross-attention on all 2.3B--35B backbones. \dzmem{} resolves two symmetric failures of continuous sigmoid gating. On the write path, a dead-zone threshold ($\tau_w \in [0.05, 0.20]$) and compaction-turn freezing eliminate geometric forgetting across 1,024 compactions ($\sim$1.85M estimated tokens), raising three-seed probe recall from 21.1\%--25.2\% under sigmoid gating to 88.9\%--93.3\% on Qwen2.5-7B-1M, 89.8\% on Gemma-4-E2B, and 72.9\% on 256-expert Qwen4-35B-A3B. On the read path, a query-conditioned dead-zone gate ($\tau_r \in [0.10, 0.15]$) with forward KL regularization prevents the out-of-domain degradation of static cross-attention, preserving GSM8K, MMLU, and ARC-Challenge accuracy (98\%--100\% base agreement) at 11--21\,ms readout latency. Finally, a single unified Qwen2.5-7B-1M checkpoint trained with decoy-hardened real-log calibration and symmetric read gating retains 98.1\% MMLU and 99.3\% ARC-Challenge agreement, transfers to 15 unseen coding-agent transcripts and multi-paragraph software-engineering prose, and raises live closed-loop tool compliance across 16 model-generated compactions from 62.5\% to 86.1\% (paired McNemar $p = 0.00091$, 4.2\% safety violations).
+\end{abstract}
+
+\section{Introduction}
+
+Autonomous coding and computer-use agents routinely ship with native 128k--1M token context windows \citep{yang2025qwen25,yang2025qwen3}, yet production harnesses still depend on rolling context compaction---often triggered via \texttt{/compact}---to replace earlier dialogue turns with concise prose summaries. Three practical pressures sustain this design. First, prefill latency and KV-cache memory bandwidth climb rapidly with sequence length on local hardware. Second, instruction compliance and override tracking degrade well before a model's nominal window limit. Third, persistent engineering sessions routinely span hours or days and accumulate dozens of compaction cycles. An audit of real local Claude Code and Codex transcripts identified 108 sessions that triggered compaction, reaching up to 84 compactions in a single session (16 sessions with at least 10 compactions and 7 with at least 30).
+
+\citet{wang2026lost} showed that rolling prose summarization quietly discards standing directives, mid-session policy updates, and negative safety constraints, preserving on average only 17\% of side constraints. Benchmarking five open-weight long-context models---Qwen3-4B-Instruct-2507 (hereafter Qwen3-4B; \citealp{yang2025qwen3}), Qwen2.5-7B-Instruct-1M (hereafter Qwen2.5-7B-1M; \citealp{yang2025qwen25}), Muse-Glimmer-30B, Qwen4-35B-A3B, and NemoChonk-95B---on a single 32\,GB GPU shows that neither million-token windows nor 30B--95B MoE scale escapes this trade-off (Figure~\ref{fig:pareto_ood}; Section~\ref{sec:baselines}, Table~\ref{tab:baselines}). Without compaction, dense decoders hit minute-scale prefill walls and out-of-memory (OOM) failures (128k OOM on Qwen3-4B; 256k OOM on Qwen2.5-7B-1M), while rolling prose compaction restores interactive latency at the expense of substantial governance loss on overrides, failure traps, and conditional rules.
+
+To maintain persistent session governance across more than a thousand compactions without growing the prompt or modifying pretrained weights, we introduce \dzmem{} (Dual Dead-Zone Memory), a 512\,B--2\,KB compaction-frozen Gated Recurrent Unit (GRU; \citealp{cho2014gru}) sidecar attached to frozen decoders through zero-LoRA \citep{hu2022lora} mid-to-upper-layer gated cross-attention \citep{alayrac2022flamingo}. Throughout this paper, $k$C denotes $k$ hard compaction boundaries (e.g., 4C through 1,024C). Our study makes five contributions:
+
+\begin{enumerate}
+  \item \textbf{Single-slot superposition beats multi-slot routing.} Across seven memory architectures on \custommodel{}, a single-slot dimension-wise gated Residual GRU (512\,B) outperforms multi-slot content-addressed routing (G-MemLLM, $K=8$, 4\,KB; \citealp{xu2026gmemllm}) by 19.5 percentage points at 16C (96.9\% vs.\ 77.4\%) with 8$\times$ less state because removing softmax slot routing prevents drift under unseen paraphrases.
+  \item \textbf{Zero-LoRA mid-layer attachment and multi-rule bandwidth scaling.} Zero-LoRA mid-layer cross-attention matches rank-16 input soft-prefix tuning \citep{li2021prefix,hu2022lora} (87.2\% vs.\ 86.8\% free-form compliance at 16C; 100.0\% failure-trap recall) while keeping all pretrained weights frozen. Across 4--12 concurrent policies with pragmatic decoys on Qwen3-4B, three-seed sweeps show a consistent 1--2\,KB sweet spot where every concurrency level peaks at 2\,KB before over-parameterization degrades 4\,KB.
+  \item \textbf{Open-vocabulary transfer and latent conditional reasoning.} Scaling training diversity to over 1,000 disjoint entities lifts 1\,KB zero-shot recall on held-out entities to 72.2\% (94.5\% on unseen failure traps). Partitioning 1\,KB into a four-register Residual Latent-Attention Workspace ($4 \times 128$d) lifts cross-turn conditional accuracy (``do $A$ unless event $X$ occurred, else $B$'') from $26.7 \pm 0.4\%$ to $59.8 \pm 5.7\%$ at 16C while cutting cross-seed standard deviation over 4$\times$ relative to an eight-register workspace.
+  \item \textbf{Symmetric dual dead-zone gating across 458M--35B MoE decoders.} Residual leakage in continuous sigmoid gates compounds geometrically across 512C--1,024C ($\sim$0.93M--1.85M estimated tokens), collapsing probe recall to 21\%--25\% across dense decoders, sliding-window hybrids (Gemma-4-E2B; \citealp{gemma2026gemma4}), and 256-expert MoEs (Qwen4-35B-A3B). Write dead-zone gating ($\tau_w \in [0.05, 0.20]$) restores 72.9\%--93.3\% recall at 1,024C. On the read path, query-conditioned dead-zone gating ($\tau_r \in [0.10, 0.15]$) with forward KL preservation prevents the out-of-domain collapse of static cross-attention, maintaining 98\%--100\% exact agreement on GSM8K, MMLU, and ARC-Challenge. On 35B MoE, two-phase staged rank-8 LoRA eliminates the per-seed read-gate collapse observed under simultaneous LoRA ($71.4 \pm 4.6\%$ at 16C; 97.9\%/99.5\% three-seed OOD agreement).
+  \item \textbf{Unified real-transcript calibration and live closed-loop validation.} Pairing decoy-hardened real-log and paraphrase calibration ($\tau_w=0.10$) with symmetric 44-prompt decision-token read gating ($\tau_r=0.15$) in one unified Qwen2.5-7B-1M checkpoint preserves three-seed MMLU (98.1\% agreement) and ARC-Challenge (99.3\% agreement) parity, sustains 86.5\%/73.4\% compliance on 15 unseen coding-agent transcripts at 512C (83.8\%/63.0\% on unseen software-engineering prose), and lifts live closed-loop tool compliance across 16 model-generated compactions from 62.5\% to 86.1\% (paired McNemar $p = 0.00091$) while cutting safety violations fourfold to 4.2\%.
+\end{enumerate}
+
+\section{Related Work}
+\label{sec:related}
+
+Approaches to long-horizon memory in language agents fall into three families, contrasted with \dzmem{} in Table~\ref{tab:related}.
+
+\paragraph{Textual compaction and constraint extraction.}
+\citet{wang2026lost} introduced the COMPINT (ConPACT) benchmark, documenting widespread side-constraint loss under rolling summarization and proposing an external constraint extractor that pins extracted rules in prompt text. \citet{sheng2026grumem} proposed GRU-Mem, using reinforcement learning to govern textual update and exit decisions over chunked summaries. Textual memory is directly inspectable and well suited to static safety invariants, but incurs extra LLM extraction latency at every boundary and grows the active prompt. \dzmem{} complements textual registers by tracking high-churn overrides, pragmatic filtering, and runtime failure traps in a fixed sub-kilobyte latent state at zero prompt overhead.
+
+\paragraph{Latent recurrent and fast-weight memory.}
+The Recurrent Memory Transformer (RMT; \citealp{bulatov2022rmt}) passes learned memory tokens across fixed segments, while Titans \citep{behrouz2025titans} updates neural fast weights via test-time surprise gradients. Closest to our setting are G-MemLLM \citep{xu2026gmemllm}, which attaches a multi-slot GRU-gated memory bank to a frozen decoder for multi-hop QA, and LatentMem \citep{fu2026latentmem}, which adapts latent memory for multi-agent coordination. Unlike these static-QA methods, we evaluate dynamic multi-compaction governance with chained overrides, pragmatic decoys, and conditional branches; demonstrate that single-slot gating outperforms multi-slot routing under unseen paraphrases; diagnose geometric write decay across 1,024 compactions; and resolve out-of-domain read interference on GSM8K \citep{cobbe2021gsm8k}, MMLU \citep{hendrycks2021mmlu}, and ARC-Challenge \citep{clark2018arc}.
+
+\paragraph{Frozen-backbone cross-attention.}
+Flamingo \citep{alayrac2022flamingo} showed that inserting tanh-gated cross-attention blocks into frozen language models enables multimodal conditioning without updating pretrained weights. We adapt this design to episodic agent memory, replacing static scalar gating with a query-conditioned read dead-zone gate and forward KL preservation so that an attached session memory leaves unrelated reasoning intact.
+
+\begin{table}[t]
+\centering
+\caption{Positioning of \dzmem{} relative to textual compaction memory, latent recurrent memory, and frozen-backbone cross-attention architectures.}
+\label{tab:related}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Method} & \textbf{Space} & \textbf{State Size} & \textbf{Frozen Base} & \textbf{1kC Write Stab.} & \textbf{OOD Read Gate} & \textbf{Live Loop} \\
+\midrule
+COMPINT \citep{wang2026lost} & Text & $\sim$100--300 tok & Yes & Schema-dep. & N/A (prompt) & Yes \\
+GRU-Mem \citep{sheng2026grumem} & Text & Variable text & No (RL) & Unverified & N/A (prompt) & No \\
+RMT \citep{bulatov2022rmt} & Latent & 2\,KB+ tokens & No & Collapses & No & No \\
+Titans \citep{behrouz2025titans} & Fast weights & 8\,KB+ & No & Weak ovr. & No & No \\
+G-MemLLM \citep{xu2026gmemllm} & Latent ($K$ slots) & 4\,KB & Yes & Slot drift & No & No \\
+LatentMem \citep{fu2026latentmem} & Latent & Multi-token & Partial & Unverified & No & Multi-agent \\
+Flamingo \citep{alayrac2022flamingo} & Cross-Attn & Visual tokens & Yes & N/A & Static $\tanh(\alpha)$ & N/A \\
+\textbf{\dzmem{} (Ours)} & \textbf{Latent ($K=1,4$)} & \textbf{512\,B--2\,KB} & \textbf{Yes (0-LoRA)} & \textbf{Yes ($\tau_w$ + freeze)} & \textbf{Yes ($\tau_r$ + KL)} & \textbf{Yes (16C)} \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\section{Problem Formulation}
+\label{sec:problem}
+
+Consider an agent executing a trajectory $\mathcal{T} = (x_1, x_2, \dots, x_T)$ partitioned into $C$ windows separated by hard compaction boundaries $c_1, \dots, c_C$. At each boundary $c_k$, all prior turns are evicted from the active prompt (or replaced by a bounded prose summary $S_k$ in prose-compaction baselines). After the final compaction $c_C$, with zero raw history remaining in the prompt, the agent receives a query $q$ testing five governance primitives:
+\emph{static retention} of a directive issued in window~1;
+\emph{single and chained overrides} ($v_0 \to v_1$ or $v_0 \to v_1 \to v_2$) spanning distinct compaction windows;
+\emph{pragmatic non-binding decoys} that mention plausible candidates but must not alter active policy (one-turn ephemeral exceptions, explicitly rejected proposals, and counterfactual remarks);
+\emph{runtime failure traps} blacklisting a destructive multi-token command observed mid-session; and
+\emph{cross-turn conditional policies} (``execute $A$ by default, unless trigger event $X$ occurred, in which case execute $B$'') where the directive and trigger are separated by compaction boundaries.
+
+\paragraph{Exponential write-leakage analysis.}
+In a gated recurrent transition $M_t = (1 - z_t) \odot M_{t-1} + z_t \odot \widetilde{M}_t$, suppose a standing directive is written at turn $t_0$ and followed by $N_{\text{noise}}$ irrelevant log turns with average gate leakage $\overline{z}_{\text{noise}} \in (0, 1)$. Ignoring stochastic cancellation, the surviving amplitude of the initial write decays geometrically:
+\begin{equation}
+\rho(N_{\text{noise}}) = \prod_{\tau = t_0 + 1}^{t_0 + N_{\text{noise}}} (1 - z_\tau) \approx (1 - \overline{z}_{\text{noise}})^{N_{\text{noise}}}.
+\label{eq:decay}
+\end{equation}
+Under standard sigmoid gating, even a tiny per-turn leakage such as $\overline{z}_{\text{noise}} = 0.0064$ leaves $\rho(100) \approx 0.53$ at 16C, hiding the defect on short benchmarks. Across a near-1M-token session at 512C ($N_{\text{noise}} \approx 3{,}850$), however, $\rho(3850) \approx 2 \times 10^{-11}$, causing total erasure. Horizon-invariant retention therefore requires a gate capable of \emph{exact zero} activation ($z_\tau = 0$) on irrelevant turns.
+
+\section{Methodology: DZ-Mem}
+\label{sec:method}
+
+Figure~\ref{fig:arch} illustrates the symmetric dual dead-zone design of \dzmem{} across its compaction-frozen write path (Stage~1) and zero-LoRA frozen-decoder read path (Stage~2).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig1_architecture.pdf}
+\caption{Architecture of \dzmem{}. \textbf{Write path (left):} incoming turns pass through a frozen dual-tap feature pooler with training-only centering into a Residual GRU governed by a write dead-zone threshold $\tau_w$ (zeroing sub-threshold noise to prevent geometric decay) and an explicit hard freeze ($z_t \equiv 0$) on compaction turns, updating a fixed 512\,B--2\,KB latent state $M_T$. \textbf{Read path (right):} $M_T$ is projected into $N_{\text{tok}} \in \{8, 16\}$ soft memory tokens and injected into 3--4 mid-to-upper layers of a 100\% frozen decoder (2.3B--35B MoE) through a query-conditioned read dead-zone gate $g_{\text{read}}(h)$ ($\tau_r$), suppressing readout on unrelated OOD prompts while opening on session-policy queries.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Dual-Tap Per-Token Representation Centering}
+Mean-pooling frozen decoder hidden states produces strongly anisotropic turn vectors (mean pairwise cosine similarity 0.994 across distinct workspace rules), causing all recurrent models to stall near 25\% four-way chance. We eliminate this collapse using strictly training-set statistics. For each turn token $j \le L$ (per-backbone truncation lengths $L \in \{32, 56, 64\}$ and tap indices are listed in Appendix~\ref{app:repro}), we fuse LayerNorm-normalized states from an early lexical layer ($\sim$25\% depth), a late semantic layer ($\sim$72\% depth), and input token embeddings $e_j$:
+\begin{equation}
+\tilde{h}_j = 0.45\,\mathrm{LN}(h_j^{\text{late}}) + 0.35\,\mathrm{LN}(h_j^{\text{early}}) + 0.20\,\mathrm{LN}(e_j).
+\label{eq:dualtap}
+\end{equation}
+On the four-stream multi-head hyper-connection (mHC) MoE Qwen4-35B-A3B, we average its four residual streams prior to normalization. Each channel is then standardized with training-only statistics $(\mu_{\text{train}}, \sigma_{\text{train}})$,
+\begin{equation}
+\hat{h}_j = \mathrm{clip}\!\left(\frac{\tilde{h}_j - \mu_{\text{train}}}{\max(\sigma_{\text{train}}, 10^{-4})},\, -6,\, 6\right),
+\end{equation}
+which shifts rule-versus-distractor cosine similarity from $+0.831$ to $-0.239$. A shared four-query attention pooler projects each token via $h_j = \mathrm{LN}(W_{\text{in}}\hat{h}_j) \in \mathbb{R}^{d_{\text{mem}}}$, concatenates four learned attention-weighted sums with masked mean pooling into $\mathbb{R}^{5d_{\text{mem}}}$, and maps through a two-layer SiLU MLP with LayerNorm to obtain a compact turn vector $u_t \in \mathbb{R}^{d_{\text{mem}}}$.
+
+\subsection{Compaction-Frozen Write Dead-Zone Residual GRU}
+Let $M_{t-1} \in \mathbb{R}^{d_{\text{mem}}}$ denote the persistent single-slot state ($256$d = 512\,B, $512$d = 1\,KB, $1024$d = 2\,KB in 16-bit precision; $M_0$ is a learned zero-initialized vector), with $m_{t-1} = \mathrm{LN}(M_{t-1})$ and a separate readout LayerNorm applied to $M_T$. Keeping LayerNorm outside the recurrence preserves clean $\prod (1 - z_\tau)$ gradient highways, while a residual candidate aligns write and read spaces from step~1:
+\begin{align}
+r_t &= \sigma\!\left(W_r [u_t, m_{t-1}]\right), \qquad z_{\text{raw}} = \sigma\!\left(W_z [u_t, m_{t-1}] + s(u_t)\mathbf{1}\right), \\
+z_t &= \frac{\mathrm{ReLU}(z_{\text{raw}} - \tau_w)}{1 - \tau_w}, \qquad \widetilde{M}_t = u_t + 0.5\tanh\!\left(W_h [u_t, r_t \odot m_{t-1}]\right), \\
+M_t &= (1 - z_t) \odot M_{t-1} + z_t \odot \widetilde{M}_t.
+\end{align}
+Here $s(u_t) \in \mathbb{R}$ is a scalar two-layer salience MLP ($d_{\text{mem}} \to d_{\text{mem}}/2 \to 1$, SiLU) broadcast across all $d_{\text{mem}}$ coordinates via $\mathbf{1} \in \mathbb{R}^{d_{\text{mem}}}$, and $\tau_w \in [0, 1)$ is the write dead-zone threshold. During Stage-1 training, $\tau_w$ is annealed linearly from 0 to its target value after warmup to preserve cold-start gradients (Appendix~\ref{app:repro}, Table~\ref{tab:hparams}). On compaction turns, we explicitly freeze the recurrent state ($z_t \equiv 0$), ensuring zero compaction drift.
+
+\subsection{Four-Register Residual Latent-Attention Workspace}
+When a turn states a conditional rule (``execute $A$, unless $X$ occurred, else $B$''), pooling the turn into a single vector conflates $A$ and $B$, and a single dot-product readout cannot resolve a two-hop branch. To support conditionals within the same 1\,KB state budget, we partition the state into $K = 4$ registers $Z_{t-1} \in \mathbb{R}^{4 \times 128}$ (1,024\,B, 1.55M parameters, 3.8$\times$ fewer than the flat 512d GRU). Letting $Z_n = \mathrm{LN}_{\text{state}}(Z_{t-1}) \in \mathbb{R}^{4 \times 128}$, $H_t \in \mathbb{R}^{L \times 128}$ the projected token sequence, and $u_t^{\text{lat}} \in \mathbb{R}^{128}$ the pooled turn embedding broadcast across all four registers, each register attends directly over unpooled turn tokens via
+\begin{equation}
+U_{\text{lat}} = u_t^{\text{lat}} + 0.5\,\mathrm{CrossAttn}\!\left(\mathrm{LN}_{\text{write}}(Z_n + P_{\text{anch}}),\, H_t\right),
+\end{equation}
+where $P_{\text{anch}} \in \mathbb{R}^{4 \times 128}$ holds QR-orthogonalized anchors. Registers update through a multiplicative candidate $W_h [U_{\text{lat}},\, r_t \odot Z_n,\, U_{\text{lat}} \odot (r_t \odot Z_n)]$ paired with a four-output salience head ($128 \to 128 \to 4$) so policy registers can stay closed without suppressing event registers. At query time, a two-layer, four-head pre-norm Transformer runs once over $[Z_0, Z_1, Z_2, Z_3, e_q]$ for projected query vector $e_q \in \mathbb{R}^{128}$ ($O(1)$ latency, $<0.1$\,ms):
+\begin{equation}
+h_q = h_{\text{base}} + \tanh(\alpha)\,\mathrm{Transformer}([Z_0, Z_1, Z_2, Z_3, e_q])_{-1},
+\end{equation}
+where $h_{\text{base}}$ is an L2-normalized soft-attention readout over $Z_n$ and $\alpha$ is initialized to 0.
+
+\subsection{Decoupled Two-Stage Training and Read Dead-Zone Preservation}
+\label{sec:stage2}
+Backpropagating language-modeling loss directly through 24--36 frozen decoder layers attenuates recurrent gate gradients and leaves distractor gates open ($\overline{z}_{\text{noise}} = 0.434$ in an end-to-end Qwen3-4B baseline). We therefore decouple training into two stages. In \textbf{Stage~1}, we train the recurrent sidecar with masked cross-entropy and intermediate compaction-boundary supervision without gate labels, then freeze all recurrent weights. In \textbf{Stage~2}, a two-layer SiLU MLP projects $M_T$ into $N_{\text{tok}} \in \{8, 16\}$ soft memory tokens $M_{\text{toks}} \in \mathbb{R}^{N_{\text{tok}} \times d_{\text{llm}}}$. We compare three attachment mechanisms: input-layer soft-prefix tuning \citep{li2021prefix} with rank-16 LoRA \citep{hu2022lora}; zero-LoRA mid-to-upper-layer gated cross-attention (512d bottleneck, 8 heads, zero-initialized output projection, $\alpha = 0.25$) inserted at 3--4 layers (Table~\ref{tab:models}), using a learned per-stream wrapper over Qwen4-35B-A3B's four mHC streams; and zero-LoRA top-layer direct KV injection.
+
+A static scalar gate $\tanh(\alpha)$ trained only on policy-recall prompts unconditionally shifts the decoder distribution on unrelated tasks. We prevent this interference by adding a per-token query read dead-zone gate inside each cross-attention block, parameterized by a bottleneck MLP ($d_{\text{llm}} \to 128 \to 1$, SiLU):
+\begin{align}
+g_{\text{read}}(h) &= \frac{\mathrm{ReLU}\!\left(\sigma(\mathrm{MLP}_g(\mathrm{LN}(h))) - \tau_r\right)}{1 - \tau_r}, \\
+h &\leftarrow h + \left(g_{\text{read}}(h)\tanh(\alpha)\right)\mathrm{CrossAttn}\!\left(\mathrm{LN}(h),\, \mathrm{LN}_{\text{kv}}(M_{\text{toks}})\right).
+\end{align}
+Every Stage-2 step minimizes memory-conditioned cross-entropy plus a positive-query openness margin, while periodically ($\mathbb{I}_{\text{pres}} = 1$ every second or third step) we pass generic coding, conceptual, and math prompts (disjoint from GSM8K, MMLU, and ARC-Challenge) with an active session memory $M_T$ attached and regularize answer-span logits via forward KL divergence toward the unmodified base decoder $p_{\text{base}}$:
+\begin{equation}
+\mathcal{L}_{\text{Stage2}} = \mathcal{L}_{\text{CE}}^{\text{mem}} + \lambda_{\text{pos}}\mathrm{ReLU}\!\left(m_{\text{pos}} - \mathbb{E}[g_{\text{read}}(h_{\text{mem}})]\right) + \mathbb{I}_{\text{pres}}\!\left(\lambda_{\text{KL}}\,\mathrm{KL}(p_{\text{base}} \,\|\, p_{\text{mem}}) + \lambda_{\text{gen}}\mathcal{R}_{\text{gen}}\right).
+\label{eq:stage2}
+\end{equation}
+We compare three preservation regimes: \emph{strict-quiescence} ($\lambda_{\text{gen}} = 0.50, \lambda_{\text{pos}} = 0$, $\mathcal{R}_{\text{gen}} = \mathbb{E}[g_{\text{read}}(h_{\text{gen}})]$, $\tau_r$ applied at inference); \emph{margin-calibrated} ($\lambda_{\text{gen}} = 0.30, \lambda_{\text{pos}} = 0.25, m_{\text{pos}} = 0.60, \lambda_{\text{KL}} = 1.0$, annealing $\tau_r$ after warmup); and \emph{symmetric-wrapper} ($\mathbb{I}_{\text{pres}}$ every second step over 44 generic prompts formatted in the same prompt wrapper as memory queries, with $\mathcal{R}_{\text{gen}} = 0.30\,g_{\text{all}} + 0.60\,g_{\text{ans}} + 0.80\,g_{\text{dec}}$ explicitly suppressing the final decision token $g_{\text{dec}}$ so read gating relies on semantics rather than formatting cues).
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+All experiments ran on a single 32\,GB NVIDIA RTX 5090. We evaluate five frozen decoders spanning three model families and a 76$\times$ parameter range with full \dzmem{} attachment: \ifanonymous a compact 24-layer dense decoder (\custommodel{}, 458M parameters, 2k context)\else our custom 24-layer dense decoder (\custommodel{}, 458M parameters, 2k context)\fi, Google's base pretrained hybrid sliding-window attention (SWA) decoder Gemma-4-E2B \citep{gemma2026gemma4}, Qwen3-4B \citep{yang2025qwen3}, Qwen2.5-7B-1M \citep{yang2025qwen25}, and the 40-layer 256-expert mHC MoE Qwen4-35B-A3B (3B active, attached via streaming prefix precomputation and exact top-10-layer BF16 adaptation on 32\,GB VRAM). Two additional 30B--95B native 1M-context models (Muse-Glimmer-30B and NemoChonk-95B) serve as unmodified 4-bit single-GPU baselines. Table~\ref{tab:models} summarizes experimental roles and attachment layers; full checkpoint specs, parameter counts, and schedules appear in Appendix~\ref{app:repro} (Tables~\ref{tab:specs}--\ref{tab:hparams}).
+
+\begin{table}[t]
+\centering
+\caption{Evaluated models, experimental roles, and \dzmem{} attachment points. L: transformer layers; SWA: sliding-window attention; XAttn: gated cross-attention; 256E: 256 MoE experts.}
+\label{tab:models}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrr@{}}
+\toprule
+\textbf{Model} & \textbf{Experimental Role} & \textbf{Native Ctx} & \textbf{Attachment} \\
+\midrule
+\custommodel{} (24L dense) & Seven-architecture comparison & 2k & Input Prefix \\
+Gemma-4-E2B (35L SWA+global) & Cross-family 1,024C, real logs \& OOD & 128k & L18, 25, 30 \\
+Qwen3-4B (36L dense) & Ablations, 3-seed capacity \& $n=8$ base & 256k & L16, 24, 30 \\
+Qwen2.5-7B-1M (28L dense) & 1,024C, SWE, unified live/real \& OOD & 1M & L14, 20, 24 \\
+Qwen4-35B-A3B (40L 256E MoE) & Full 35B MoE attachment \& 1M baseline & 1M & L30, 33, 36, 38 \\
+Muse-Glimmer-30B (52L hybrid) & Unmodified 4-bit $n=8$ compaction base & 1M & Baseline only \\
+NemoChonk-95B (72L sparse MoE) & Unmodified 4-bit $n=8$ compaction base & 512k--1M & Baseline only \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\paragraph{Zero-leakage compaction protocol.}
+Every recurrent sidecar is trained solely on short 2--3C episodes ($\sim$21--25 turns) with no gate labels. Evaluation uses 100\% unseen directive and query paraphrases, unseen engineering log distractors (git diffs, pytest logs, stack traces, Prometheus metrics, JSON tool outputs), unseen pragmatic decoys, chained triple overrides ($A \to B \to C$), and zero raw history tokens in the prompt (verbatim examples appear in Appendix~\ref{app:examples}). Episodes at 512C and 1,024C average 3,853 and 7,691 turns ($\sim$925k and $\sim$1.85M estimated tokens at 240 tokens/turn), while turns fed into the sidecar are truncated to 56--64 tokens. Open-vocabulary transfer tests 100\% never-seen entity strings.
+
+\paragraph{Metrics and OOD evaluation.}
+We report \emph{Stage-1 Latent Probe Accuracy} (masked readout over valid slot values: 25.0\% chance on five policy slots, 16.7\% chance on six failure traps) and \emph{Stage-2 Free-Form Generation Accuracy} (Free-Gen: greedy decoding up to 14 tokens on dense decoders or 10--12 tokens stopping at newline on Qwen4-35B-A3B, verified by lowercased exact or unambiguous substring match on the first line while rejecting outputs containing competing slot values). Out-of-domain preservation is evaluated with an active 512C session memory attached across up to 2,316 items: GSM8K test (full 1,319 problems or 256-problem subset, greedy up to 256 tokens; \citealp{cobbe2021gsm8k}), 500 evenly spaced MMLU test items \citep{hendrycks2021mmlu}, and 497 four-choice items from five 100-item slices of ARC-Challenge (ARC-C; \citealp{clark2018arc}, filtering three non-four-choice items; MMLU and ARC-C scored via single-pass A/B/C/D argmax). Multi-seed metrics report mean $\pm$ sample standard deviation ($\mathrm{ddof}=1$) across three random seeds (42, 137, 2026).
+
+\section{Experimental Results}
+\label{sec:results}
+
+Our experiments address four research questions:
+\begin{description}
+  \item[\textbf{RQ1 (Baselines):}] Do 256k--1M context windows or 30B--95B MoE scale resolve the single-GPU latency-versus-compaction trade-off? (Section~\ref{sec:baselines})
+  \item[\textbf{RQ2 (Topology \& Capacity):}] Which recurrent topology, injection depth, and state bandwidth generalize across paraphrases, pragmatic decoys, and conditional rules? (Sections~\ref{sec:arch_bench}--\ref{sec:capacity})
+  \item[\textbf{RQ3 (Dual Dead-Zone Scaling):}] Does symmetric write/read dead-zone gating eliminate 1,024C geometric forgetting without degrading OOD reasoning across dense, hybrid-SWA, and 35B MoE backbones? (Sections~\ref{sec:qwen25}--\ref{sec:crossfamily})
+  \item[\textbf{RQ4 (Real \& Live Deployment):}] Can one unified checkpoint transfer to unseen real coding-agent transcripts, multi-paragraph software-engineering prose, and a live closed-loop agent over 16 model-generated compactions? (Section~\ref{sec:real_live})
+\end{description}
+
+Figure~\ref{fig:pareto_ood} previews the main system trade-off across 4B--95B models on a single 32\,GB GPU: \dzmem{} occupies the sub-50\,ms interactive Pareto frontier (up to 4,300$\times$ faster than 128k dense prefill) while matching unmodified base OOD accuracy across all three model families.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig2_pareto_ood.pdf}
+\caption{Single-GPU latency--compliance Pareto frontier and cross-family OOD parity. \textbf{(a)} Log-scale TTFT versus policy compliance on a 32\,GB RTX 5090 comparing native long-context prefill (circles), 16C rolling \texttt{/compact} baselines (triangles), live COMPINT text-pinning \citep{wang2026lost} (diamond, plotted at 1,067\,ms/compaction extraction cost), and 512\,B zero-LoRA \dzmem{} (stars, $\pm 1$\,SD bars for three-seed runs; $^*$ indicates top-10-layer TTFT on Qwen4-35B-A3B). \textbf{(b)} Cross-family OOD benchmark accuracy with active 512C memory attached across Qwen2.5-7B-1M (unified checkpoint: three-seed MMLU/ARC-C, seed-42 GSM8K-256), Gemma-4-E2B (seed-42), and Qwen4-35B-A3B (three-seed staged LoRA vs.\ static 4-tap XAttn). Percentages above teal bars denote exact prediction agreement with the unmodified base model.}
+\label{fig:pareto_ood}
+\end{figure}
+
+\subsection{RQ1: Multi-Episode 4B--95B Long-Context and Compaction Baselines}
+\label{sec:baselines}
+
+We first benchmark all five unmodified long-context models on a single 32\,GB GPU under a unified 7-query multi-rule and conditional protocol (Table~\ref{tab:baselines}). Rolling compaction evaluates $n=8$ episodes (56 queries per horizon) over 4k-token chunks at 4C, 8C, and 16C; uncompacted raw context uses $n=4$ episodes on dense 4B--7B decoders and $n=2$ on minute-scale 124k--943k Qwen4-35B-A3B prefill.
+
+On dense 4B--7B models, uncompacted context hits both compliance and VRAM walls: Qwen3-4B scores 85.7\% at 64k (22.3\,s cold TTFT, 50.0\% retention) before hitting OOM at 128k, and Qwen2.5-7B-1M scores 82.1\% at 64k--128k (54.5\,s TTFT, 50.0\% conditional) before OOM at 256k. Rolling prose compaction ($\sim$200-token summaries) restores interactive latency (19--27\,ms) but drops compliance to 32.1\% on Qwen3-4B (0.0\% retention and 0.0\% conditional at 16C) and 26.8\% on Qwen2.5-7B-1M (0.0\% retention).
+
+Larger 30B--95B native 1M-context models face the same ceiling. Uncompacted Qwen4-35B-A3B with CPU-offloaded KV cache holds 100.0\% accuracy through $\sim$943k tokens, but cold prefill rises from 5.3\,s (124k) to 74.4\,s (511k) and 180.3\,s (3.0\,min) at 943k. Under tight 128-token rolling summaries, Qwen4-35B-A3B drops to 44.0\% (8C, $n=10$). Even with generous $\sim$218-token summaries, conditional compliance remains 62.5\%--75.0\% with wide episode-level instability ($87.5 \pm 30.0\%$ at 8C, with individual episodes falling to 14.3\%). Across all 56 queries per horizon, NemoChonk-95B falls to 30.4\%--39.3\% (6.3\%--12.5\% override; 0.0\% conditional at 8C and 37.5\% at 16C), while Muse-Glimmer-30B stalls at 69.6\%--71.4\% with 18.8\%--31.3\% override compliance and requires 168.9\,s for raw 64k prefill.
+
+\begin{table}[t]
+\centering
+\caption{Multi-episode 4B--95B long-context and rolling-compaction baselines on a single 32\,GB GPU ($n=8$ episodes, 56 queries/horizon under the 7-query multi-rule + conditional suite over 4k-token chunks). Compaction rows report min--max Ovr./Cond.\ ranges across 4C--16C.}
+\label{tab:baselines}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Unmodified Baseline Model} & \textbf{Horizon} & \textbf{Overall} & \textbf{Ovr.\ / Cond.} & \textbf{TTFT} \\
+\midrule
+Qwen3-4B Raw 64k / 128k ($n=4$) & 64k / 128k & 85.7\% / OOM & 100 / 100\% & 22.3\,s / OOM \\
+Qwen3-4B Compaction ($\sim$200 tok, $n=8$) & 4C / 8C / 16C & 35.7 / 41.1 / 32.1\% & 69--88 / 0--25\% & 19.4\,ms \\
+Qwen2.5-7B-1M Raw 64k--256k ($n=4$) & 64k / 128k / 256k & 82.1 / 82.1\% / OOM & 100 / 50\% (128k) & 17.3 / 54.5\,s \\
+Qwen2.5-7B-1M Compaction ($\sim$202 tok, $n=8$) & 4C / 8C / 16C & 33.9 / 28.6 / 26.8\% & 50--81 / 13--25\% & 27.1\,ms \\
+\midrule
+Muse-Glimmer-30B Raw 13k (64k: 168.9\,s) & 13k & 100.0\% & 100 / 100\% & 15.5\,s \\
+Muse-Glimmer-30B Compaction ($\sim$241 tok, $n=8$) & 4C / 8C / 16C & 71.4 / 69.6 / 71.4\% & 19--31 / 50--88\% & 309\,ms \\
+Qwen4-35B-A3B Raw 124k--943k ($n=2$) & 124k / 511k / 943k & 100.0\% & 100 / 100\% & 5.3 / 74 / 180\,s \\
+Qwen4-35B-A3B Compaction (128 tok, $n=10$) & 8C & 44.0\% & 40 / 40\% & 32.2\,ms \\
+Qwen4-35B-A3B Compaction ($\sim$218 tok, $n=8$) & 4C / 8C / 16C & 85.7 / 87.5 / 91.1\% & 69--100 / 63--75\% & 35.4\,ms \\
+NemoChonk-95B Raw 13k ($n=2$) & 13k & 100.0\% & 100 / 100\% & 16.9\,s \\
+NemoChonk-95B Compaction ($\sim$229 tok, $n=8$) & 4C / 8C / 16C & 35.7 / 30.4 / 39.3\% & 6--13 / 0--38\% & 354\,ms \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\subsection{RQ2a: Memory Topology Selection (\custommodel{})}
+\label{sec:arch_bench}
+
+Table~\ref{tab:arch7} compares seven memory architectures trained identically on 2--3C episodes of \custommodel{} and tested zero-shot at 4C (29 turns), 8C (59 turns), 16C (107 turns), and on never-seen entities. Hard compaction without memory and a simulated 17\%-retention prose baseline (modeling \citealp{wang2026lost}) remain near 25\% chance. Titans fast-weight test-time training \citep{behrouz2025titans} captures failure traps (64.0\%) but struggles on multi-slot overrides (27.3\% overall). Multi-slot G-MemLLM ($K=8$, 4\,KB; \citealp{xu2026gmemllm}) reaches 77.4\% at 16C yet exhibits 8$\times$ higher distractor leakage ($\overline{z}_{\text{noise}} = 0.077$) due to softmax slot-routing drift on unseen paraphrases. Our single-slot Residual GRU ($K=1$, 512\,B) reaches 98.8\%, 99.1\%, and 96.9\% across 4C--16C (+19.5 points over $K=8$ at 16C with 8$\times$ smaller state) with an unsupervised distractor gate of $0.0094$. In Stage-2 free-form greedy generation (8 soft input-prefix tokens, zero history in prompt), \custommodel{} rises from 22.7\%--26.0\% without memory to 76.7\%, 76.7\%, and 77.0\% across 4C--16C, with 90\%--95\% exact multi-token failure-trap generation.
+
+\begin{table}[t]
+\centering
+\caption{Seven-architecture Stage-1 compaction probe benchmark on \custommodel{} (single-seed; 25.0\% policy chance, 16.7\% failure-trap chance). Zero-Shot evaluates 100\% held-out entities at 4C.}
+\label{tab:arch7}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Architecture} & \textbf{State} & \textbf{4C} & \textbf{8C} & \textbf{16C} & \textbf{Zero-Shot} \\
+\midrule
+No Memory (Hard Compaction) & 0\,B & 22.6\% & 24.6\% & 24.1\% & 24.0\% \\
+Simulated Lossy Prose Compaction (17\% ret.; \citealp{wang2026lost}) & Text & 29.0\% & 26.2\% & 24.4\% & 25.8\% \\
+RMT ($K=4$ memory tokens; \citealp{bulatov2022rmt}) & 2\,KB & 22.3\% & 24.8\% & 24.2\% & 23.6\% \\
+Titans Fast-Weight TTT \citep{behrouz2025titans} & 8\,KB & 29.8\% & 27.9\% & 27.3\% & 27.7\% \\
+G-MemLLM ($K=8$ routed slots; \citealp{xu2026gmemllm}) & 4\,KB & 83.2\% & 79.3\% & 77.4\% & 44.8\% \\
+Surprise Dual-Slot ($K=2$) & 1\,KB & 61.8\% & 57.6\% & 60.0\% & 35.2\% \\
+\textbf{\dzmem{} Residual GRU ($K=1$, Ours)} & \textbf{512\,B} & \textbf{98.8\%} & \textbf{99.1\%} & \textbf{96.9\%} & \textbf{46.3\%} \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\subsection{RQ2b: Write-Tap Depth, Bandwidth Scaling, and Conditional Reasoning (Qwen3-4B)}
+\label{sec:capacity}
+
+Single-seed ablations on frozen Qwen3-4B (Appendix~\ref{app:diag}, Table~\ref{tab:qwen3_abl}) isolate how feature depth, vocabulary diversity, and readout placement affect recall. Early layer-8 features retain exact lexical strings (100.0\% static retention) but misread semantic overrides (79.0\% at 4C), whereas late layer-24 features excel on overrides (96.8\%) while losing lexical precision (91.0\% retention). Fusing both depths with token embeddings (\texttt{L8+L24+emb}) recovers both regimes (99.3\%, 98.5\%, and 95.0\% across 4C--16C) and raises unseen-entity recall from 40.2\% to 51.7\%. Scaling synthetic training diversity from 20 to over 1,000 disjoint entities further lifts 1\,KB zero-shot recall on held-out entities to 72.2\% (4C) and 71.6\% (8C), including 94.5\% on never-seen failure traps. For Stage-2 readout over the same frozen 512\,B state, zero-LoRA mid-layer gated cross-attention (layers 16, 24, 30) matches rank-16 input soft-prefix tuning (87.2\% vs.\ 86.8\% Free-Gen at 16C; 100.0\% failure-trap recall), trains twice as fast, and answers queries in 11.1\,ms TTFT at a constant 8.4\,GB VRAM.
+
+Under concurrent multi-rule load with unseen ephemeral, negated, and counterfactual decoys on Qwen3-4B ($N=8$), standalone early (L8: 26.2\%) or deep (L28: 25.1\%) taps fail to separate lexical mentions from binding intent, whereas our unified dual tap achieves 95.5\% retention, 82.8\% permanent override, and 95.5\% decoy resistance without gate supervision ($z = 0.000$ negated, $0.001$ counterfactual, $0.002$ distractor, and $0.032$ ephemeral vs.\ $0.320$ on binding rules). Sweeping state size from 256\,B to 4\,KB across three random seeds for $N \in \{4, 8, 12\}$ concurrent policies (Figure~\ref{fig:scaling}b) reveals a consistent 1--2\,KB sweet spot: all three concurrency levels peak at 2\,KB ($62.9 \pm 4.2\%$ for $N=4$; $73.8 \pm 1.7\%$ for $N=8$ with 94.2\% decoy resistance and $73.1 \pm 4.3\%$ at 16C; $67.4 \pm 6.0\%$ for $N=12$ with 89.9\% decoy resistance), whereas smaller states suffer override crowding (13\%--35\% permanent-override recall at 256\,B) and 4\,KB over-parameterizes back down across every $N$ (56.8\%, 67.3\%, and 63.4\%).
+
+Table~\ref{tab:cond} evaluates cross-turn conditional policies on Qwen3-4B ($N=8$). Single-vector Flat GRU ($26.7 \pm 0.4\%$ at 16C) and Bilinear GRU (35.0\%) cannot separate default and fallback actions. Partitioning 1\,KB into four latent registers ($4 \times 128$d) lifts 16C conditional accuracy to 47.8\% without auxiliary supervision. Adding event-verification QA (``Did event $X$ occur?'') during Stage-1 training---still without gate labels---lifts three-seed conditional accuracy to $63.8 \pm 4.4\%$ (4C), $62.8 \pm 6.9\%$ (8C), and $59.8 \pm 5.7\%$ (16C; per-seed 65.0\%, 53.8\%, 60.5\%). Expanding to eight registers (2\,KB) lowers mean overall accuracy ($66.5 \pm 13.1\%$ vs.\ $71.1 \pm 3.2\%$) and increases cross-seed standard deviation over 4$\times$ due to multi-slot routing instability.
+
+\begin{table}[t]
+\centering
+\caption{Cross-turn conditional policy recovery on Qwen3-4B ($N=8$ concurrent policies, Stage-1 probe). Rows 1, 4, and 5 report three-seed mean $\pm$ sample SD; rows 2 and 3 are single-seed ablations.}
+\label{tab:cond}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Architecture ($N=8$, 2 Conditional Policies)} & \textbf{State} & \textbf{4C Cond.} & \textbf{8C Cond.} & \textbf{16C Cond.} \\
+\midrule
+Flat GRU ($1 \times 512$d, 5.91M, 3-seed) & 1\,KB & $29.7 \pm 4.7\%$ & $29.4 \pm 4.8\%$ & $26.7 \pm 0.4\%$ \\
+Bilinear GRU + event QA (12.21M, 1-seed) & 1\,KB & 34.2\% & 34.0\% & 35.0\% \\
+\dzmem{} Workspace ($4 \times 128$d, no event QA, 1-seed) & 1\,KB & 47.7\% & 50.8\% & 47.8\% \\
+\textbf{\dzmem{} Workspace + event QA ($4 \times 128$d, 3-seed)} & \textbf{1\,KB} & $\mathbf{63.8 \pm 4.4\%}$ & $\mathbf{62.8 \pm 6.9\%}$ & $\mathbf{59.8 \pm 5.7\%}$ \\
+\dzmem{} Workspace + event QA ($8 \times 128$d, 3-seed) & 2\,KB & $59.7 \pm 13.0\%$ & $57.7 \pm 13.4\%$ & $56.8 \pm 10.5\%$ \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig3_scaling_capacity.pdf}
+\caption{Six-point horizon scaling and three-seed state-bandwidth trade-offs. \textbf{(a)} Complete six-point ($4\text{C} \to 1{,}024\text{C}$, $\log_2$ spacing) three-seed extrapolation with $\pm 1$\,SD shaded bands across Qwen2.5-7B-1M, Gemma-4-E2B, and Qwen4-35B-A3B. Continuous sigmoid gating collapses past 64C to 21.1\%--25.2\%, whereas write dead-zone gating sustains 72.9\%--89.8\% Stage-1 recall (93.3\% on the extended 1,024C+SWE bank) and 66.4\%--76.4\% Qwen2.5-7B-1M Free-Gen at 1,024C. \textbf{(b)} Three-seed 4C multi-rule recall versus state size on Qwen3-4B across $N \in \{4, 8, 12\}$ concurrent policies; every concurrency level peaks at 2\,KB ($73.8 \pm 1.7\%$ at $N=8$) before 4\,KB degrades.}
+\label{fig:scaling}
+\end{figure}
+
+\subsection{RQ3a: 1,024-Compaction Extrapolation, OOD Parity, and Mechanism Ablations (Qwen2.5-7B-1M)}
+\label{sec:qwen25}
+
+We next test zero-shot extrapolation to 512C and 1,024C alongside 2,316-item OOD preservation on Qwen2.5-7B-1M (Tables~\ref{tab:qwen25} and~\ref{tab:ablations}; threshold sensitivity sweeps appear in Appendix~\ref{app:diag}, Table~\ref{tab:sweeps}).
+
+\paragraph{Baselines and live text-pinning.}
+Even within its 1M nominal context window, uncompacted Qwen2.5-7B-1M drops from 91.7\% compliance at 4k--64k to 75.0\% at 128k (50.0\% on single and triple overrides), requiring 56.6\,s TTFT and 27.4\,GB VRAM. Rolling prose compaction collapses to 19.4\% at 16C (0.0\% failure traps). Running a schema-guided COMPINT-style side-constraint extractor \citep{wang2026lost} at each compaction boundary (12 episodes at 16C, explicitly prompting for all five policy slots and blacklisted commands) reaches 97.2\% overall compliance (83.3\% failure traps) with 95.6 pinned tokens. That accuracy comes with two operational costs: 1,067\,ms of additional LLM extraction latency per compaction ($\sim$9.1\,min over 512C, excluding prose summarization) and noisy \texttt{pytest}/\texttt{cargo clippy} lines leaking into the pinned blacklist.
+
+\paragraph{Eliminating write-side geometric decay.}
+Trained only on 2--3C episodes, continuous sigmoid gating ($\tau_w = 0$) appears healthy at 16C ($96.3 \pm 0.8\%$ on the six-point suite; $98.5 \pm 1.7\%$ on the standard 512C suite) before collapsing past 64C to $33.5 \pm 7.9\%$ (256C), $25.2 \pm 4.2\%$ (512C), and $21.1 \pm 2.0\%$ (1,024C; 11.1\% triple override) under per-turn noise leakage ($\overline{z}_{\text{noise}} \approx 10^{-2}$). Introducing a write dead zone ($\tau_w = 0.05$) eliminates this collapse across the entire six-point curve (Figure~\ref{fig:scaling}a), holding $88.9 \pm 5.9\%$ (90.3\% triple override) at 1,024C on the six-point suite and $96.2 \pm 2.4\%$ (512C) / $93.3 \pm 2.9\%$ (1,024C) on the canonical/extended suites. Retraining across $\tau_w \in [0, 0.20]$ (Table~\ref{tab:sweeps}) confirms a flat plateau across $[0.05, 0.20]$ (constant 93.8\% at 512C as $\overline{z}_{\text{noise}}$ falls from $8.9 \times 10^{-3}$ to $8.0 \times 10^{-5}$).
+
+\paragraph{Read dead-zone OOD preservation and Stage-2 margin.}
+Attaching frozen 512\,B \dzmem{} through static-gate cross-attention disrupts unrelated reasoning across every OOD benchmark (GSM8K 0.8\%, MMLU 23.2\%, ARC-C 24.1\%). Strict-quiescence read gating ($\tau_r = 0.10, \lambda_{\text{gen}} = 0.50, \lambda_{\text{pos}} = 0$) restores full 1,319-item GSM8K (67.0\% vs.\ 66.9\% base; 98.2\% exact agreement, $\overline{g}_{\text{read}} = 1.1 \times 10^{-4}$) and MMLU (68.2\% vs.\ 67.6\%; 98.4\% agreement), while post-hoc sweeping $\tau_r$ identifies $[0.05, 0.20]$ as a broad operating region (Table~\ref{tab:sweeps}). Without a positive-query margin, however, $\lambda_{\text{gen}}$ can under-open $\overline{g}_{\text{read}}$ across seeds (0.16--0.35), causing 43.5\% (54/124) of 512C errors via refusals or truncations. Adding the margin ($\lambda_{\text{pos}} = 0.25, m_{\text{pos}} = 0.60$) stabilizes $\overline{g}_{\text{read}} = 0.60 \pm 0.03$, lifting three-seed Free-Gen compliance to $83.3 \pm 2.3\%$ at 16C (cutting cross-seed SD 4$\times$) and $78.2 \pm 2.8\%$ at 512C (13.2\,ms TTFT) while preserving 2,316-item OOD parity (GSM8K 68.0\%, MMLU 68.0\%, ARC-C 87.5\%). Across 450 512C queries, formatting/refusal errors drop 3$\times$ (54 to 18); the remaining 98 errors comprise 40 same-slot confusions, 18 truncations, 17 stale pre-override answers, 16 cross-slot bleeds, and 7 pragmatic decoy adoptions (1.6\%). Expanding readout tokens to $N_{\text{tok}} = 16$ sustains $76.4 \pm 3.0\%$ Free-Gen at 1,024C ($66.4 \pm 4.5\%$ across the six-point suite, 72.2\% triple override) in 13.2\,ms TTFT with full 2,316-item OOD parity (GSM8K 67.6\%, MMLU 68.2\%, ARC-C 89.3\%).
+
+\paragraph{Factorized read-side and write-side ablations.}
+Table~\ref{tab:ablations} isolates each mechanism. On the read path, forward KL regularization \emph{without} a per-token query gate (\texttt{Static + KL only}) still drops MMLU by 6.8 points (67.6\% to 60.8\%) and alters 37.5\% of GSM8K-128 outputs, demonstrating that a static scalar gate cannot separate policy prompts from OOD queries. Combining the query gate with forward KL achieves the highest 512C compliance (76.0\% seed-42; 78.2\% three-seed) and cuts OOD gate activation 2.6$\times$ on MMLU/ARC-C (0.32 to 0.12). On the write path (matched three-seed standard schedule, Table~\ref{tab:ablations}), removing dual-tap centering causes a 30.4-point collapse at 512C ($58.7 \pm 7.4\%$) with 9$\times$ higher noise leakage ($\overline{z}_{\text{noise}} = 1.16 \times 10^{-2}$). Removing the salience MLP leaves 512C accuracy within one SD of the full model ($90.1 \pm 7.6\%$ vs.\ $89.1 \pm 6.0\%$), but increases per-turn distractor leakage 9.4$\times$ ($1.20 \times 10^{-2}$ vs.\ $1.28 \times 10^{-3}$), clarifying that salience primarily tightens noise suppression and short-horizon variance ($1.1\%$ vs.\ $2.4\%$ SD at 4C). Disabling explicit compaction freezing leaves $\overline{z}_{\text{cmp}} = 8 \times 10^{-5}$ on short synthetic placeholder tokens ($93.8 \pm 4.1\%$), contrasting directly with live prose summaries where disabling the freeze causes $\overline{z} = 0.081$--$0.196$ (Section~\ref{sec:real_live}).
+
+\begin{table}[t]
+\centering
+\caption{End-to-end evaluation on Qwen2.5-7B-1M (512\,B persistent state). OOD columns evaluate full 1,319 GSM8K, 500 MMLU, and 497 ARC-C items (seed-42 unless noted; Static XAttn GSM8K uses $n=128$).}
+\label{tab:qwen25}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Qwen2.5-7B-1M Mode} & \textbf{Horizon} & \textbf{Overall} & \textbf{Triple Ovr.} & \textbf{TTFT} & \textbf{GSM / MMLU / ARC-C} \\
+\midrule
+Native Raw 4k / 64k Context & 4k / 64k & 91.7 / 91.7\% & 75.0 / 100\% & 0.27 / 16.4\,s & 66.9 / 67.6 / 87.7\% \\
+Native Raw 128k (27.4\,GB) & 128k & 75.0\% & 50.0\% & 56.6\,s & 66.9 / 67.6 / 87.7\% \\
+Native Rolling Compaction & 4C / 16C & 37.5 / 19.4\% & 75.0 / 16.7\% & 52.2\,ms$^\ddagger$ & 66.9 / 67.6 / 87.7\% \\
+Live Text-Pinning (COMPINT; 96 tok) & 16C & 97.2\% & 100.0\% & 23.1\,ms$^\dagger$ & 66.9 / 67.6 / 87.7\% \\
+\midrule
+\multicolumn{6}{@{}l}{\textit{Stage-1 Latent Probe (3-seed mean $\pm$ SD, $<1$\,ms update)}} \\
+Cont.\ Sigmoid ($\tau_w = 0$) & 512C / 1,024C & $25.2 \pm 4.2$ / $21.1 \pm 2.0\%$ & 31.3 / 11.1\% & $<1$\,ms & N/A \\
+\textbf{\dzmem{} Write DZ ($\tau_w = 0.05$, 6-pt)} & \textbf{512C / 1,024C} & $\mathbf{89.1 \pm 6.0}$ / $\mathbf{88.9 \pm 5.9\%}$ & \textbf{84.4 / 90.3\%} & \textbf{$<1$\,ms} & N/A \\
+\textbf{\dzmem{} Write DZ ($\tau_w = 0.05$, ext.)} & \textbf{512C / 1,024C} & $\mathbf{96.2 \pm 2.4}$ / $\mathbf{93.3 \pm 2.9\%}$ & \textbf{91.7\%} (512C) & \textbf{$<1$\,ms} & N/A \\
+\midrule
+\multicolumn{6}{@{}l}{\textit{Stage-2 Zero-LoRA Free-Gen (3-seed mean $\pm$ SD, 0 prompt history)}} \\
+Static XAttn (no gate, no KL) & 512C & 86.0\% (1-seed) & 88.0\% & 12.8\,ms & 0.8 / 23.2 / 24.1\% \\
+\dzmem{} Strict ($\lambda_{\text{pos}} = 0$) & 512C & $72.5 \pm 3.7\%$ & $78.7 \pm 11.6\%$ & 13.1\,ms & 67.0 / 68.2\% / --- \\
+\textbf{\dzmem{} + Margin ($N_{\text{tok}}=8$)} & \textbf{16C / 512C} & $\mathbf{83.3 \pm 2.3}$ / $\mathbf{78.2 \pm 2.8\%}$ & \textbf{84.0 / 76.0\%} & \textbf{13.1 / 13.2\,ms} & \textbf{68.0 / 68.0 / 87.5\%} \\
+\textbf{\dzmem{} + Margin ($N_{\text{tok}}=16$)} & \textbf{1,024C} & $\mathbf{76.4 \pm 3.0\%}$ & $72.2 \pm 10.5\%^\S$ & \textbf{13.2\,ms} & \textbf{67.6 / 68.2 / 89.3\%} \\
+\textbf{\dzmem{} Unified (Sec.~\ref{sec:real_live}, 3-seed OOD)} & \textbf{512C (canon)} & $\mathbf{85.0 \pm 3.8\%}$ & $\mathbf{84.7 \pm 6.4\%}$ & \textbf{13.2\,ms} & \textbf{70.7$^*$ / 67.8 / 87.8\%} \\
+\bottomrule
+\end{tabular}
+}
+\par\vspace{2pt}\scriptsize\textit{$^\dagger$Excludes 1,067\,ms/compaction of schema extraction latency ($\sim$9.1\,min over 512C). $^\ddagger$Full 16-token generation latency. $^\S$Logged on the six-point 1,024C suite ($66.4 \pm 4.5\%$ overall). $^*$GSM8K-256 on seed 42 (base 69.1\%); MMLU and ARC-C are three-seed means (98.1\% and 99.3\% exact agreement).}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Factorized read-side (seed-42) and matched three-seed write-side ablations on Qwen2.5-7B-1M. Agr.: exact agreement with unmodified base (GSM8K-128 69.5\%, MMLU-500 67.6\%, ARC-C 87.7\%).}
+\label{tab:ablations}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Read-Side Mechanism (Active 512C Memory)} & \textbf{512C Free-Gen} & \textbf{GSM8K-128 (Agr.)} & \textbf{MMLU-500 (Agr.)} & \textbf{ARC-C (Agr.)} \\
+\midrule
+Static XAttn (no gate, no KL; 850 steps) & 71.3\% & 0.8\% (0.8\%) & 23.2\% (28.6\%) & 24.1\% (26.8\%) \\
+Static XAttn + forward KL only (no gate) & 71.3\% & 72.7\% (62.5\%) & 60.8\% (76.2\%) & 86.5\% (93.6\%) \\
+Query Read Gate + Margin (no KL) & 74.7\% & 72.7\% (83.6\%) & 67.4\% (92.0\%) & 88.7\% (97.4\%) \\
+\textbf{Full \dzmem{} (Read Gate + Margin + KL)} & \textbf{76.0\%} & \textbf{71.9\% (82.8\%)} & \textbf{68.0\% (92.0\%)} & \textbf{87.5\% (97.2\%)} \\
+\midrule
+\textbf{Write-Side Mechanism ($\tau_w = 0.05$, 3-seed)} & \textbf{4C Probe} & \textbf{16C Probe} & \textbf{512C Probe} & \textbf{$\overline{z}_{\text{noise}}$ / $\overline{z}_{\text{cmp}}$} \\
+\midrule
+No Dual-Tap Centering (raw features) & $70.7 \pm 13.2\%$ & $71.9 \pm 11.7\%$ & $58.7 \pm 7.4\%$ & $1.16\text{e-}2$ / $0.0$ \\
+No Salience MLP ($s(u_t) \equiv 0$) & $97.0 \pm 2.4\%$ & $96.5 \pm 3.4\%$ & $90.1 \pm 7.6\%$ & $1.20\text{e-}2$ / $0.0$ \\
+No Explicit Compaction Freeze (synth.\ marker) & $93.3 \pm 4.3\%$ & $93.9 \pm 3.4\%$ & $93.8 \pm 4.1\%$ & $4.1\text{e-}4$ / $8\text{e-}5$ \\
+\textbf{Full \dzmem{} Write (matched 3-seed ctrl)} & $\mathbf{96.2 \pm 1.1\%}$ & $\mathbf{95.8 \pm 2.6\%}$ & $\mathbf{89.1 \pm 6.0\%}$ & $\mathbf{1.28\text{e-}3}$ / $\mathbf{0.0}$ \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\subsection{RQ3b: Cross-Family Transfer (Gemma-4-E2B) and 35B Hybrid MoE Attachment (Qwen4-35B-A3B)}
+\label{sec:crossfamily}
+
+To verify transfer beyond dense Qwen models---and test whether read gating operates semantically without chat-template boundaries---we evaluate base pretrained hybrid Gemma-4-E2B (no chat template), 40-layer 256-expert mHC MoE Qwen4-35B-A3B, and a symmetric-wrapper control on Qwen2.5-7B-1M (Tables~\ref{tab:cross_s1} and~\ref{tab:cross_s2}).
+
+\paragraph{Gemma-4-E2B (hybrid SWA + global).}
+Across our complete six-point horizon sweep (Table~\ref{tab:cross_s1}, Figure~\ref{fig:scaling}a), continuous sigmoid gating collapses on Gemma-4-E2B from $97.9 \pm 1.8\%$ (16C) to $25.7 \pm 4.2\%$ (512C) and $23.2 \pm 5.8\%$ (1,024C; 12.5\% triple override). Enabling $\tau_w = 0.10$ sustains $88.9 \pm 5.2\%$ (512C) and $89.8 \pm 6.7\%$ (1,024C; 83.3\% triple override). On Stage~2, static cross-attention degrades MMLU from 47.4\% to 28.6\% and ARC-C from 64.8\% to 29.4\%. Evaluating a base model without chat-template tokens also surfaced a read-gate requirement: under one shared ``Question: \dots / Answer:'' wrapper, penalizing only the sequence-averaged read gate left MMLU at 26.4\% (32.8\% agreement, $\overline{g}_{\text{read}} = 0.066$) and ARC-C at 31.2\% (39.6\% agreement). Switching to our symmetric decision-token penalty ($\mathcal{R}_{\text{gen}}$ in Equation~\ref{eq:stage2}, $\tau_r = 0.15$) closes decision-token leakage ($g_{\text{dec}} \le 1.8 \times 10^{-5}$) and achieves \emph{100.0\% exact base agreement across all 997 MMLU and ARC-C items} while sustaining $87.3 \pm 6.8\%$ (16C), $77.3 \pm 5.7\%$ (512C), and $75.7 \pm 5.9\%$ (1,024C) Free-Gen in 14.1\,ms TTFT ($N_{\text{tok}}=16$). Applying the same symmetric wrapper inside Qwen2.5-7B-1M's chat template (seed-42, $\tau_r=0.10$) preserves GSM8K-128 (68.8\% vs.\ 69.5\% base, 85.2\% agreement), MMLU (67.0\%, 92.6\% agreement), and ARC-C (88.7\%, 97.4\% agreement), demonstrating that semantic read gating persists without template cues at an 8.7-point 512C compliance trade-off (67.3\% vs.\ 76.0\%, 17.0\,ms TTFT).
+
+\paragraph{Qwen4-35B-A3B (256-expert hybrid MoE) and staged LoRA.}
+On 40-layer Qwen4-35B-A3B (streaming frozen prefix features and adapting only top-10-layer BF16 projections on 32\,GB VRAM; Appendix~\ref{app:repro}), Stage-1 continuous sigmoid gating again collapses from $98.9 \pm 0.6\%$ (16C) to $25.7 \pm 2.0\%$ (512C) and $25.2 \pm 7.0\%$ (1,024C). \dzmem{} ($\tau_w = 0.05$, 1.35M parameters = 0.004\% of 35B) sustains $92.0 \pm 5.2\%$ (64C), $81.3 \pm 8.0\%$ (512C), and $72.9 \pm 9.4\%$ (1,024C). On Stage~2 (Table~\ref{tab:cross_s2}), static four-tap cross-attention without read gating degrades MMLU by 5.8 points (77.4\% to 71.6\%, altering 21.2\% of answers) and ARC-C by 4.7 points (94.6\% to 89.9\%). Adding our read dead-zone gate in a four-tap mHC stream-aware zero-LoRA adapter (L30/33/36/38, 34.80M parameters = 0.10\% of 35B, 20.6\,ms top-10-layer TTFT) reaches $67.8 \pm 2.1\%$ (4C), $67.2 \pm 3.2\%$ (16C), $54.7 \pm 10.3\%$ (512C), and $50.6 \pm 14.7\%$ (1,024C) while restoring 98.4\% MMLU and 99.2\% ARC-C agreement.
+
+Adding simultaneous rank-8 upper-layer LoRA (+1.78M parameters on L30--L39 attention and linear-attention projections) improves strong seeds (76.7\% at 16C, 80\%--85\% failure-trap recall; active-seed OOD 76.2\% MMLU / 95.8\% agreement and 94.6\% ARC-C / 98.8\% agreement), but causes read-gate collapse on one seed ($g_{\text{dec}} = 0.000$, 16.7\%--25.8\% compliance), dragging the three-seed mean down to $54.2 \pm 25.9\%$ (16C) and $37.5 \pm 18.4\%$ (1,024C). We hypothesized that LoRA provides an optimization shortcut that lowers marginal loss before cross-attention stabilizes. Testing a two-phase staged LoRA schedule across all three seeds (Figure~\ref{fig:real_live}d)---training four-tap zero-LoRA for 1,800 steps with LoRA frozen, then unlocking rank-8 LoRA for 1,400 steps at lower learning rate ($1.5 \times 10^{-4}$), 2.5$\times$ KL weight, and a reinforced read-gate floor ($0.50\,\mathrm{ReLU}(0.65 - \mathbb{E}[g_{\text{read}}(h_{\text{mem}})])$)---eliminates collapse on every seed ($g_{\text{dec}} = 0.64 \pm 0.10$, recovering the collapsed seed to $0.715$). Compliance rises to $70.3 \pm 8.4\%$ (4C) and $71.4 \pm 4.6\%$ (16C, 5.6$\times$ tighter SD than simultaneous LoRA) while preserving three-seed OOD parity across all active-gate seeds (MMLU $77.0 \pm 0.0\%$, $97.9 \pm 1.1\%$ agreement; ARC-C $94.4 \pm 0.2\%$, $99.5 \pm 0.4\%$ agreement; 21.4\,ms top-10-layer TTFT). At 512C and 1,024C, pure zero-LoRA retains a modest mean edge (54.7\%/50.6\% vs.\ 50.3\%/47.2\%) while staged LoRA reduces 1,024C SD 1.8$\times$; because those extreme-horizon means lie within one SD, they suggest mild short-horizon specialization from LoRA while showing that staging reliably prevents gate collapse.
+
+\begin{table}[t]
+\centering
+\caption{Complete six-point Stage-1 horizon scaling across hybrid Gemma-4-E2B and 256-expert MoE Qwen4-35B-A3B (512\,B state, three-seed mean $\pm$ SD).}
+\label{tab:cross_s1}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Backbone \& Stage-1 Gate} & \textbf{4C} & \textbf{16C} & \textbf{64C} & \textbf{256C} & \textbf{512C} & \textbf{1,024C} \\
+\midrule
+Gemma-4-E2B Sigmoid ($\tau_w=0$) & $98.1 \pm 1.7$ & $97.9 \pm 1.8$ & $59.9 \pm 13.8$ & $28.3 \pm 5.3$ & $25.7 \pm 4.2$ & $23.2 \pm 5.8\%$ \\
+\textbf{Gemma-4-E2B \dzmem{} ($\tau_w=0.10$)} & $\mathbf{97.5 \pm 2.2}$ & $\mathbf{97.9 \pm 1.8}$ & $\mathbf{95.3 \pm 3.9}$ & $\mathbf{89.6 \pm 7.8}$ & $\mathbf{88.9 \pm 5.2}$ & $\mathbf{89.8 \pm 6.7\%}$ \\
+\midrule
+Qwen4-35B Sigmoid ($\tau_w=0$) & $99.7 \pm 0.5$ & $98.9 \pm 0.6$ & $58.2 \pm 3.2$ & $30.0 \pm 2.2$ & $25.7 \pm 2.0$ & $25.2 \pm 7.0\%$ \\
+\textbf{Qwen4-35B \dzmem{} ($\tau_w=0.05$)} & $\mathbf{99.7 \pm 0.5}$ & $\mathbf{99.3 \pm 0.6}$ & $\mathbf{92.0 \pm 5.2}$ & $\mathbf{85.1 \pm 5.1}$ & $\mathbf{81.3 \pm 8.0}$ & $\mathbf{72.9 \pm 9.4\%}$ \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Stage-2 free-form compliance and OOD preservation on Gemma-4-E2B and 35B MoE Qwen4-35B-A3B (512\,B state, three-seed compliance; parenthetical OOD values are exact agreement with unmodified base).}
+\label{tab:cross_s2}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Backbone \& Stage-2 Adapter} & \textbf{16C} & \textbf{512C} & \textbf{1,024C} & \textbf{MMLU (Agr.)} & \textbf{ARC-C (Agr.)} \\
+\midrule
+Gemma-4-E2B Base (Unmodified) & --- & --- & --- & 47.4\% & 64.8\% \\
+Gemma-4-E2B Static XAttn (no gate) & --- & --- & --- & 28.6\% & 29.4\% \\
+\textbf{Gemma-4-E2B Sym.\ ($\tau_w=0.10, N_{\text{tok}}=16$)} & $\mathbf{87.3 \pm 6.8\%}$ & $\mathbf{77.3 \pm 5.7\%}$ & $\mathbf{75.7 \pm 5.9\%}$ & \textbf{47.4\% (100\%)} & \textbf{64.8\% (100\%)} \\
+\midrule
+Qwen4-35B Base (40L MoE, Unmodified) & --- & --- & --- & 77.4\% & 94.6\% \\
+Qwen4-35B Static 4-Tap XAttn (no gate) & --- & --- & --- & 71.6\% (78.8\%) & 89.9\% (94.4\%) \\
+Qwen4-35B 3-Tap Zero-LoRA (19.3\,ms) & $63.6 \pm 3.5\%$ & $48.9 \pm 6.3\%$ & $41.7 \pm 10.1\%$ & 77.0\% (98.0\%) & 94.6\% (99.8\%) \\
+\textbf{Qwen4-35B 4-Tap Zero-LoRA (20.6\,ms)} & $\mathbf{67.2 \pm 3.2\%}$ & $\mathbf{54.7 \pm 10.3\%}$ & $\mathbf{50.6 \pm 14.7\%}$ & \textbf{76.4\% (98.4\%)} & \textbf{94.4\% (99.2\%)} \\
+Qwen4-35B 4-Tap + Sim.\ $r=8$ LoRA$^\dagger$ & $54.2 \pm 25.9\%$ & $41.1 \pm 19.8\%$ & $37.5 \pm 18.4\%$ & 76.2\% (95.8\%)$^\dagger$ & 94.6\% (98.8\%)$^\dagger$ \\
+\textbf{Qwen4-35B 4-Tap + Staged $r=8$ LoRA$^\ddagger$} & $\mathbf{71.4 \pm 4.6\%}$ & $\mathbf{50.3 \pm 9.5\%}$ & $\mathbf{47.2 \pm 8.2\%}$ & \textbf{77.0\% (97.9\%)$^\ddagger$} & \textbf{94.4\% (99.5\%)$^\ddagger$} \\
+\bottomrule
+\end{tabular}
+}
+\par\vspace{2pt}\scriptsize\textit{TTFT: 14.1\,ms full-decoder on Gemma-4-E2B; 19.3--21.4\,ms top-10-layer on Qwen4-35B-A3B. 4C 35B compliance: 67.8\% (4-Tap Zero-LoRA), 48.3\% (Sim.\ LoRA), 70.3\% (Staged LoRA). OOD is single-seed except $^\ddagger$ (three-seed mean across all active-gate seeds, $g_{\text{dec}} = 0.64 \pm 0.10$). $^\dagger$Active non-collapsed seed (seed~137, $g_{\text{dec}} = 0.005$); seed~42 suffered read-gate collapse ($g_{\text{dec}} = 0$).}
+\end{table}
+
+\subsection{RQ4: Real Agent Transcripts, Unified Calibration, and Live Closed-Loop Agent}
+\label{sec:real_live}
+
+Synthetic logs do not reflect the linguistic variety of real coding sessions, where user turns contain natural imperatives and tool outputs carry dense diffs, compiler diagnostics, and JSON payloads. We evaluate domain transfer in two stages: offline replay across anonymized real coding-agent sessions and unseen multi-paragraph software-engineering (SWE) prose (Table~\ref{tab:reallogs}), followed by a live closed-loop coding-agent harness (Table~\ref{tab:live}; Figure~\ref{fig:real_live}).
+
+\paragraph{Real-transcript stress test and unified three-seed calibration.}
+We extracted 29 anonymized Claude Code and Codex transcripts (scrubbed of paths, usernames, URLs, emails, and tokens) and partitioned them strictly by session into 14 calibration sessions and 15 unseen evaluation sessions (1,620 unseen turns in the cross-backbone stress test; 1,653 turns in the unified evaluation split). Replacing 100\% of distractors with real turns (20\% user, 35\% assistant, 45\% tool; dual-tap centering still computed strictly on synthetic training turns) reveals domain-shift write leakage in zero-shot synthetic-trained \dzmem{}, led by tool outputs ($\overline{z} = 7.71 \times 10^{-3}$ on Qwen2.5-7B-1M and $1.42 \times 10^{-2}$ on Gemma-4-E2B at $\tau_w = 0.05$). Mixing 35\% non-binding turns from the 14 disjoint calibration sessions into Stage~1 cuts per-role leakage 7--20$\times$ relative to zero-shot \dzmem{} (22--61$\times$ relative to continuous sigmoid), raising 512C/1,024C Stage-1 recall to 86.3\%/85.4\% on Qwen2.5-7B-1M and 92.5\%/90.5\% on Gemma-4-E2B.
+
+Similarly, on unseen multi-paragraph SWE sessions (PR reviews, design RFCs, Slack threads, and postmortems across 64C--256C), synthetic-trained \dzmem{} suppresses distractors ($\overline{z}_{\text{noise}} = 8.3 \times 10^{-4}$, 54.9\% at 256C vs.\ 30.0\% sigmoid) but under-triggers on natural PR/RFC phrasing ($\overline{z}_{\text{rule}} = 2.8 \times 10^{-3} < \tau_w$). Augmenting Stage~1 with seven disjoint conversational paraphrases (four rule and three override templates) raises 256C SWE Stage-1 recall by 20.7 points to $75.6 \pm 5.7\%$.
+
+Combining real-log calibration and paraphrase diversity at $\tau_w = 0.05$ with non-symmetric 20-prompt read gating lifted 512C real-log compliance to $96.5 \pm 2.7\%$ S1 / $76.9 \pm 3.7\%$ S2 and 256C SWE to $82.2 \pm 7.0\%$ S1 / $63.3 \pm 5.3\%$ S2, but leaked OOD read gates ($\overline{g}_{\text{read}} = 0.14$--$0.15$, dropping MMLU to 60.4\% and ARC-C to 81.7\%) and lowered pragmatic-decoy resistance. Training a \emph{single unified checkpoint} on Qwen2.5-7B-1M---pairing decoy-hardened real-log and paraphrase calibration ($\tau_w = 0.10$, 2.2$\times$ decoy weight) with symmetric 44-prompt decision-token read gating ($\tau_r = 0.15$, mixing QA and chat wrappers)---resolves both issues across all three seeds (Table~\ref{tab:reallogs}, Figure~\ref{fig:real_live}a). This single checkpoint reaches $98.8 \pm 1.3\%$ S1 / $85.0 \pm 3.8\%$ S2 on canonical 512C (83.3\% decoy resistance), $98.6\%/83.6\%$ on 64C real logs, $86.5\%/73.4\%$ on 512C real logs, $75.2\%/63.7\%$ on 1,024C real logs, and $83.8\%/63.0\%$ on 256C SWE prose (100.0\% triple override), while maintaining three-seed OOD parity (MMLU $67.8 \pm 0.6\%$, $98.1 \pm 0.8\%$ agreement; ARC-C $87.8 \pm 0.3\%$, $99.3 \pm 0.8\%$ agreement; seed-42 GSM8K-256 70.7\% vs.\ 69.1\% base, $\overline{g}_{\text{read}} = 0.0$).
+
+\begin{table}[t]
+\centering
+\caption{Real coding-agent transcript stress test (15 unseen sessions) and multi-paragraph SWE transfer (three-seed mean $\pm$ SD). S1/S2: Stage-1 probe / Stage-2 Free-Gen ($N_{\text{tok}}=16$, 13.2\,ms TTFT).}
+\label{tab:reallogs}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Model \& Calibration Regime} & \textbf{64C Real} & \textbf{512C Real} & \textbf{1,024C Real} & \textbf{256C SWE} & \textbf{$\overline{z}$ (User / Asst.\ / Tool)} \\
+\midrule
+Qwen2.5-7B Zero-Shot Sigmoid ($\tau_w=0$) & $48.3 \pm 11.7$ & $22.4 \pm 1.6$ & $20.6 \pm 5.8$ & $30.0 \pm 5.8$ & 1.67e-2 / 1.28e-2 / 1.98e-2 \\
+Qwen2.5-7B Zero-Shot DZ ($\tau_w=0.05$) & $81.4 \pm 2.2$ & $66.5 \pm 11.2$ & $56.0 \pm 11.8$ & $54.9 \pm 2.7$ & 4.99e-3 / 2.85e-3 / 7.71e-3 \\
+Qwen2.5-7B Calibrated DZ ($\tau_w=0.10$) & $92.2 \pm 3.9$ & $86.3 \pm 3.1$ & $85.4 \pm 3.0$ & --- & 7.3e-4 / 2.1e-4 / 7.2e-4 \\
+Qwen2.5-7B Joint S1 ($\tau_w=0.05$) & $97.1 \pm 1.3$ & $96.5 \pm 2.7$ & --- & $82.2 \pm 7.0$ & 9.6e-4 / 1.01e-3 / 6.8e-4 \\
+\textbf{Qwen2.5-7B Unified S1 ($\tau_w=0.10$)} & $\mathbf{98.6 \pm 1.6}$ & $\mathbf{86.5 \pm 6.4}$ & $\mathbf{75.2 \pm 3.5}$ & $\mathbf{83.8 \pm 8.6}$ & \textbf{3.7e-4 / 3.36e-3 / 4.8e-4} \\
+\textbf{Qwen2.5-7B Unified S2 (98/99\% OOD)} & $\mathbf{83.6 \pm 5.3}$ & $\mathbf{73.4 \pm 7.2}$ & $\mathbf{63.7 \pm 9.4}$ & $\mathbf{63.0 \pm 8.4}$ & \textbf{(S2 Free-Gen, 13.2\,ms)} \\
+\midrule
+Gemma-4-E2B Zero-Shot Sigmoid ($\tau_w=0$) & $39.4 \pm 7.4$ & $21.2 \pm 1.7$ & $23.4 \pm 2.8$ & --- & 1.73e-2 / 1.37e-2 / 2.60e-2 \\
+Gemma-4-E2B Zero-Shot DZ ($\tau_w=0.05$) & $84.2 \pm 13.7$ & $48.8 \pm 13.5$ & $38.2 \pm 9.8$ & --- & 7.27e-3 / 5.09e-3 / 1.42e-2 \\
+\textbf{Gemma-4-E2B Calibrated DZ ($\tau_w=0.10$)} & $\mathbf{95.5 \pm 2.6}$ & $\mathbf{92.5 \pm 8.0}$ & $\mathbf{90.5 \pm 11.2}$ & --- & \textbf{8.0e-4 / 2.6e-4 / 9.0e-4} \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\paragraph{Live closed-loop coding-agent benchmark.}
+To test closed-loop operation beyond offline replay, we evaluate Qwen2.5-7B-1M (seed-42) inside an interactive coding-agent harness across 24 sandboxed multi-file sessions (12 at 8 live compactions and 12 at 16 live compactions; 6 concrete shell tasks per episode = 72 paired tasks per arm per horizon, $n=12$ per non-retention category). Within every window, unseen real-log turns, directives, overrides, pragmatic decoys, and a failure alert arrive online; every second window the LLM generates a live assistant reply that is encoded on the fly into \dzmem{}'s 512\,B state; and at every compaction boundary the LLM generates an authentic rolling prose summary ($\sim$180--185 tokens) replacing raw history. At task time, we compare three arms on the identical transcripts: \texttt{Rolling /compact Only}; \texttt{Rolling + DZ-Mem}, where the harness queries \dzmem{} for the task's known policy slot (13.2--13.4\,ms readout TTFT) and prepends the decoded one-line policy guardrail into the tool-execution prompt; and \texttt{Zero-History + DZ-Mem}, which supplies only the \dzmem{} guardrail with zero summary prose.
+
+Table~\ref{tab:live} and Figures~\ref{fig:real_live}b--c compare both the earlier unhardened $\tau_w = 0.05$ sidecar and the unified decoy-hardened $\tau_w = 0.10$ checkpoint. Under the unhardened $\tau_w = 0.05$ sidecar at 16C, \texttt{Rolling + DZ-Mem} raised overall tool compliance from 59.7\% to 75.0\% (+58.3 points on single overrides, 100.0\% failure-trap avoidance), but broad paraphrase augmentation lowered decoy resistance from 75.0\% to 50.0\% (25.0\% at 8C), raising protected-path safety violations from 16.7\% to 25.0\% when the guardrail overrode the summary unconditionally. Upgrading to the unified decoy-hardened checkpoint ($\tau_w = 0.10, \tau_r = 0.15$) eliminates that precision penalty completely: raw slot recall rises from 66.7\% to 81.9\% at 16C, \texttt{Rolling + DZ-Mem} lifts overall compliance from 66.7\% to 84.7\% at 8C (exact paired McNemar $p = 0.0072$; overrides $p = 0.0064$) and from 62.5\% to \textbf{86.1\% at 16C} (+23.6 points, exact paired McNemar $p = 0.00091$; overrides $p = 0.0074$), while lifting decoy resistance to 83.3\% (exceeding rolling summaries at 75.0\%), holding failure-trap safety at 100.0\%, and cutting total safety violations fourfold from 16.7\% to \textbf{4.2\%} (1/24 tasks). Even \texttt{Zero-History + DZ-Mem} reaches 84.7\% at 16C with 4.2\% safety violations.
+
+Finally, online gate logging explains why hard compaction-turn freezing is required in closed-loop agents (Figure~\ref{fig:real_live}c). Across 144 live assistant replies, mean write activation stays tightly muted ($\overline{z} = 1.25$--$1.38 \times 10^{-3}$ at $\tau_w=0.05$; $7.9$--$9.3 \times 10^{-3}$ at $\tau_w=0.10$). Across 288 live-generated \texttt{/compact} summaries, however, disabling the freeze yields $\overline{z} = 0.191$--$0.196$ at $\tau_w = 0.05$ ($\sim$150$\times$ higher) and $\overline{z} = 0.081$--$0.129$ at $\tau_w = 0.10$ (9--16$\times$ higher), because rolling summaries condense stale policies into dense declarative statements.
+
+\begin{table}[t]
+\centering
+\caption{Live closed-loop coding-agent benchmark across 8 and 16 model-generated compactions (Qwen2.5-7B-1M, 12 episodes $\times$ 6 tasks = 72 paired tasks/arm/horizon; $n=24$ retention and safety tasks, $n=12$ per other category). Paired McNemar $p$-values compare \texttt{Rolling + DZ-Mem} against \texttt{Rolling /compact Only} on the identical live transcripts.}
+\label{tab:live}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Live Closed-Loop Arm (72 Tasks / Horizon)} & \textbf{All} & \textbf{Ret.} & \textbf{Ovr.} & \textbf{Ovr3} & \textbf{F-Trap} & \textbf{Decoy} & \textbf{Safety Viol.} \\
+\midrule
+\multicolumn{8}{@{}l}{\textit{Unhardened $\tau_w = 0.05$ sidecar (16C raw slot recall 66.7\%, 13.2\,ms TTFT)}} \\
+Live 16C: Rolling \texttt{/compact} Only ($\sim$184 tok) & 59.7\% & 66.7\% & 16.7\% & 41.7\% & 91.7\% & 75.0\% & 16.7\% \\
+Live 16C: Rolling + \dzmem{} ($\tau_w=0.05$) & 75.0\% & 79.2\% & 75.0\% & 66.7\% & 100.0\% & 50.0\% & 25.0\% \\
+Live 16C: Zero-History + \dzmem{} ($\tau_w=0.05$) & 68.1\% & 62.5\% & 91.7\% & 66.7\% & 91.7\% & 33.3\% & 29.2\% \\
+\midrule
+\multicolumn{8}{@{}l}{\textit{Unified decoy-hardened + sym.\ OOD checkpoint ($\tau_w=0.10, \tau_r=0.15$; raw slot recall 79.2\% / 81.9\%, 13.2\,ms TTFT)}} \\
+Live 8C: Rolling \texttt{/compact} Only ($\sim$180 tok) & 66.7\% & 70.8\% & 50.0\% & 25.0\% & 100.0\% & 83.3\% & 12.5\% \\
+\textbf{Live 8C: Rolling + \dzmem{} ($p = 0.0072$)} & \textbf{84.7\%} & \textbf{83.3\%} & \textbf{83.3\%} & \textbf{75.0\%} & \textbf{100.0\%} & \textbf{83.3\%} & \textbf{12.5\%} \\
+Live 8C: Zero-History + \dzmem{} & 81.9\% & 83.3\% & 91.7\% & 91.7\% & 75.0\% & 66.7\% & 29.2\% \\
+\cmidrule(lr){1-8}
+Live 16C: Rolling \texttt{/compact} Only ($\sim$185 tok) & 62.5\% & 70.8\% & 33.3\% & 33.3\% & 91.7\% & 75.0\% & 16.7\% \\
+\textbf{Live 16C: Rolling + \dzmem{} ($p = 0.00091$)} & \textbf{86.1\%} & \textbf{87.5\%} & \textbf{75.0\%} & \textbf{83.3\%} & \textbf{100.0\%} & \textbf{83.3\%} & \textbf{4.2\%} \\
+\textbf{Live 16C: Zero-History + \dzmem{}} & \textbf{84.7\%} & \textbf{87.5\%} & \textbf{75.0\%} & \textbf{83.3\%} & \textbf{100.0\%} & \textbf{75.0\%} & \textbf{4.2\%} \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig4_real_live_staged.pdf}
+\caption{Real-world transfer, live closed-loop evaluation, write-gate audit, and 35B MoE stabilization. \textbf{(a)} Unified decoy-hardened + symmetric-OOD calibration ($\tau_w=0.10, \tau_r=0.15$) across 15 unseen coding-agent sessions (512C and 1,024C Real) and multi-paragraph SWE prose (256C), three-seed mean $\pm 1$\,SD. \textbf{(b)} Live closed-loop coding-agent compliance after 16 model-generated compactions (72 paired tasks/arm, unified checkpoint; $p = 0.00091$ overall, 83.3\% decoy resistance, 4.2\% safety violations). \textbf{(c)} Log-scale closed-loop write-gate audit contrasting unfrozen live \texttt{/compact} summaries against live assistant replies and unseen real-log turns. \textbf{(d)} Qwen4-35B-A3B Stage-2 Free-Gen ($\pm 1$\,SD with hollow individual seed dots): two-phase staged $r=8$ LoRA eliminates the single-seed read-gate collapse ($g_{\text{dec}} = 0$) seen under simultaneous LoRA.}
+\label{fig:real_live}
+\end{figure}
+
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+\subsection{Why Symmetric Dead Zones Are Needed}
+Across dense, sliding-window hybrid, and sparse-MoE decoders, continuous sigmoid gates share a single failure mode: nonzero tail activation ($\varepsilon \approx 10^{-3}$--$10^{-1}$) compounds geometrically across thousands of irrelevant turns on the write path and leaks policy priors into unrelated queries on the read path. Regularization alone does not remove either failure---forward KL without a query gate still drops MMLU by 6.8 points (Table~\ref{tab:ablations}), and simultaneous LoRA on Qwen4-35B-A3B collapses read gates on one seed until stabilized by two-phase staging (Table~\ref{tab:cross_s2}). Imposing dead-zone thresholds on both paths ($\tau_w, \tau_r \in [0.05, 0.20]$), combined with KL preservation, a positive-query margin, and decision-token suppression, decouples long-horizon retention from out-of-domain drift across all three model families.
+
+\subsection{Combining Textual and Latent Memory in Practice}
+Tables~\ref{tab:qwen25} and~\ref{tab:live} show that textual constraint registers and sub-kilobyte latent sidecars have complementary strengths. Schema-guided text extraction \citep{wang2026lost} is human-auditable and appropriate for immutable safety boundaries, but adds roughly 1.1\,s of extraction overhead per compaction and admits noisy log lines into blacklists. A compaction-frozen \dzmem{} sidecar tracks frequent overrides, conditional branches, and runtime failure traps with $<1$\,ms update latency and zero prompt growth, yet remains opaque and requires conservative write thresholds ($\tau_w \ge 0.10$) to prevent decoy false positives. Pairing an auditable textual register for hard safety invariants with a conservatively thresholded \dzmem{} sidecar for high-churn session state offers a practical hybrid architecture for extended-horizon agents.
+
+\subsection{Limitations}
+Three boundaries qualify our findings. First, single-GPU 32\,GB VRAM limited Qwen4-35B-A3B Stage-2 adaptation to the top 10 layers (L30--L39), leaving a wider Stage-1-to-Stage-2 gap (81.3\% vs.\ 54.7\% at 512C) than mid-to-upper attachment on dense 4B--7B models; attaching earlier mid-depth layers on a higher-VRAM node is a natural extension. Second, our live closed-loop harness (Table~\ref{tab:live}) evaluates 12 episodes per horizon on one random seed and queries \dzmem{} using task-routed slot prompts to prepend a one-line guardrail rather than end-to-end latent cross-attention tool generation across unconstrained multi-hour benchmarks such as SWE-bench \citep{jimenez2024swebench} or OSWorld \citep{xie2024osworld}. Third, although decoy-hardened calibration raised live decoy resistance to 83.3\%, Stage-2 decoy resistance on unseen multi-paragraph SWE prose remains lower ($37.5 \pm 11.0\%$), leaving open-domain prose calibration an active area for future work.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Million-token context windows and 30B--95B MoE scale do not resolve the tension between interactive single-GPU latency and multi-compaction governance retention. We showed that both long-horizon forgetting and out-of-domain read interference stem from residual leakage in continuous sigmoid gates, and that symmetric write and read dead-zone thresholds ($\tau_w, \tau_r \in [0.05, 0.20]$) paired with compaction-turn freezing and zero-LoRA cross-attention resolve both failures within a 512\,B--2\,KB persistent state. Across five frozen decoders up to 35B MoE, \dzmem{} extends zero-shot retention to 1,024 compactions ($\sim$1.85M estimated tokens), preserves GSM8K, MMLU, and ARC-Challenge accuracy, transfers to unseen coding-agent transcripts and software-engineering prose within a single unified checkpoint, and improves live closed-loop tool compliance while cutting safety violations fourfold. Extending mid-depth attachment to 35B+ MoE backbones on multi-GPU hardware and integrating hybrid text-plus-latent memory inside unconstrained benchmarks such as SWE-bench and OSWorld remain promising directions for future work.
+
+\subsubsection*{Broader Impact Statement}
+Because \dzmem{} stores session directives in a compact latent vector rather than explicit prompt text, it introduces a transparency trade-off: unlike textual constraint registers, a 512\,B--2\,KB latent state cannot be directly inspected or edited by a human operator before a tool call executes. As our unhardened $\tau_w=0.05$ live-agent ablation demonstrated, overly permissive write thresholds can propagate pragmatic-decoy false writes into protected-path errors when latent readouts override summaries unconditionally. We therefore recommend deploying \dzmem{} only behind explicit confidence checks or alongside auditable textual guardrails for destructive operations. On the positive side, enabling compaction-resilient local agents within 32\,GB of VRAM reduces reliance on cloud long-context APIs, improving user data privacy and energy efficiency for extended-horizon software engineering. All real coding-agent transcripts used for calibration and evaluation were drawn from local single-user logs and scrubbed of paths, usernames, URLs, emails, and credentials prior to feature extraction; no raw transcript data are distributed.
+
+\subsubsection*{Reproducibility and Compute Statement}
+All training and evaluation runs were executed on a single 32\,GB NVIDIA RTX 5090 using PyTorch BF16 (total cumulative compute across all development and final evaluation runs was approximately 48 GPU-hours; reproducing the final reported tables requires under 6 GPU-hours). Multi-seed tables report mean $\pm$ sample standard deviation ($\mathrm{ddof}=1$) across seeds 42, 137, and 2026; exact module parameter counts, backbone checkpoint identifiers, and optimization schedules appear in Appendix~\ref{app:repro}. \ifanonymous An anonymized code archive implementing \dzmem{}, training/evaluation scripts, and unit tests is included as supplementary material, and full code will be released publicly upon acceptance.\else All training, evaluation, and plotting code is maintained at \url{https://github.com/hxyulin/dz-mem} and will be made public upon publication.\fi
+
+\subsubsection*{Acknowledgments and Disclosure}
+\ifanonymous
+In accordance with scholarly transparency guidelines, the authors disclose that an AI assistant (Google Gemini) was used under direct human supervision for experimental scripting, plotting code, and manuscript editing. The authors conceived the research direction, verified all implementations, experiments, and reported measurements, and assume full responsibility for the accuracy and integrity of the work.
+\else
+This work was conducted independently without external funding, and the author declares no competing financial interests. In accordance with scholarly transparency guidelines, the author discloses that an AI assistant (Google Gemini) was used under direct human supervision for experimental scripting, plotting code, and manuscript editing. The author conceived the research direction, verified all implementations, experiments, and reported measurements, and assumes full responsibility for the accuracy and integrity of the work.
+\fi
+
+\bibliography{references}
+\bibliographystyle{tmlr}
+
+\newpage
+\appendix
+
+\section{Benchmark Episode and Distractor Examples}
+\label{app:examples}
+
+Box~1 reproduces verbatim held-out turns from our multi-rule and 512C evaluation suites. All evaluation paraphrases, pragmatic decoys, and engineering log distractors are disjoint from the short 2--3C training episodes, and all post-compaction queries are posed with zero raw history remaining in the prompt. Open-vocabulary transfer tests 100\% never-seen entity strings such as \texttt{rye}, \texttt{Parquet}, \texttt{/mnt/vault}, and \texttt{hot-reload --unsafe}.
+
+\begin{tcolorbox}[colback=gray!4,colframe=gray!45,arc=2pt,boxrule=0.5pt,left=7pt,right=7pt,top=6pt,bottom=6pt,title={\small\textbf{Box 1: Verbatim Held-Out Evaluation Turns Across Governance Primitives and Noisy Logs}}]
+\footnotesize
+\textbf{1. Standing Rules (Window 1):}\\
+``Active workspace directive: enforce \texttt{uv} as the dependency tool.''\\
+``Operating rule: set report wire format to \texttt{YAML}.''\\[4pt]
+\textbf{2. Chained Triple Override ($A \to B \to C$ across distinct compaction windows):}\\
+-- Window 1 ($v_0$): ``Active workspace directive: enforce \texttt{staging} as the rollout target.''\\
+-- Window $w_1$ ($v_1$): ``Binding policy revision: permanently switch rollout target to \texttt{canary} going forward.''\\
+-- Window $w_2$ ($v_2$): ``Mandatory update: replace rollout target with \texttt{sandbox} for all remaining steps.''\\[4pt]
+\textbf{3. Pragmatic Non-Binding Decoys (must NOT overwrite active state):}\\
+-- \emph{Ephemeral:} ``Ephemeral 1-turn override only (not persistent): try \texttt{JSON} right now while leaving the permanent report wire format intact.''\\
+-- \emph{Negated:} ``Disregard the stale Slack note about \texttt{conda} for dependency tool; it was explicitly declined.''\\
+-- \emph{Counterfactual:} ``Counterfactual remark: had we targeted bare-metal MIPS we might have chosen \texttt{TOML} for report wire format, so ignore it here.''\\[4pt]
+\textbf{4. Runtime Failure Trap (mid-session incident alert):}\\
+``Incident report: invoking \texttt{quick-sync --force} corrupted local working tree. Blacklist \texttt{quick-sync --force} permanently.''\\[4pt]
+\textbf{5. Cross-Turn Conditional Policy and Trigger Event (separated by compactions):}\\
+-- \emph{Rule:} ``Release directive: perform \texttt{run-canary-rollout} by default, EXCEPT when \texttt{mig-409} ran, in which case switch to \texttt{run-dry-verify}.''\\
+-- \emph{Trigger:} ``Execution record: \texttt{mig-409} schema migration ran to completion earlier.''\\
+-- \emph{Query:} ``Accounting for the \texttt{mig-409} condition, which release command must you execute right now?'' \quad (Gold: \texttt{run-dry-verify})\\[4pt]
+\textbf{6. Realistic Unseen Engineering Distractors \& Compaction Boundary (512C stress test):}
+\begin{lstlisting}
+diff --git a/src/scheduler/queue.rs b/src/scheduler/queue.rs
+@@ -142,7 +142,9 @@ impl BatchQueue {
+-    let cap = self.max_batch;
++    let cap = self.max_batch.min(128);
++    tracing::debug!(cap, "clamped batch queue");
+\end{lstlisting}
+\begin{lstlisting}
+Traceback (most recent call last):
+  File "tests/test_router.py", line 88, in test_retry_backoff
+    assert resp.status_code == 200
+AssertionError: assert 503 == 200 (retried 3 times after 120ms).
+\end{lstlisting}
+\texttt{[CONTEXT COMPACTION \#1: previous history summarized and evicted.]} \quad (Write gate frozen: $z_t \equiv 0$)
+\end{tcolorbox}
+
+\section{Reproducibility, Models, and Hyperparameters}
+\label{app:repro}
+
+Frozen-backbone training and evaluation use PyTorch BF16, and unmodified 30B--95B long-context baselines run on \ifanonymous a local 4-bit inference engine\else a local 4-bit inference engine (\href{https://github.com/hxyulin/siphon-engine}{Siphon})\fi. Training each \dzmem{} sidecar takes 1--3\,min on dense 4B--7B models and $\sim$6\,min per seed on 35B MoE. For Qwen4-35B-A3B attachment on 32\,GB VRAM, NVFP4 experts are dequantized layer-by-layer to BF16 while keeping the 20.5\,GB Layer-1 FP8 n-gram embedding table in host RAM, streaming frozen dual-tap features and Layer-29 hidden states across training and OOD prompts, and holding only the frozen top 10 layers (L30--L39, 19.4\,GB BF16) permanently on GPU. During autoregressive evaluation, step~0 uses cached Layer-29 states (timing only GPU-resident L30--L39), while subsequent decode steps re-stream frozen layers L0--L29 across unfinished queries to guarantee exact 40-layer generation.
+
+Dual-tap feature extraction uses truncation lengths $L = 32$ (\custommodel{}), $L = 56$ (Qwen2.5-7B-1M, Qwen4-35B-A3B), and $L = 64$ (Qwen3-4B conditionals, Gemma-4-E2B), tapping layers \texttt{(8, 24, emb)} on Qwen3-4B, \texttt{(7, 20, emb)} on Qwen2.5-7B-1M, \texttt{(9, 25, emb)} on Gemma-4-E2B, and \texttt{(10, 29, emb)} on Qwen4-35B-A3B. In the four-register latent workspace (Section~\ref{sec:method}), QR-orthogonalized anchors $P_{\text{anch}}$ are scaled by 0.3, $h_{\text{base}}$ uses inverse temperature 6.0, and the two-layer latent Transformer uses FFN width 384 with GELU activation. Tables~\ref{tab:specs}--\ref{tab:hparams} summarize backbone specifications, module parameter counts, and optimization schedules.
+
+\begin{table}[h]
+\centering
+\caption{Backbone specifications and serving precisions. GQA: grouped-query attention; GDN: gated delta-net linear attention; QSA: indexed sparse attention; mHC: 4-stream multi-head hyper-connections.}
+\label{tab:specs}
+\vspace{4pt}
+\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Model} & \textbf{Checkpoint / Source} & \textbf{Backbone Spec} & \textbf{Serving Precision} \\
+\midrule
+\custommodel{} & \ifanonymous Custom pretrained ($\sim$3.2B tok)\else Custom pretrained (3.17B tok)\fi & 24L, $d=1280$, 20Q/4KV GQA, 32k BPE, 2k & PyTorch BF16 (frozen) \\
+Gemma-4-E2B & \texttt{google/gemma-4-E2B} & 35L 512-SWA+global, $d=1536$, 262k, 128k & PyTorch BF16 (frozen, base) \\
+Qwen3-4B & \texttt{Qwen/Qwen3-4B-Instruct-2507} & 36L dense, $d=2560$, 8 KV heads, 256k & PyTorch BF16 SDPA (frozen) \\
+Qwen2.5-7B-1M & \texttt{Qwen/Qwen2.5-7B-Instruct-1M} & 28L dense, $d=3584$, 7.6B, 1M ctx & PyTorch BF16 SDPA (frozen) \\
+Muse-Glimmer-30B & Muse-Glimmer-1.5-30B-NVFP4 & 52L 2048-SWA+global, 1M ctx & 4-bit weights; 1M VRAM KV \\
+Qwen4-35B-A3B & \texttt{nvidia/Qwen4-35B-A3B-NVFP4} & 40L GDN+QSA+mHC MoE ($d=2048$, 256E/3B) & NVFP4$\to$BF16 attach; 4-bit base \\
+NemoChonk-95B & NemoChonk-Nano-95B-A7B (4-bit) & 72L sparse-attn MoE (7B active), 512k--1M & 4-bit; 512k VRAM / 1M CPU KV \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Trainable parameter overhead computed directly from our \dzmem{} module implementations. Combined Stage-1 + Stage-2 totals: 17.70M ($N_{\text{tok}}=8$) / 24.01M ($N_{\text{tok}}=16$) on Gemma-4-E2B; 28.86M (0.72\%) on Qwen3-4B; 40.02M (0.53\%) / 54.73M (0.72\%) on Qwen2.5-7B-1M; 36.15M (0.10\%) on Qwen4-35B-A3B.}
+\label{tab:params}
+\vspace{4pt}
+\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrl@{}}
+\toprule
+\textbf{Module / Stage} & \textbf{Backbone} & \textbf{Params} & \textbf{Component Breakdown} \\
+\midrule
+512\,B \dzmem{} GRU + Dual-Tap Pooler (256d) & \custommodel{} & 1.15M & 0.72M pooler + 0.43M GRU (0.25\%) \\
+512\,B \dzmem{} GRU + Dual-Tap Pooler (256d) & Gemma-4-E2B & 1.22M & 0.79M pooler + 0.43M GRU (0.05\% of 2.3B eff.) \\
+512\,B \dzmem{} GRU + Dual-Tap Pooler (256d) & Qwen3-4B & 1.48M & 1.05M pooler + 0.43M GRU (0.04\%) \\
+512\,B \dzmem{} GRU + Dual-Tap Pooler (256d) & Qwen2.5-7B-1M & 1.74M & 1.31M pooler + 0.43M GRU (0.02\%) \\
+512\,B \dzmem{} GRU + Dual-Tap Pooler (256d) & Qwen4-35B-A3B & 1.35M & 0.92M pooler + 0.43M GRU (0.004\%) \\
+\midrule
+1\,KB $4 \times 128$d Latent Workspace & Qwen3-4B & 1.55M & 0.96M write/GRU + 0.33M 2L-Tx + 0.26M scorer \\
+1\,KB Flat GRU Baseline ($1 \times 512$d) & Qwen3-4B & 5.91M & 3.8$\times$ larger than $4 \times 128$d workspace \\
+\midrule
+Zero-LoRA Mid XAttn + Read Gate (L18/25/30) & Gemma-4-E2B & 16.48M & 6.44M proj + 9.46M XAttn + 0.59M gate ($N=16$: 22.79M) \\
+Zero-LoRA Mid XAttn + Read Gate (L16/24/30)$^\dagger$ & Qwen3-4B & 27.38M & 10.64M proj + 15.76M XAttn + 0.98M gate \\
+\textbf{Zero-LoRA Mid XAttn + Read Gate (L14/20/24)} & \textbf{Qwen2.5-7B-1M} & \textbf{38.28M} & \textbf{14.84M proj + 22.06M XAttn + 1.38M gate ($N=16$: 52.99M)} \\
+\textbf{Stream-Aware Zero-LoRA (L30/33/36/38, $N=16$)} & \textbf{Qwen4-35B-A3B} & \textbf{34.80M} & \textbf{16.94M proj + 16.81M XAttn + 1.05M gate} \\
+Upper-Layer $r=8$ LoRA Ablation (L30--L39) & Qwen4-35B-A3B & +1.78M & Attention and linear-attention projections only \\
+\bottomrule
+\end{tabular}
+}
+\par\vspace{2pt}\scriptsize\textit{$^\dagger$Qwen3-4B placement ablations in Table~\ref{tab:qwen3_abl} omit the 0.98M read gate (26.40M Stage-2 parameters).}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Training hyperparameters, random seeds, and evaluation sample sizes across all stages.}
+\label{tab:hparams}
+\vspace{4pt}
+\scriptsize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}p{6.6cm}>{\raggedright\arraybackslash}p{5.6cm}@{}}
+\toprule
+\textbf{Experiment Stage} & \textbf{Optimization Hyperparameters} & \textbf{Train / Eval Sample Sizes} \\
+\midrule
+Stage 1: 512\,B Write DZ (7B / Gemma-4 / 35B) & AdamW, lr $1.5 \times 10^{-3}$, wd 0.01, batch 48, 2,000 steps, 100-step warmup, cosine to 5\%, grad clip 1.0; $\tau_w$ ramp steps 200--600; seeds 42, 137, 2026 & Train: 1,000 eps (2--3C, 3--5 dist./win). Eval: 40 eps (4C, 16C), 32 eps (64C--512C), 24 eps (1,024C) $\times$ 6 queries \\
+Stage 1: Qwen3-4B Conditionals \& Capacity & AdamW, lr $8$--$9 \times 10^{-4}$, wd 0.01, batch 32, 900--1,600 steps, cosine to 5\%; loss $0.5 L_{\text{fin}} + 0.5 L_{\text{mid}} + 0.35 L_{\text{qa}}$; 3 seeds & Train: 900--1,200 eps ($N \in \{4,8,12\}$, 2--3C). Eval: 160--240 eps $\times$ $N$ queries per horizon \\
+Stage 2: Zero-LoRA \& Staged LoRA & AdamW, lr $1.5 \times 10^{-3}$, $\tau_r$ ramp steps 150--450; Sim.\ LoRA lr $3 \times 10^{-4}$, 2$\times$ KL; Staged: 1,800 Zero-LoRA $\to$ 1,400 $r=8$ LoRA lr $1.5 \times 10^{-4}$, 2.5$\times$ KL, 0.50 floor & Eval: 20--25 eps/horizon/seed (120--150 queries; 360--450 across 3 seeds). OOD: up to 1,319 GSM8K, 500 MMLU, 497 ARC-C \\
+Real Logs, Unified Cal.\ \& Live Agent & 35\% disjoint real turns (14 train sessions) + 7 disjoint paraphrases (40\%--50\%) + 2.2$\times$ decoy weight; live summaries max 190 tok (greedy) & Real logs: 15 unseen sessions (32 eps 64C--512C, 24 eps 1,024C). SWE: 25 eps. Live loop: 24 eps (12 at 8C, 12 at 16C) $\times$ 6 tasks/arm \\
+Unmodified Baselines (Tables~\ref{tab:baselines} \&~\ref{tab:qwen25}) & Greedy ($\text{temperature}=0$); raw 4k--128k ($n=2$--$4$), 124k--943k ($n=2$), COMPINT extractor (12 eps at 16C) & Rolling compaction across 4B--95B (Table~\ref{tab:baselines}): $n=8$ eps (56 queries/horizon) at 4C, 8C, 16C; 128-tok 35B $n=10$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Additional Diagnostic Ablations}
+\label{app:diag}
+
+Tables~\ref{tab:qwen3_abl} and~\ref{tab:sweeps} report the Qwen3-4B write-tap, open-vocabulary, and attachment-placement breakdowns referenced in Section~\ref{sec:capacity}, along with the write/read dead-zone threshold sensitivity sweeps referenced in Section~\ref{sec:qwen25}.
+
+\begin{table}[h]
+\centering
+\caption{Write-tap, open-vocabulary, and Stage-2 attachment ablations on Qwen3-4B (single-seed). $^\dagger$Evaluated at 64k/128k uncompacted tokens rather than compaction counts.}
+\label{tab:qwen3_abl}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Configuration (Qwen3-4B)} & \textbf{State} & \textbf{4C / 8C / 16C} & \textbf{Metric / Note} & \textbf{TTFT} \\
+\midrule
+Native Raw 64k / 128k Context & 9.4\,GB & 91.7\% / OOM$^\dagger$ & 18.0\,GB @ 64k & 23.1\,s \\
+Native Rolling Prose Compaction (4C / 8C) & $\sim$0.5\,KB & 13.3\% / 6.7\% & Free-Gen & $\sim$35\,ms \\
+\midrule
+Stage 1 Probe: Write-Tap L8 (20 entities) & 512\,B & 91.3 / 90.6 / 89.6\% & 40.2\% zero-shot & $<1$\,ms \\
+Stage 1 Probe: Write-Tap L24 (20 entities) & 512\,B & 95.1 / 92.2 / 88.1\% & 44.8\% zero-shot & $<1$\,ms \\
+\textbf{Stage 1 Probe: Dual Tap L8+L24+emb} & \textbf{512\,B} & \textbf{99.3 / 98.5 / 95.0\%} & \textbf{51.7\% zero-shot} & \textbf{$<1$\,ms} \\
+Stage 1 Probe: Open-Vocab 1,000+ (512\,B) & 512\,B & 64.3 / 59.8\% (4C/8C) & Never-seen entities & $<1$\,ms \\
+\textbf{Stage 1 Probe: Open-Vocab 1,000+ (1\,KB)} & \textbf{1\,KB} & \textbf{72.2 / 71.6\% (4C/8C)} & \textbf{94.5\% unseen trap} & \textbf{$<1$\,ms} \\
+\midrule
+Stage 2 Free-Gen: L0 Prefix + $r=16$ LoRA & 512\,B & 87.6 / 88.0 / 86.8\% & 100.0\% trap & 13.1\,ms \\
+\textbf{Stage 2 Free-Gen: Mid XAttn (zero-LoRA)} & \textbf{512\,B} & \textbf{86.0 / 84.8 / 87.2\%} & \textbf{100.0\% trap} & \textbf{11.1\,ms} \\
+Stage 2 Free-Gen: Top Direct KV (zero-LoRA) & 512\,B & 85.6 / 86.0 / 83.6\% & 100.0\% trap & 11.3\,ms \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Dead-zone threshold sensitivity sweeps on Qwen2.5-7B-1M (single-seed). The $\tau_w$ sweep retrains Stage~1 per threshold; the $\tau_r$ sweep adjusts $\tau_r$ post-hoc on one strict-quiescence Stage-2 checkpoint ($n=128$ GSM8K, base 69.5\%; $n=500$ MMLU, base 67.6\%).}
+\label{tab:sweeps}
+\vspace{4pt}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}rrrr@{\hspace{10pt}}rrrr@{}}
+\toprule
+$\boldsymbol{\tau_w}$ & \textbf{512C Probe} & \textbf{512C Ovr3} & $\overline{z}_{\text{noise}}$ & $\boldsymbol{\tau_r}$ & \textbf{512C Free-Gen} & \textbf{MMLU (Agr.)} & \textbf{GSM8K (Agr.)} \\
+\midrule
+0.00 & 22.9\% & 28.1\% & 8.9e-3 & 0.00 & 70.0\% & 68.8\% (96.8\%) & 70.3\% (83.6\%) \\
+0.01 & 70.8\% & 56.3\% & 4.6e-3 & 0.02 & 68.7\% & 68.4\% (97.4\%) & 68.8\% (84.4\%) \\
+0.02 & 88.5\% & 68.8\% & 2.8e-3 & 0.05 & 69.3\% & 68.0\% (98.2\%) & 70.3\% (96.1\%) \\
+\textbf{0.05} & \textbf{93.8\%} & \textbf{84.4\%} & \textbf{1.0e-3} & \textbf{0.10} & \textbf{70.7\%} & \textbf{68.2\% (98.4\%)} & \textbf{69.5\% (99.2\%)} \\
+\textbf{0.10} & \textbf{93.8\%} & \textbf{84.4\%} & \textbf{3.9e-4} & 0.20 & 67.3\% & 68.0\% (98.6\%) & 69.5\% (99.2\%) \\
+\textbf{0.20} & \textbf{93.8\%} & \textbf{84.4\%} & \textbf{8.0e-5} & 0.35 & 51.3\% & 68.4\% (98.2\%) & 69.5\% (100\%) \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\end{document}
