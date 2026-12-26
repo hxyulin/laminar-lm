@@ -308,39 +308,60 @@ class Qwen25DualTapBank:
         self.tok_mask: torch.Tensor = torch.empty(0)
 
     @torch.no_grad()
-    def build(self, llm, tok, all_texts: List[str], train_texts: List[str], batch_size: int = 96):
+    def build(
+        self,
+        llm,
+        tok,
+        all_texts: List[str],
+        train_texts: List[str],
+        batch_size: int = 96,
+        use_disk_cache: bool = True,
+    ):
+        from world_model.cache_utils import load_or_build_tensors
+
         uniq = sorted(set(all_texts))
+        train_uniq = sorted(set(train_texts))
         self.str_to_id = {t: i for i, t in enumerate(uniq)}
         N = len(uniq)
         n_layers = llm.config.num_hidden_layers
         l_early = max(1, round(n_layers * 0.25))  # L7 on 28L Qwen2.5-7B
         l_late = max(2, round(n_layers * 0.72))   # L20 on 28L Qwen2.5-7B
-        print(f"  Dual-Tap layers on {n_layers}L model: wte + L{l_early} (0.35) + L{l_late} (0.45)", flush=True)
+        model_tag = getattr(llm.config, "_name_or_path", type(llm).__name__)
 
-        raw = torch.zeros(N, MAX_TURN_TOKS, self.d_model, dtype=torch.float16)
-        mask_cpu = torch.zeros(N, MAX_TURN_TOKS, dtype=torch.bool)
+        def _compute():
+            print(f"  Dual-Tap layers on {n_layers}L model: wte + L{l_early} (0.35) + L{l_late} (0.45)", flush=True)
+            raw = torch.zeros(N, MAX_TURN_TOKS, self.d_model, dtype=torch.float16)
+            mask_cpu = torch.zeros(N, MAX_TURN_TOKS, dtype=torch.bool)
 
-        for i in range(0, N, batch_size):
-            batch = uniq[i : i + batch_size]
-            enc = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=MAX_TURN_TOKS).to(self.device)
-            out = llm(**enc, output_hidden_states=True, use_cache=False)
-            hs = out.hidden_states
-            e0 = F.layer_norm(hs[0].float(), (self.d_model,))
-            he = F.layer_norm(hs[l_early].float(), (self.d_model,))
-            hl = F.layer_norm(hs[l_late].float(), (self.d_model,))
-            mix = 0.45 * hl + 0.35 * he + 0.20 * e0
-            am = enc["attention_mask"]
-            L = am.size(1)
-            raw[i : i + len(batch), :L] = mix.to(torch.float16).cpu()
-            mask_cpu[i : i + len(batch), :L] = am.bool().cpu()
+            for i in range(0, N, batch_size):
+                batch = uniq[i : i + batch_size]
+                enc = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=MAX_TURN_TOKS).to(self.device)
+                out = llm(**enc, output_hidden_states=True, use_cache=False)
+                hs = out.hidden_states
+                e0 = F.layer_norm(hs[0].float(), (self.d_model,))
+                he = F.layer_norm(hs[l_early].float(), (self.d_model,))
+                hl = F.layer_norm(hs[l_late].float(), (self.d_model,))
+                mix = 0.45 * hl + 0.35 * he + 0.20 * e0
+                am = enc["attention_mask"]
+                L = am.size(1)
+                raw[i : i + len(batch), :L] = mix.to(torch.float16).cpu()
+                mask_cpu[i : i + len(batch), :L] = am.bool().cpu()
 
-        tr_ids = torch.tensor(sorted({self.str_to_id[t] for t in train_texts}), dtype=torch.long)
-        valid_tr = raw[tr_ids][mask_cpu[tr_ids]].float()
-        mu = valid_tr.mean(0)
-        sd = valid_tr.std(0).clamp_min(1e-4)
-        normed = ((raw.float() - mu) / sd).clamp(-6.0, 6.0) * mask_cpu.unsqueeze(-1).float()
-        self.tok_bank = normed.to(self.device, dtype=torch.float16)
-        self.tok_mask = mask_cpu.to(self.device)
+            tr_ids = torch.tensor([self.str_to_id[t] for t in train_uniq], dtype=torch.long)
+            valid_tr = raw[tr_ids][mask_cpu[tr_ids]].float()
+            mu = valid_tr.mean(0)
+            sd = valid_tr.std(0).clamp_min(1e-4)
+            normed = ((raw.float() - mu) / sd).clamp(-6.0, 6.0) * mask_cpu.unsqueeze(-1).float()
+            return {"tok_bank": normed.to(torch.float16).cpu(), "tok_mask": mask_cpu}
+
+        cached = load_or_build_tensors(
+            "dual_tap_bank",
+            [model_tag, n_layers, l_early, l_late, self.d_model, MAX_TURN_TOKS, uniq, train_uniq],
+            _compute,
+            enabled=use_disk_cache,
+        )
+        self.tok_bank = cached["tok_bank"].to(self.device, dtype=torch.float16)
+        self.tok_mask = cached["tok_mask"].to(self.device)
 
 
 # ---------------------------------------------------------------------------

@@ -107,6 +107,77 @@ def _score_continuation_nll(
 
 
 @torch.no_grad()
+def _score_continuations_batched(
+    model: GPT,
+    items: List[Tuple[List[int], List[int]]],
+    pad_id: int,
+    device: torch.device,
+    batch_size: int = 32,
+) -> List[Tuple[float, bool]]:
+    """
+    Batched equivalent of `_score_continuation_nll`.
+    Each item is `(prompt_ids, cont_ids)`; returns `[(mean_nll, exact_greedy_match), ...]`.
+    """
+    if not items:
+        return []
+
+    orig_doc_mask = model.cfg.use_doc_mask
+    model.cfg.use_doc_mask = False
+    use_amp = device.type == "cuda"
+    max_seq = model.cfg.seq_len
+
+    prepared: List[Tuple[int, List[int], int]] = []
+    for idx, (prompt_ids, cont_ids) in enumerate(items):
+        full = prompt_ids + cont_ids
+        if len(full) > max_seq:
+            full = full[-max_seq:]
+        prepared.append((idx, full, len(cont_ids)))
+
+    order = sorted(range(len(prepared)), key=lambda i: len(prepared[i][1]))
+    results: List[Tuple[float, bool]] = [(float("inf"), False)] * len(items)
+
+    try:
+        for start in range(0, len(order), batch_size):
+            chunk = [prepared[i] for i in order[start : start + batch_size]]
+            B = len(chunk)
+            max_t = max(len(c[1]) - 1 for c in chunk)
+            max_t = max(16, ((max_t + 15) // 16) * 16)
+            x_t = torch.full((B, max_t), pad_id, dtype=torch.long)
+            y_t = torch.full((B, max_t), -100, dtype=torch.long)
+            spans: List[Tuple[int, int, int]] = []
+
+            for b, (orig_idx, full, k) in enumerate(chunk):
+                seq_len = len(full) - 1
+                x_t[b, :seq_len] = torch.tensor(full[:-1], dtype=torch.long)
+                y_t[b, :seq_len] = torch.tensor(full[1:], dtype=torch.long)
+                spans.append((orig_idx, seq_len - k, seq_len))
+
+            x_t = x_t.to(device, non_blocking=True)
+            y_t = y_t.to(device, non_blocking=True)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                logits = model(x_t)
+
+            logits_f = logits.float()
+            nll_bt = F.cross_entropy(
+                logits_f.view(-1, logits_f.size(-1)),
+                y_t.view(-1),
+                ignore_index=-100,
+                reduction="none",
+            ).view(B, max_t)
+            preds_bt = logits_f.argmax(dim=-1)
+
+            for b, (orig_idx, lo, hi) in enumerate(spans):
+                k = max(hi - lo, 1)
+                nll = (nll_bt[b, lo:hi].sum() / k).item()
+                exact = bool((preds_bt[b, lo:hi] == y_t[b, lo:hi]).all().item())
+                results[orig_idx] = (nll, exact)
+    finally:
+        model.cfg.use_doc_mask = orig_doc_mask
+
+    return results
+
+
+@torch.no_grad()
 def evaluate_passkey(
     model: GPT,
     tok: MultiDomainTokenizer,
@@ -124,8 +195,7 @@ def evaluate_passkey(
     for ctx_len in lengths:
         if ctx_len > model.cfg.seq_len - 32:
             continue
-        nlls = []
-        hits = 0
+        batch_items: List[Tuple[List[int], List[int]]] = []
         for i in range(trials_per_len):
             code = f"{rng.randint(10000, 99999)}"
             needle_text = f"\nThe secret passkey is {code}. Remember this number: {code}.\n"
@@ -144,10 +214,12 @@ def evaluate_passkey(
             depth = depths[i % len(depths)]
             split_at = int(len(filler) * depth)
             prompt_ids = [tok.bos_id] + filler[:split_at] + needle_ids + filler[split_at:] + query_ids
+            batch_items.append((prompt_ids, ans_ids))
 
-            nll, exact = _score_continuation_nll(model, prompt_ids, ans_ids, device)
-            nlls.append(nll)
-            hits += int(exact)
+        bs = 8 if ctx_len >= 1024 else 16
+        scored = _score_continuations_batched(model, batch_items, tok.pad_id, device, batch_size=bs)
+        nlls = [nll for nll, _ in scored]
+        hits = sum(int(exact) for _, exact in scored)
 
         results[f"len_{ctx_len}"] = {
             "exact_acc": round(hits / max(len(nlls), 1), 4),
@@ -172,26 +244,31 @@ def evaluate_icl_induction(
         "cedar", "orbit", "prism", "vapor", "flint", "amber", "delta", "nexus",
         "coral", "lunar", "pulse", "grain", "ridge", "bloom", "crest", "drift",
     ]
-    nll_1shot, nll_8shot = [], []
-    acc_1shot, acc_8shot = 0, 0
+    items_1shot: List[Tuple[List[int], List[int]]] = []
+    items_8shot: List[Tuple[List[int], List[int]]] = []
 
     for _ in range(trials):
         keys = rng.sample(words, 8)
         vals = [f"{rng.randint(100, 999)}" for _ in range(8)]
         target_k, target_v = keys[0], vals[0]
+        ans_ids = tok.encode(target_v)
 
         # 1-shot: pair appears once, then queried immediately
         p1 = f"Key: {target_k} -> Value: {target_v}\nKey: {target_k} -> Value: "
-        n1, e1 = _score_continuation_nll(model, tok.encode(p1, prepend="<|bos|>"), tok.encode(target_v), device)
-        nll_1shot.append(n1)
-        acc_1shot += int(e1)
+        items_1shot.append((tok.encode(p1, prepend="<|bos|>"), ans_ids))
 
         # 8-shot: 8 pairs listed, then first pair queried again (requires long-range retrieval + induction)
         lines = [f"Key: {k} -> Value: {v}" for k, v in zip(keys, vals)]
         p8 = "\n".join(lines) + f"\nKey: {target_k} -> Value: "
-        n8, e8 = _score_continuation_nll(model, tok.encode(p8, prepend="<|bos|>"), tok.encode(target_v), device)
-        nll_8shot.append(n8)
-        acc_8shot += int(e8)
+        items_8shot.append((tok.encode(p8, prepend="<|bos|>"), ans_ids))
+
+    scored = _score_continuations_batched(model, items_1shot + items_8shot, tok.pad_id, device, batch_size=32)
+    res_1shot = scored[:trials]
+    res_8shot = scored[trials:]
+    nll_1shot = [n for n, _ in res_1shot]
+    acc_1shot = sum(int(e) for _, e in res_1shot)
+    nll_8shot = [n for n, _ in res_8shot]
+    acc_8shot = sum(int(e) for _, e in res_8shot)
 
     return {
         "icl_1shot_nll": round(sum(nll_1shot) / trials, 4),
@@ -232,14 +309,19 @@ MCQ_ITEMS: List[Tuple[str, List[str], int]] = [
 
 @torch.no_grad()
 def evaluate_mcq(model: GPT, tok: MultiDomainTokenizer, device: torch.device) -> dict:
-    correct = 0
+    flat_items: List[Tuple[List[int], List[int]]] = []
+    offsets: List[Tuple[int, int, int]] = []
     for prompt, choices, ans_idx in MCQ_ITEMS:
         p_ids = tok.encode(prompt, prepend="<|bos|>")
-        scores = []
+        start = len(flat_items)
         for choice in choices:
-            c_ids = tok.encode(choice)
-            nll, _ = _score_continuation_nll(model, p_ids, c_ids, device)
-            scores.append(nll)
+            flat_items.append((p_ids, tok.encode(choice)))
+        offsets.append((start, len(flat_items), ans_idx))
+
+    scored = _score_continuations_batched(model, flat_items, tok.pad_id, device, batch_size=64)
+    correct = 0
+    for start, end, ans_idx in offsets:
+        scores = [nll for nll, _ in scored[start:end]]
         pred = min(range(len(scores)), key=lambda i: scores[i])
         correct += int(pred == ans_idx)
     return {

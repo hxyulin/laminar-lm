@@ -20,6 +20,12 @@ import os
 import time
 from dataclasses import asdict, dataclass
 
+# Enable persistent TorchInductor FX cache and fast HF downloads before torch imports.
+os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.expanduser("~/.cache/torchinductor"))
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+
 import torch
 
 from data.loader import MixedTokenLoader
