@@ -197,8 +197,7 @@ def main():
     else:
         out = {"qwen25_6pt": {}, "qwen25_write_ablations_3seed": {}, "gemma4_6pt": {}}
 
-    if not args.part2_only:
-        # ==================== PART 1: Qwen2.5-7B-1M (6-pt curves + 3-seed write ablations) ====================
+    # ==================== PART 1: Qwen2.5-7B-1M (6-pt curves + 3-seed write ablations) ====================
     print("=== Phase 38 Part 1: Qwen2.5-7B-1M 6-Point Curves + 3-Seed Write Ablations ===", flush=True)
     m_q25 = "Qwen/Qwen2.5-7B-Instruct-1M"
     tok = AutoTokenizer.from_pretrained(m_q25, local_files_only=True)

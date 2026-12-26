@@ -129,7 +129,7 @@ def make_fig2_pareto_ood():
     dz_pts = [
         (11.1, 87.2, 0.0,  C_TEAL,   "4B (16C)",          (6, 5),  "left"),
         (13.2, 85.0, 3.8,  C_TEAL,   "7B Unified (512C)", (6, -1), "left"),
-        (14.1, 75.7, 5.9,  C_BLUE,   "7B/G4 (1,024C)",    (6, -6), "left"),
+        (14.1, 75.7, 5.9,  C_BLUE,   "G4 (1,024C)",       (6, -6), "left"),
         (20.6, 54.7, 10.3, C_PURPLE, "35B MoE (512C)*",   (6, 0),  "left"),
     ]
     for x, y, sd, col, lbl, off, ha in dz_pts:
@@ -336,7 +336,7 @@ def make_fig4_real_live_staged():
 
     # [512C Real, 1,024C Real, SWE 256C] verified from phase30, phase32, phase37
     sig_m  = [22.40, 20.60, 30.00]; sig_s  = [1.57,  5.82,  5.77]
-    zs_m   = [66.49, 56.00, 54.89]; zs_s   = [11.23, 11.80, 2.69]
+    zs_m   = [66.49, 56.02, 54.89]; zs_s   = [11.23, 11.83, 2.69]
     us1_m  = [86.46, 75.23, 83.78]; us1_s  = [6.40,  3.49,  8.57]  # Phase 37 Unified S1
     us2_m  = [73.38, 63.66, 62.96]; us2_s  = [7.23,  9.43,  8.40]  # Phase 37 Unified S2
 
