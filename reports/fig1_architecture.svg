@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 228" width="540" height="228" font-family="'New Computer Modern', 'STIXGeneral', Georgia, serif">
+  <defs>
+    <marker id="arr-dark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.2" markerHeight="5.2" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#334155"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.2" markerHeight="5.2" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#0072B2"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.2" markerHeight="5.2" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#009E73"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.2" markerHeight="5.2" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#D55E00"/>
+    </marker>
+    <style>
+      .sec-hdr-w { font-size: 9.0px; font-weight: 700; fill: #005a8d; }
+      .sec-hdr-r { font-size: 9.0px; font-weight: 700; fill: #065f46; }
+      .box-title { font-size: 8.3px; font-weight: 700; fill: #0f172a; }
+      .box-title-b { font-size: 8.3px; font-weight: 700; fill: #005a8d; }
+      .box-title-t { font-size: 8.3px; font-weight: 700; fill: #065f46; }
+      .box-title-w { font-size: 8.3px; font-weight: 700; fill: #ffffff; }
+      .box-sub { font-size: 7.4px; fill: #334155; }
+      .box-sub-w { font-size: 7.4px; fill: #e2e8f0; }
+      .box-sub-sky { font-size: 7.3px; fill: #93c5fd; font-weight: 600; }
+      .eq { font-size: 6.9px; font-style: italic; fill: #1e293b; }
+      .badge-r { font-size: 7.2px; font-weight: 700; fill: #9a3412; }
+      .badge-t { font-size: 7.2px; font-weight: 700; fill: #065f46; }
+      .badge-b { font-size: 7.2px; font-weight: 700; fill: #005a8d; }
+      .note { font-size: 7.0px; fill: #475569; }
+      .note-w { font-size: 6.9px; fill: #cbd5e1; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="540" height="228" fill="#ffffff"/>
+
+  <!-- Section headers -->
+  <text x="8" y="14" class="sec-hdr-w">Write Path (Stage 1 — Compaction-Frozen Update)</text>
+  <text x="296" y="14" class="sec-hdr-r">Read Path (Stage 2 — Zero-LoRA Injection)</text>
+
+  <!-- Subtle vertical divider -->
+  <line x1="286" y1="22" x2="286" y2="218" stroke="#cbd5e1" stroke-width="0.9" stroke-dasharray="3,3"/>
+
+  <!-- ==================== LEFT: WRITE PATH ==================== -->
+  <!-- 1. Incoming stream turns -->
+  <rect x="8" y="25" width="114" height="39" rx="3" fill="#f8fafc" stroke="#94a3b8" stroke-width="0.9"/>
+  <text x="65" y="38" text-anchor="middle" class="box-title">Agent Turn x<tspan dy="2" font-size="5.8">t</tspan></text>
+  <text x="65" y="50" text-anchor="middle" class="box-sub">Directives, overrides, logs,</text>
+  <text x="65" y="59" text-anchor="middle" class="box-sub">decoys, or /compact</text>
+
+  <line x1="65" y1="64" x2="65" y2="79" stroke="#334155" stroke-width="1.0" marker-end="url(#arr-dark)"/>
+
+  <!-- 2. Frozen Dual-Tap Pooler -->
+  <rect x="8" y="81" width="114" height="48" rx="3" fill="#f1f5f9" stroke="#64748b" stroke-width="0.9"/>
+  <text x="65" y="94" text-anchor="middle" class="box-title">Frozen Dual-Tap Pooler</text>
+  <text x="65" y="105" text-anchor="middle" class="box-sub">L<tspan dy="1.5" font-size="5.5">early</tspan><tspan dy="-1.5"> + L</tspan><tspan dy="1.5" font-size="5.5">late</tspan><tspan dy="-1.5"> + token emb</tspan></text>
+  <text x="65" y="115" text-anchor="middle" class="box-sub">Train-only (μ, σ) centering</text>
+  <text x="65" y="124" text-anchor="middle" class="note">4-query attn → u<tspan dy="1.5" font-size="5.3">t</tspan></text>
+
+  <line x1="122" y1="104" x2="138" y2="104" stroke="#0072B2" stroke-width="1.15" marker-end="url(#arr-blue)"/>
+
+  <!-- 3. Write Dead-Zone GRU -->
+  <rect x="140" y="25" width="134" height="111" rx="3.5" fill="#eff6ff" stroke="#0072B2" stroke-width="1.1"/>
+  <text x="207" y="38" text-anchor="middle" class="box-title-b">Write Dead-Zone GRU</text>
+
+  <!-- Mini dead-zone transfer curve inset -->
+  <rect x="150" y="44" width="114" height="33" rx="2" fill="#ffffff" stroke="#bfdbfe" stroke-width="0.8"/>
+  <line x1="158" y1="71" x2="256" y2="71" stroke="#64748b" stroke-width="0.7"/>
+  <line x1="158" y1="71" x2="158" y2="49" stroke="#64748b" stroke-width="0.7"/>
+  <rect x="158.5" y="50" width="27" height="20.5" fill="#fee2e2" opacity="0.65"/>
+  <line x1="158" y1="69" x2="253" y2="51" stroke="#D55E00" stroke-width="0.95" stroke-dasharray="2.5,2"/>
+  <polyline points="158,71 185.5,71 253,51" fill="none" stroke="#0072B2" stroke-width="1.6"/>
+  <text x="186" y="66" text-anchor="middle" class="badge-b">τ<tspan dy="1.5" font-size="5.4">w</tspan></text>
+  <text x="171" y="58" text-anchor="middle" font-size="6.1" fill="#b91c1c" font-weight="700">z = 0</text>
+  <text x="254" y="67" text-anchor="end" font-size="6.0" fill="#475569">z<tspan dy="1.3" font-size="5.0">raw</tspan></text>
+
+  <text x="207" y="89" text-anchor="middle" class="eq">z<tspan dy="1.5" font-size="5.5">t</tspan><tspan dy="-1.5"> = ReLU(z</tspan><tspan dy="1.5" font-size="5.5">raw</tspan><tspan dy="-1.5"> − τ</tspan><tspan dy="1.5" font-size="5.5">w</tspan><tspan dy="-1.5">) / (1 − τ</tspan><tspan dy="1.5" font-size="5.5">w</tspan><tspan dy="-1.5">)</tspan></text>
+  <text x="207" y="102" text-anchor="middle" class="box-sub">Eliminates (1 − z)<tspan dy="-2" font-size="5.3">N</tspan><tspan dy="2"> decay</tspan></text>
+  <text x="207" y="112" text-anchor="middle" class="box-sub">across 1,024C (~7.7k turns)</text>
+  <text x="207" y="126" text-anchor="middle" class="badge-r">Hard Freeze: z<tspan dy="1.5" font-size="5.4">t</tspan><tspan dy="-1.5"> ≡ 0 on /compact</tspan></text>
+
+  <!-- Compaction freeze callout -->
+  <rect x="8" y="143" width="114" height="39" rx="3" fill="#fff7ed" stroke="#D55E00" stroke-width="0.9"/>
+  <text x="65" y="156" text-anchor="middle" class="badge-r">Why Freeze /compact?</text>
+  <text x="65" y="167" text-anchor="middle" class="note">Unfrozen summaries fire</text>
+  <text x="65" y="176" text-anchor="middle" class="badge-r">z̄ = 0.191 (~150× leakage)</text>
+  <line x1="122" y1="160" x2="138" y2="124" stroke="#D55E00" stroke-width="0.9" stroke-dasharray="2.5,2" marker-end="url(#arr-red)"/>
+
+  <!-- 4. Persistent Sub-KB State M_T -->
+  <line x1="207" y1="136" x2="207" y2="155" stroke="#0072B2" stroke-width="1.15" marker-end="url(#arr-blue)"/>
+  <rect x="140" y="157" width="134" height="57" rx="3.5" fill="#1e293b" stroke="#0f172a" stroke-width="1"/>
+  <text x="207" y="172" text-anchor="middle" class="box-title-w">Persistent State M<tspan dy="1.5" font-size="5.8">T</tspan></text>
+  <text x="207" y="185" text-anchor="middle" class="box-sub-w">512 B (256d) or 1 KB (4×128d)</text>
+  <text x="207" y="196" text-anchor="middle" class="box-sub-sky">O(1) size · 0 prompt tokens</text>
+  <text x="207" y="207" text-anchor="middle" class="note-w">Survives 1,024+ evictions</text>
+
+  <!-- Recurrent loop back arrow -->
+  <path d="M 274 176 L 281 176 L 281 144 L 256 144 L 256 138" fill="none" stroke="#0072B2" stroke-width="0.95" marker-end="url(#arr-blue)"/>
+
+  <!-- Bridge arrow across divider to Read Path -->
+  <path d="M 274 188 L 348 188 L 348 172" fill="none" stroke="#009E73" stroke-width="1.35" marker-end="url(#arr-teal)"/>
+
+  <!-- ==================== RIGHT: READ PATH ==================== -->
+  <!-- 5. Soft Memory Token Projector -->
+  <rect x="296" y="127" width="104" height="43" rx="3" fill="#ecfdf5" stroke="#009E73" stroke-width="1.0"/>
+  <text x="348" y="140" text-anchor="middle" class="box-title-t">Memory Projector</text>
+  <text x="348" y="152" text-anchor="middle" class="box-sub">2-layer SiLU MLP</text>
+  <text x="348" y="162" text-anchor="middle" class="box-sub">→ N<tspan dy="1.5" font-size="5.5">tok</tspan><tspan dy="-1.5"> ∈ {8, 16} soft tokens</tspan></text>
+
+  <line x1="348" y1="127" x2="348" y2="112" stroke="#009E73" stroke-width="1.15" marker-end="url(#arr-teal)"/>
+
+  <!-- 6. Query-Conditioned Read Dead-Zone -->
+  <rect x="296" y="25" width="144" height="85" rx="3.5" fill="#ecfdf5" stroke="#009E73" stroke-width="1.1"/>
+  <text x="368" y="38" text-anchor="middle" class="box-title-t">Query Read Dead-Zone</text>
+  <text x="368" y="50" text-anchor="middle" class="eq">g<tspan dy="1.5" font-size="5.0">read</tspan><tspan dy="-1.5">(h)=ReLU(σ(MLP(h))−τ</tspan><tspan dy="1.5" font-size="5.0">r</tspan><tspan dy="-1.5">)/(1−τ</tspan><tspan dy="1.5" font-size="5.0">r</tspan><tspan dy="-1.5">)</tspan></text>
+
+  <rect x="301" y="57" width="134" height="22" rx="2" fill="#ffffff" stroke="#a7f3d0" stroke-width="0.8"/>
+  <text x="368" y="66" text-anchor="middle" class="badge-t">OOD Query (GSM/MMLU/ARC):</text>
+  <text x="368" y="75" text-anchor="middle" class="note">g<tspan dy="1.3" font-size="5.3">read</tspan><tspan dy="-1.3"> = 0 → 98–100% base parity</tspan></text>
+
+  <rect x="301" y="83" width="134" height="22" rx="2" fill="#d1fae5" stroke="#059669" stroke-width="0.8"/>
+  <text x="368" y="92" text-anchor="middle" class="badge-t">Session Policy Query:</text>
+  <text x="368" y="101" text-anchor="middle" class="note">g<tspan dy="1.3" font-size="5.3">read</tspan><tspan dy="-1.3"> ≈ 0.6 → XAttn injection</tspan></text>
+
+  <!-- Arrow right into Frozen Decoder -->
+  <line x1="440" y1="67" x2="454" y2="67" stroke="#009E73" stroke-width="1.25" marker-end="url(#arr-teal)"/>
+
+  <!-- 7. Frozen Decoder Stack -->
+  <rect x="456" y="25" width="76" height="145" rx="3.5" fill="#f8fafc" stroke="#334155" stroke-width="1.0"/>
+  <text x="494" y="38" text-anchor="middle" class="box-title">Frozen LLM</text>
+  <text x="494" y="48" text-anchor="middle" class="note">2.3B–35B MoE</text>
+
+  <rect x="463" y="55" width="62" height="14" rx="2" fill="#e2e8f0" stroke="#94a3b8" stroke-width="0.7"/>
+  <text x="494" y="64" text-anchor="middle" font-size="6.7" fill="#334155">Top Layers</text>
+
+  <rect x="463" y="73" width="62" height="16" rx="2" fill="#a7f3d0" stroke="#009E73" stroke-width="0.9"/>
+  <text x="494" y="83" text-anchor="middle" font-size="6.7" font-weight="700" fill="#064e3b">+ XAttn Tap</text>
+
+  <rect x="463" y="93" width="62" height="16" rx="2" fill="#a7f3d0" stroke="#009E73" stroke-width="0.9"/>
+  <text x="494" y="103" text-anchor="middle" font-size="6.7" font-weight="700" fill="#064e3b">+ XAttn Tap</text>
+
+  <rect x="463" y="113" width="62" height="16" rx="2" fill="#a7f3d0" stroke="#009E73" stroke-width="0.9"/>
+  <text x="494" y="123" text-anchor="middle" font-size="6.7" font-weight="700" fill="#064e3b">+ XAttn Tap</text>
+
+  <rect x="463" y="133" width="62" height="14" rx="2" fill="#e2e8f0" stroke="#94a3b8" stroke-width="0.7"/>
+  <text x="494" y="142" text-anchor="middle" font-size="6.7" fill="#334155">Early Layers</text>
+
+  <text x="494" y="161" text-anchor="middle" class="box-title">100% Frozen</text>
+
+  <!-- Output summary bar -->
+  <rect x="296" y="180" width="236" height="34" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="0.8"/>
+  <text x="414" y="193" text-anchor="middle" class="box-title">Zero-LoRA Output + Forward KL Preservation</text>
+  <text x="414" y="205" text-anchor="middle" class="note">11–14 ms TTFT (4B–7B) · 20.6 ms L30–39 (35B) · 0.10–0.72% params</text>
+</svg>
